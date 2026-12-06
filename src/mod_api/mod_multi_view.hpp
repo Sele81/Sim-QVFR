@@ -82,8 +82,59 @@ inline MultiViewRemap multi_view_remap(const float (&eye)[4], const float (&focu
 // that binds its own constant buffer at slot 13 in the passes you double can have the twins read theirs elsewhere, any
 // D3D11 slot 0-13 its shaders don't declare (a shader that declares the slot gets no twin: the log's "the remap's
 // constant buffer slot is in use"). Not called: kMultiViewRemapSlot for the vertex twins, as above, and
-// kMultiViewPixelRemapSlot for the pixel twins that read a remap of their own.
+// kMultiViewPixelRemapSlot for the pixel-position twins below.
 inline constexpr std::uint32_t kMultiViewPixelRemapSlot = 12;
 inline constexpr std::uint32_t kMultiViewSlotCount = 14;  // the constant buffer slots a D3D11 shader can name: 0-13
+
+// On a game ID3D11PixelShader that reads SV_Position (multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1)
+// before the game makes its pixel shaders): its twin (an ID3D11PixelShader), which reads SV_Position.xy moved to where
+// that pixel lies on the EYE's screen inside the focus view's rectangle, and as it was elsewhere. Bind it instead of the
+// game's for the doubled draws whose shader works out a screen or world position from SV_Position with the eye's
+// matrices (screen-space effects, deferred decals, soft particles): the focus view's pixels then compute as the eye's
+// would at that point. It reads MultiViewPixelRemap from the pixel stage's constant buffer in the pixel slot
+// (kMultiViewPixelRemapSlot unless chosen). A shader that doesn't read SV_Position gets none (it needs none).
+inline constexpr GUID kMultiViewPixelPositionTwin = {0x5b0e7d39, 0xa2c4, 0x4f17, {0x86, 0x3d, 0x19, 0xe8, 0x72, 0x4a, 0xc5, 0x0b}};
+
+// The pixel-position twin's constant buffer (64 bytes: make the buffer 64 bytes, D3D11_BIND_CONSTANT_BUFFER): two
+// rectangles of the target, each with the map that takes a pixel inside it to the eye's screen. A pixel at p
+// (SV_Position.xy, in target pixels) inside area k's rect (x0 <= p.x < x1, y0 <= p.y < y1) reads p * scale + offset;
+// anywhere else p as it is. Two areas: both eyes' focus views in one target, or one eye's alone (the other left as
+// default-constructed: no pixel is inside it).
+struct MultiViewPixelRemap {
+    struct Area {
+        float rect[4] = {0, 0, 0, 0};         // x0, y0, x1, y1 in target pixels (the focus view's viewport)
+        float scaleOffset[4] = {1, 1, 0, 0};  // scale x, y, then offset x, y
+    } area[2];
+};
+static_assert(sizeof(MultiViewPixelRemap) == 64, "the twin reads four vectors");
+
+// Area `k` (0 or 1) for a focus view drawn in `focusViewport` (x, y, width, height in target pixels) whose picture lies
+// over `onEye` of the eye's screen (x, y, width, height in the pixels the eye view is drawn in).
+inline void multi_view_pixel_remap(MultiViewPixelRemap& r, int k, const float (&focusViewport)[4], const float (&onEye)[4]) {
+    if (k < 0 || k > 1 || !(focusViewport[2] > 0) || !(focusViewport[3] > 0))
+        return;
+    MultiViewPixelRemap::Area& a = r.area[k];
+    a.rect[0] = focusViewport[0];
+    a.rect[1] = focusViewport[1];
+    a.rect[2] = focusViewport[0] + focusViewport[2];
+    a.rect[3] = focusViewport[1] + focusViewport[3];
+    a.scaleOffset[0] = onEye[2] / focusViewport[2];
+    a.scaleOffset[1] = onEye[3] / focusViewport[3];
+    a.scaleOffset[2] = onEye[0] - focusViewport[0] * a.scaleOffset[0];
+    a.scaleOffset[3] = onEye[1] - focusViewport[1] * a.scaleOffset[1];
+}
+
+// The same from the views' edges: the eye drawn in `eyeViewport` over tangents `eye`, the focus view in `focusViewport`
+// over tangents `focus` (left, right, up, down, as multi_view_remap takes them: the edges you draw with).
+inline void multi_view_pixel_remap(MultiViewPixelRemap& r, int k, const float (&eyeViewport)[4], const float (&eye)[4],
+                                   const float (&focusViewport)[4], const float (&focus)[4]) {
+    const float w = eye[1] - eye[0], h = eye[2] - eye[3];
+    if (!(w > 0) || !(h > 0))
+        return;
+    const float onEye[4] = {eyeViewport[0] + (focus[0] - eye[0]) / w * eyeViewport[2],
+                            eyeViewport[1] + (eye[2] - focus[2]) / h * eyeViewport[3],
+                            (focus[1] - focus[0]) / w * eyeViewport[2], (focus[2] - focus[3]) / h * eyeViewport[3]};
+    multi_view_pixel_remap(r, k, focusViewport, onEye);
+}
 
 }  // namespace sqvfr

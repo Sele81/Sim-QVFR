@@ -333,6 +333,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_OWN_PIXEL_LOADS: simqvfr::mvs::mvr_probe_own_pixel_loads(on != 0); break;
         case SQVFR_MVS_TINT_ROWS: simqvfr::mvs::mvr_probe_tint_rows(on != 0); break;
         case SQVFR_MVS_CB_ROWS: simqvfr::mvs::mvr_probe_cb_rows(on != 0); break;
+        case SQVFR_MVS_PIXEL_POSITION_TWINS: simqvfr::mvs::mvr_probe_pixel_position_twins(on != 0); break;
         default: break;
     }
 }
@@ -365,6 +366,7 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_LAYOUT_GENERATION: return mvs::mvr_probe_layout_generation();
         case SQVFR_MVS_COUNT_SHADER_GENERATION: return mvs::mvr_shader_generation();
         case SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION: return mvs::mvr_pixel_shader_generation();
+        case SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS: return mvs::mvr_probe_stats().pixelPositionTwins;
         default: return 0;
     }
 }

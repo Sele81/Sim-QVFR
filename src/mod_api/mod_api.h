@@ -312,7 +312,12 @@ enum {
     SQVFR_MVS_POSITION_TWINS = 0,  /* mvr_probe_position_twins */
     SQVFR_MVS_OWN_PIXEL_LOADS = 1, /* mvr_probe_own_pixel_loads */
     SQVFR_MVS_TINT_ROWS = 2,       /* mvr_probe_tint_rows */
-    SQVFR_MVS_CB_ROWS = 3          /* mvr_probe_cb_rows */
+    SQVFR_MVS_CB_ROWS = 3,         /* mvr_probe_cb_rows */
+    /* Appended 2026-12-06 (an older core ignores it: no pixel twins). Off by default. On (before the game makes its
+     * pixel shaders): every pixel shader that reads SV_Position carries its pixel-position twin
+     * (mod_multi_view.hpp kMultiViewPixelPositionTwin), which reads the remap at the pixel slot
+     * (multi_view_shaders_slots; 12 by default). */
+    SQVFR_MVS_PIXEL_POSITION_TWINS = 4
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -323,7 +328,8 @@ enum {
     SQVFR_MVS_COUNT_LAYOUTS_TO_CHECK = 3,        /* mvr_probe_layouts_to_check (0/1) */
     SQVFR_MVS_COUNT_LAYOUT_GENERATION = 4,       /* mvr_probe_layout_generation */
     SQVFR_MVS_COUNT_SHADER_GENERATION = 5,       /* mvr_shader_generation */
-    SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6  /* mvr_pixel_shader_generation */
+    SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6, /* mvr_pixel_shader_generation */
+    SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS = 7     /* appended 2026-12-06: pixel shaders given a pixel-position twin */
 };
 
 /* What the core settles at the session's start, for a mod that renders the focus views itself at the D3D12 level

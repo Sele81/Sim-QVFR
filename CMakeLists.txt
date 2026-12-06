@@ -1643,7 +1643,8 @@ set(SIM_QVFR_GPU_TESTS
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
-  mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+  mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
+  sdk_abi1_compat_test multi_view_slots_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

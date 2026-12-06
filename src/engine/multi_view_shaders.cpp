@@ -47,7 +47,8 @@ namespace dxbc = simqvfr::dxbc;
 // view 1 in viewport 1.
 static_assert(dxbc::SecondViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
                   dxbc::InstancedViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
-                  dxbc::SecondViewOptions{}.mask == 0x00020001,
+                  dxbc::SecondViewOptions{}.mask == 0x00020001 &&
+                  dxbc::PixelPositionRemapOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot,
               "the multi-view twins' defaults are the SDK's contract (src/mod_api/mod_multi_view.hpp)");
 namespace nvapi = simqvfr::nvapi;
 
@@ -115,6 +116,10 @@ std::atomic<uint32_t> vertexRemapSlot{sqvfr::kMultiViewRemapSlot};
 std::atomic<uint32_t> pixelRemapSlot{sqvfr::kMultiViewPixelRemapSlot};
 std::atomic<bool> installed{false};  // mvr_probe_install ran
 std::atomic<bool> twinsMade{false};  // a game shader was examined for its twins (the slots are fixed from then on)
+// A mod's pixel-position twins (SQVFR_MVS_PIXEL_POSITION_TWINS): pixel shaders that read SV_Position get the twin
+// reading it remapped to the eye's screen (dxbc::add_pixel_position_remap), one per distinct bytecode, under twinMutex.
+std::atomic<bool> pixelPositionTwins{false};
+std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11PixelShader>> pixelPositionByCode;
 
 dxbc::SecondViewOptions second_view_options() {
     dxbc::SecondViewOptions o;
@@ -124,6 +129,11 @@ dxbc::SecondViewOptions second_view_options() {
 dxbc::InstancedViewOptions instanced_view_options() {
     dxbc::InstancedViewOptions o;
     o.cbSlot = vertexRemapSlot.load(std::memory_order_relaxed);
+    return o;
+}
+dxbc::PixelPositionRemapOptions pixel_position_options() {
+    dxbc::PixelPositionRemapOptions o;
+    o.cbSlot = pixelRemapSlot.load(std::memory_order_relaxed);
     return o;
 }
 
@@ -780,6 +790,43 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             ++stats.ownLoadsTwins;
         }
     }
+    // A mod's pixel-position twins (mod_multi_view.hpp kMultiViewPixelPositionTwin): a pixel shader that reads
+    // SV_Position gets the twin reading it at the eye's screen inside the focus view's rectangle, one per distinct
+    // bytecode. Off (the default): nothing but this flag's load.
+    if (pixelPositionTwins.load(std::memory_order_relaxed) && !inProbe && code && size) {
+        twinsMade.store(true, std::memory_order_relaxed);
+        const auto* bytes = static_cast<const uint8_t*>(code);
+        const uint64_t id = id_of(bytes, size);
+        Microsoft::WRL::ComPtr<ID3D11PixelShader> twin;
+        bool seen = false;
+        {
+            std::lock_guard guard(twinMutex);
+            if (const auto it = pixelPositionByCode.find(id); it != pixelPositionByCode.end()) {
+                twin = it->second;
+                seen = true;
+            }
+        }
+        std::string refusedWhy;
+        bool failed = false;
+        if (!seen) {
+            const dxbc::PixelPositionRemap p = dxbc::add_pixel_position_remap(bytes, size, pixel_position_options());
+            if (p.bytecode.empty())
+                refusedWhy = p.error;
+            else if (FAILED(currentHook->pixel(device, p.bytecode.data(), p.bytecode.size(), nullptr, &twin)))
+                failed = true;
+            if (failed)
+                twin.Reset();
+            std::lock_guard guard(twinMutex);
+            pixelPositionByCode[id] = twin;
+        }
+        if (twin)
+            (*shader)->SetPrivateDataInterface(sqvfr::kMultiViewPixelPositionTwin, twin.Get());
+        std::lock_guard guard(statsMutex);
+        stats.pixelPositionTwins += twin ? 1 : 0;
+        stats.pixelPositionFailed += failed ? 1 : 0;
+        if (!refusedWhy.empty())
+            ++stats.pixelPositionRefused[refusedWhy];
+    }
     // Other cars' motion vectors (lmu_car_vectors): the slot twin, and the slot twin of the mip bias twin, one each per
     // distinct bytecode, made when first seen.
     if (attach && makeSlotTwins && !inProbe && code && size) {
@@ -972,6 +1019,7 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
 
 void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
+void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_tint_rows(bool on) { tintRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }
@@ -1107,6 +1155,16 @@ void mvr_probe_frame_end() {
                       pixelRefused.c_str(), pixelRefused.empty() ? "" : ")",
                       static_cast<unsigned long long>(stats.pixelFailed));
     }
+    if (pixelPositionTwins.load(std::memory_order_relaxed)) {
+        std::string why;
+        for (const auto& [reason, count] : stats.pixelPositionRefused)
+            why += (why.empty() ? "" : ", ") + reason + " x" + std::to_string(count);
+        simqvfr::logf("lmu mvr probe: pixel-position twins: %llu pixel shaders given one (remap at pixel slot %u)%s%s, "
+                      "%llu not created",
+                      static_cast<unsigned long long>(stats.pixelPositionTwins), pixelRemapSlot.load(),
+                      why.empty() ? "" : "; none for: ", why.c_str(),
+                      static_cast<unsigned long long>(stats.pixelPositionFailed));
+    }
     if (makeSlotTwins) {
         std::string slotWhy;
         for (const auto& [why, count] : stats.slotRefused)
@@ -1189,6 +1247,16 @@ std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind ki
     if (why)
         *why = error;
     return out;
+}
+
+std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::string* why, int* reads) {
+    dxbc::PixelPositionRemap p =
+        dxbc::add_pixel_position_remap(static_cast<const uint8_t*>(code), size, pixel_position_options());
+    if (why)
+        *why = p.error;
+    if (reads)
+        *reads = p.reads;
+    return std::move(p.bytecode);
 }
 
 bool mvr_world_matrix_place(const void* code, size_t size, unsigned& slot, unsigned& offset) {

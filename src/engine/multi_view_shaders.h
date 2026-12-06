@@ -45,6 +45,10 @@ struct MvrProbeStats {
     uint64_t lensMasks = 0, vruiPanels = 0;  // the lens mask's and VR UI panel's vertex shaders marked (VsRole)
     uint64_t positionTwins = 0;  // full-screen shaders given a position twin (mvr_probe_position_twins)
     uint64_t ownLoadsTwins = 0;  // pixel shaders given an own-pixel-loads twin (mvr_probe_own_pixel_loads)
+    // A mod's pixel-position twins (mvr_probe_pixel_position_twins): pixel shaders given one, twins D3D11 refused, and
+    // why the others got none ("SV_Position not read" for most).
+    uint64_t pixelPositionTwins = 0, pixelPositionFailed = 0;
+    std::map<std::string, uint64_t> pixelPositionRefused;
     // Pixel shaders (lmu_mvr): created, given a mip bias twin (dxbc::add_focus_mip_bias; texture sharpening), and why not.
     uint64_t pixelCreated = 0, pixelTwinned = 0, pixelRepeats = 0, pixelFailed = 0;
     std::map<std::string, uint64_t> pixelRefused;
@@ -74,6 +78,9 @@ void mvr_probe_device(ID3D11Device* device);
 void mvr_probe_position_twins(bool on);
 // The SCS games: pixel shaders get their own-pixel-loads twins (kOwnPixelLoadsTwinGuid) from now on.
 void mvr_probe_own_pixel_loads(bool on);
+// A mod (SQVFR_MVS_PIXEL_POSITION_TWINS): pixel shaders that read SV_Position get their pixel-position twin
+// (sqvfr::kMultiViewPixelPositionTwin: dxbc::add_pixel_position_remap at the pixel remap slot) from now on. Off by default.
+void mvr_probe_pixel_position_twins(bool on);
 // The SCS games: vertex and pixel shaders that read a constant row as a colour get kCb0TintRowsGuid from now on.
 void mvr_probe_tint_rows(bool on);
 // The SCS mirror diagnostic (dev builds): every shader tagged with its id (kShaderIdGuid, DXBC checksum words 0-1)
@@ -127,5 +134,7 @@ uint32_t mvr_probe_pixel_remap_slot();
 // nothing of (the tests compare its bytes).
 enum class MvrTwinKind { nvidia, instanced };
 std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind kind, std::string* why = nullptr);
+// The same for a pixel shader's pixel-position twin; `reads`: its SV_Position reads now remapped.
+std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::string* why = nullptr, int* reads = nullptr);
 
 }  // namespace simqvfr::mvs

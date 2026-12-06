@@ -181,6 +181,15 @@ pass and switches them in. What each side does:
   game's shaders don't declare; a shader that declares it gets no twin). `pixelSlot` is the pixel twins' (below).
   Refused (false, the log says why) once the service is installed; an older core has no such entry (false: slot 13).
   Not called: slot 13, every twin as before.
+- **Pixel-position twins** (appended after ABI 1 froze; off by default). A doubled draw whose pixel shader works out a
+  screen or world position from `SV_Position` with the eye's matrices (screen-space effects, deferred decals, soft
+  particles) computes the focus view's pixels at the wrong place. `multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1)`
+  before the game makes its pixel shaders: every pixel shader that reads `SV_Position` carries
+  `sqvfr::kMultiViewPixelPositionTwin`, which reads `SV_Position.xy` moved to where that pixel lies on the eye's
+  screen inside the focus view's rectangle. Bind `sqvfr::MultiViewPixelRemap` (64 bytes;
+  `sqvfr::multi_view_pixel_remap` fills an area from the viewports and edges) in pixel slot 12
+  (`kMultiViewPixelRemapSlot`, or the `pixelSlot` you chose) and swap the twin in for those draws. An older core
+  ignores the option (no twins: `GetPrivateData` finds none).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
