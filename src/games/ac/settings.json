@@ -1,0 +1,40 @@
+{
+  "settings": [
+    {
+      "type": "section",
+      "id": "diagnostics",
+      "label": "Diagnostics",
+      "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."
+    },
+    {
+      "key": "ac_probe",
+      "type": "toggle",
+      "label": "Frame probe",
+      "help": "Writes the frame's passes, the eyes and the eye camera to the game's Sim-QVFR log.",
+      "default": true
+    },
+    {
+      "key": "ac_probe_frames",
+      "type": "number",
+      "label": "Frames described",
+      "help": "How many frames with both eyes the probe describes in full.",
+      "min": 0,
+      "max": 8,
+      "integer": true,
+      "default": 3,
+      "enable_if": { "key": "ac_probe", "equals": true }
+    },
+    {
+      "key": "ac_probe_every",
+      "type": "number",
+      "label": "Summary every",
+      "help": "After those, one summary line every this many frames (0: none).",
+      "min": 0,
+      "max": 100000,
+      "integer": true,
+      "default": 600,
+      "unit": " frames",
+      "enable_if": { "key": "ac_probe", "equals": true }
+    }
+  ]
+}

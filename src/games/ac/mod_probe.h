@@ -1,0 +1,124 @@
+// Assetto Corsa's mod: the log-only D3D11 probe (ac_probe), observing the game through the SDK's D3D11 hooks
+// (SqvfrHost::d3d11_hooks_install) and nothing else. It changes nothing the game draws. mod_probe_logic.h has the rules.
+//
+// Threads: settings, offered(), session_start() and session_end() come on the threads the OpenXR calls come on;
+// frame_end() on xrEndFrame's; the observers on the game's render thread (its immediate context). The render thread
+// owns the frame's outline; the others only touch atomics, or hold mutex_ around the install.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "mod_api.h"
+#include "mod_probe_logic.h"
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11Buffer;
+
+namespace acmod {
+
+class Probe {
+public:
+    explicit Probe(const SqvfrHost* host) : host_(host) {}
+    Probe(const Probe&) = delete;
+    Probe& operator=(const Probe&) = delete;
+
+    void configure(const ProbeSettings& settings);
+    bool on() const { return settings_.on; }
+    const ProbeSettings& settings() const { return settings_; }
+    void offered(uint32_t width, uint32_t height);
+    void session_start(void* device);
+    void session_end();
+    void frame_end();
+
+    // The observers' work (the static thunks in mod_probe.cpp call these on the render thread).
+    void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
+    void on_draw(void* context, const SqvfrDrawCall* call);
+    void on_unmap(void* context, void* resource);
+    void on_update(void* context, void* resource);
+    void on_resolve(void* context, void* source);
+    void on_bind(void* context, int32_t entry, uint32_t start, uint32_t count, void* const* items);
+
+private:
+    enum class Mode { Idle, Describe, Sample };
+    struct Writes {
+        uint32_t map = 0, update = 0;
+    };
+    // One eye's cbCamera, copied on the GPU at its first draw and read back frames later.
+    struct CameraCopy {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+        const void* buffer = nullptr;
+        bool read = false, zero = false;
+        uint8_t bytes[kCameraBytes] = {};
+    };
+
+    void log(const std::string& line) const;
+    bool hooks_available() const;
+    void uninstall_locked();
+    void release_copies(bool sayLost);
+    void tick(void* context);
+    void begin_frame(uint64_t frame);
+    void finish_frame();
+    void describe_finished_frame();
+    Target describe_view(void* view, bool depth);
+    void eye_pass_draw(ID3D11DeviceContext* context, Pass& pass, Eye& eye, bool opened);
+    void capture_camera(ID3D11DeviceContext* context, int eye, bool describe);
+    void try_read_copies(ID3D11DeviceContext* context);
+    void log_cameras();
+
+    const SqvfrHost* host_;
+    ProbeSettings settings_;
+    std::atomic<uint32_t> offeredW_{0}, offeredH_{0};
+
+    // The install (mutex_): the device kept for the session, the context hooked.
+    std::mutex mutex_;
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    bool installed_ = false;
+    uint32_t sessions_ = 0;
+
+    // xrEndFrame's counter, and the render thread's view of it.
+    std::atomic<uint64_t> frame_{0};
+    std::atomic<bool> done_{false};  // nothing left to observe this process: frame_end uninstalls
+
+    // The render thread's own (reset at each install).
+    uint64_t current_ = UINT64_MAX;
+    Mode mode_ = Mode::Idle;
+    bool quiet_ = false;  // no eye pass in kQuietAfter frames: only every ac_probe_every-th frame looks again
+    uint32_t framesWithoutEye_ = 0;
+    FrameOutline outline_;
+    std::unordered_map<const void*, Target> views_;
+    std::unordered_map<const void*, Writes> writes_;
+    std::unordered_set<const void*> shaders_[2];
+    bool cameraTaken_[2] = {};
+    const void* vsSlot0_ = nullptr;
+    const void* vsSlot13_ = nullptr;
+    const void* camera_ = nullptr;  // cbCamera as recognised (compared only)
+    std::vector<CameraCopy> copies_;
+    uint64_t copiesLogged_ = 0;
+    uint64_t lastCopyFrame_ = 0;
+
+    // Across sessions (the process).
+    uint32_t described_ = 0;
+    bool noEyeSaid_ = false;
+    bool slot13Said_ = false;
+    uint64_t slot13Binds_ = 0;
+    bool faultSaid_ = false;
+
+public:
+    void fault(const char* where);
+};
+
+// The observers for host->d3d11_hooks_install, bound to `probe` (one per process).
+SqvfrD3D11Observers probe_observers(Probe* probe);
+void probe_unbind();
+
+}  // namespace acmod

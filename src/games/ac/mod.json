@@ -1,0 +1,12 @@
+{
+  "abi": 1,
+  "id": "ac",
+  "name": "Assetto Corsa (experimental)",
+  "author": "Sim-QVFR",
+  "version": "0.1.0",
+  "minSimQvfr": "2.0.0",
+  "source": "https://github.com/Williem3/Sim-QVFR",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "dll": "sim-qvfr-ac.dll",
+  "games": [{ "id": "ac" }]
+}

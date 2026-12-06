@@ -21,6 +21,7 @@
 #include "version_compare.h"
 #include "games/scssoftware/ats/game.h"
 #include "games/scssoftware/ets2/game.h"
+#include "games/ac/game.h"
 #include "games/adapter.h"
 #include "games/lmu/game.h"
 #include "games/identity_adapter.h"
@@ -1204,6 +1205,189 @@ void sdk_example_loads() {
     check(GetFileAttributesW((std::wstring(folder) + L"\\mod.json").c_str()) != INVALID_FILE_ATTRIBUTES &&
               GetFileAttributesW((std::wstring(folder) + L"\\settings.json").c_str()) != INVALID_FILE_ATTRIBUTES,
           "sqvfr_add_mod puts mod.json and settings.json beside the DLL");
+}
+
+// Assetto Corsa's probe end to end on a WARP device, through the core's real D3D11 hooks: two sessions (OpenComposite
+// makes several), frames shaped as the game's (eye A and eye B into one MSAA target with depth at the offered size, each
+// followed by an eye-size non-MSAA pass, the 320-byte camera buffer at VS slot 0 rewritten between the eyes), and what
+// the probe writes into the log.
+void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "a WARP device for Assetto Corsa's probe");
+        return;
+    }
+    constexpr UINT kW = 64, kH = 48;
+    D3D11_TEXTURE2D_DESC td = {kW, kH, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> scene, depth, finalA, finalB;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, finalARtv, finalBRtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    bool made = SUCCEEDED(device->CreateTexture2D(&td, nullptr, &scene)) &&
+                SUCCEEDED(device->CreateRenderTargetView(scene.Get(), nullptr, &sceneRtv));
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    made = made && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &depth)) &&
+           SUCCEEDED(device->CreateDepthStencilView(depth.Get(), &dd, &dsv));
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    made = made && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &finalA)) &&
+           SUCCEEDED(device->CreateRenderTargetView(finalA.Get(), nullptr, &finalARtv)) &&
+           SUCCEEDED(device->CreateTexture2D(&td, nullptr, &finalB)) &&
+           SUCCEEDED(device->CreateRenderTargetView(finalB.Get(), nullptr, &finalBRtv));
+    D3D11_BUFFER_DESC bd = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    ComPtr<ID3D11Buffer> camera, other;
+    made = made && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &camera)) &&
+           SUCCEEDED(device->CreateBuffer(&bd, nullptr, &other));
+    check(made, "the probe's WARP targets and camera buffer");
+    if (!made)
+        return;
+    const auto write_camera = [&](float offAxis) {
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return;
+        float f[80] = {};
+        f[16] = 0.62f;
+        f[18] = offAxis;  // the projection's term at +72
+        f[21] = 0.78f;
+        f[30] = 1;
+        f[56] = kW;
+        f[57] = kH;
+        std::memcpy(m.pData, f, sizeof(f));
+        context->Unmap(camera.Get(), 0);
+    };
+    const auto eye = [&](float offAxis, ID3D11RenderTargetView* final) {
+        write_camera(offAxis);
+        ID3D11RenderTargetView* rtv = sceneRtv.Get();
+        context->OMSetRenderTargets(1, &rtv, dsv.Get());
+        ID3D11Buffer* cb = camera.Get();
+        context->VSSetConstantBuffers(0, 1, &cb);
+        const D3D11_VIEWPORT vp = {0, 0, kW, kH, 0, 1};
+        context->RSSetViewports(1, &vp);
+        context->Draw(3, 0);
+        context->DrawInstanced(3, 5, 0, 0);
+        context->ResolveSubresource(finalA.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        context->OMSetRenderTargets(1, &final, nullptr);
+        context->Draw(3, 0);
+    };
+
+    const std::wstring logPath = simqvfr::log_file();
+    const auto log_size = [&] {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(logPath, ec);
+        return ec ? std::uintmax_t{0} : n;
+    };
+    const std::uintmax_t before = log_size();
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    a.views_offered(kW, kH);
+    a.d3d11_session(device.Get());
+    check(h.d3d11_hooks_installed() == 1, "Assetto Corsa's probe installs the core's D3D11 hooks at the session's device");
+    const auto log_has = [&](const char* s) {
+        std::ifstream in(logPath, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(before));
+        return std::string(std::istreambuf_iterator<char>(in), {}).find(s) != std::string::npos;
+    };
+    int frame = 0;
+    // The cameras come back a few frames after they were copied, once WARP has done the copies (later on a busy PC).
+    for (; frame < 8 || (frame < 300 && (frame % 8 != 0 || !log_has("frame 2: cbCamera is"))); ++frame) {
+        if (frame == 1) {  // something at VS slot 13 once
+            ID3D11Buffer* cb = other.Get();
+            context->VSSetConstantBuffers(13, 1, &cb);
+            ID3D11Buffer* none = nullptr;
+            context->VSSetConstantBuffers(13, 1, &none);
+        }
+        eye(-0.25f, finalARtv.Get());
+        eye(0.25f, finalBRtv.Get());
+        context->Flush();
+        a.frame_end();
+        if (frame >= 8)
+            Sleep(1);
+    }
+    a.session_destroyed();
+    check(h.d3d11_hooks_installed() == 0, "the session's end removes the hooks");
+    a.d3d11_session(device.Get());  // OpenComposite's next session
+    check(h.d3d11_hooks_installed() == 1, "the next session installs them again (no double install refused)");
+    for (; frame < 608; ++frame) {  // on to the first summary (every 600 frames)
+        eye(-0.25f, finalARtv.Get());
+        eye(0.25f, finalBRtv.Get());
+        a.frame_end();
+    }
+    a.session_destroyed();
+    check(h.d3d11_hooks_installed() == 0, "and removes them at its end");
+
+    std::string text;
+    {
+        std::ifstream in(logPath, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(before));
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto has = [&](const char* s) { return text.find(s) != std::string::npos; };
+    check(has("ac probe: session 1: observing") && has("ac probe: session 2: observing") &&
+              has("ac probe: session 1 ended: hooks removed") && has("ac probe: session 2 ended: hooks removed") &&
+              !has("d3d11_hooks_install refused"),
+          "the probe's log: each session observed and ended, no install refused");
+    check(has("frame 0 described (1 of 3)") && has("frame 2 described (3 of 3)") && !has("described (4 of 3)") &&
+              has("3 frames described; from here one summary line every 600 frames"),
+          "the probe's log: the first three frames with eyes described, then summaries");
+    check(has("eye A: first pass into an MSAA x4 colour target with depth at the offered 64x48") &&
+              has("eye B: pass") && has("after eye A's 1 post pass and its resolve (the same target)"),
+          "the probe's log: eye A and eye B recognised by structure, and how");
+    check(has("64x48 R16G16B16A16_FLOAT x4") && has("depth 64x48 D32_FLOAT x4") && has("plain 1, instanced 1"),
+          "the probe's log: the passes' targets and draws by kind");
+    check(has("largest instance count 5") && has("distinct vertex shaders 0"), "the probe's log: the multi-view counts");
+    check(has("eye A ended in pass") && has("64x48 R8G8B8A8_UNORM x1") && has("the eyes' final targets are two textures"),
+          "the probe's log: the final target each eye ended in");
+    check(has("cbCamera") && has("written 2 times (Map/Unmap 2, UpdateSubresource 0)"),
+          "the probe's log: cbCamera recognised and its writes counted");
+    check(has("projection [0.62 0 -0.25 0]") && has("off-axis (+72) 0.25") && has("screen (+224) 64 48") &&
+              has("cbCamera is the same buffer object for both eyes; eyes A and B: projections differ only in the "
+                  "off-axis term (+72): -0.25 / 0.25"),
+          "the probe's log: each eye's camera read back from a GPU copy, the eyes differing only off-axis");
+    check(has("VS constant-buffer slot 13"), "the probe's log: a buffer at VS slot 13 noticed");
+    check(has("summary frame 600: 2 eye scene pass groups, draws eye A 2 eye B 2, 4 passes 6 draws, cbCamera writes 2 "
+              "(Map 2, UpdateSubresource 0), VS slot 13 binds so far 1") &&
+              !has("summary frame 0"),
+          "the probe's log: a summary line every 600 frames after the described ones, in a later session too");
+}
+// Assetto Corsa's mod (src/games/ac), Sim-QVFR's own but built with the SDK alone: it loads through the loader under its
+// first-party id, answers for AC only, leaves its rendering alone, observes D3D11 for its log-only probe (on by
+// default), and has its mod.json and settings.json beside it.
+void ac_mod_loads() {
+    check(simqvfr::mod_api::first_party_mod(L"ac"), "\"ac\" is one of Sim-QVFR's own mod ids");
+    std::string why;
+    std::wstring path = SQVFR_AC_DLL;
+    for (wchar_t& c : path)
+        if (c == L'/')
+            c = L'\\';
+    auto a = simqvfr::mod_api::load_mod_dll(path, &::ac::kGame, why, "ac");
+    check(a != nullptr, "Assetto Corsa's mod loads");
+    if (a) {
+        check(!a->has_qvfr() && std::strcmp(a->table().gameId, "ac") == 0,
+              "it answers for Assetto Corsa and gives it no QVFR (the game renders as stock)");
+        a->instance_created(L"", L"");
+        check(a->observes_d3d11(), "its probe asks for the game's D3D11 device (ac_probe on by default)");
+        ac_mod_probe_on_warp(*a);
+    }
+    std::string otherWhy;
+    check(!simqvfr::mod_api::load_mod_dll(path, &::ats::kGame, otherWhy, "ac"), "asked for another game, it refuses");
+    const std::wstring folder = path.substr(0, path.find_last_of(L'\\'));
+    const auto read_text = [](const std::wstring& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string manifest = read_text(folder + L"\\mod.json");
+    check(manifest.find("\"id\": \"ac\"") != std::string::npos && manifest.find("\"games\": [{ \"id\": \"ac\" }]") != std::string::npos &&
+              manifest.find("\"dll\": \"sim-qvfr-ac.dll\"") != std::string::npos,
+          "its mod.json beside it: id ac, its DLL, the game ac");
+    check(read_text(folder + L"\\settings.json").find("\"ac_probe_every\"") != std::string::npos,
+          "its settings.json beside it, with the probe's settings");
 }
 
 // A game a community mod adds (games/game.h mod games): listed after Sim-QVFR's own, found by id and exe, tied to its
@@ -2559,6 +2743,7 @@ int SIM_QVFR_TEST_MAIN() {
     host_view_rects();
     mod_reads_its_settings();
     sdk_example_loads();
+    ac_mod_loads();
     mod_adds_a_game();
     online_path_fails_closed();
     mod_faults_turn_it_off();

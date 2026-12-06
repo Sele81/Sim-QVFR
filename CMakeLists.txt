@@ -562,6 +562,29 @@ if(SIM_QVFR_RF2_AS_MOD)
   add_dependencies(sim_qvfr sim_qvfr_rf2)
 endif()
 
+# Assetto Corsa (experimental): Sim-QVFR's own mod built with the mod SDK alone, as a community mod is (sdk/, the
+# headers of src/mod_api only: no core_shim.cpp, nothing of src/games, layer, quad or engine), mods/ac/sim-qvfr-ac.dll.
+# What sqvfr_add_mod (sdk/cmake/SqvfrMod.cmake) does, mirrored: its own folder is <build>/mods/<config>/<id> where the
+# core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
+# for a first-party mod (the package stamps "sdk" itself).
+set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp)
+add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
+target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
+target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
+target_compile_definitions(sim_qvfr_ac PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(sim_qvfr_ac PRIVATE /W4 /permissive- /utf-8)
+set_target_properties(sim_qvfr_ac PROPERTIES OUTPUT_NAME sim-qvfr-ac
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ac)
+sim_qvfr_version_info(sim_qvfr_ac sim-qvfr-ac.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa (experimental)")
+sim_qvfr_public_pdb(sim_qvfr_ac)
+add_custom_command(TARGET sim_qvfr_ac POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/mod.json
+          $<TARGET_FILE_DIR:sim_qvfr_ac>/mod.json
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/settings.json
+          $<TARGET_FILE_DIR:sim_qvfr_ac>/settings.json)
+add_dependencies(sim_qvfr sim_qvfr_ac)
+
 # Offline check of the layer chain (tests/layer_chain_test.cpp): it negotiates the built sim-qvfr.dll.
 sim_qvfr_test(layer_chain_test tests/layer_chain_test.cpp)
 target_include_directories(layer_chain_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -862,6 +885,9 @@ sqvfr_add_mod(hello ID hello VERSION 0.1.0 SOURCES sdk/examples/hello/hello.cpp
 sim_qvfr_test(mod_api_test tests/mod_api_test.cpp)
 target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
 add_dependencies(mod_api_test sqvfr_mod_hello)
+# Assetto Corsa's mod (built with the SDK alone, above): mod_api_test loads it as the loader does.
+target_compile_definitions(mod_api_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"")
+add_dependencies(mod_api_test sim_qvfr_ac)
 target_include_directories(mod_api_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(mod_api_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(mod_api_test PRIVATE /W4 /permissive- /utf-8)
@@ -1025,6 +1051,12 @@ target_link_libraries(mirror_share_test PRIVATE d3d12 d3d11 dxgi)
 sim_qvfr_test(focus_turn_test tests/focus_turn_test.cpp)
 target_include_directories(focus_turn_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(focus_turn_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# Offline check of Assetto Corsa's mod probe, its pure parts: passes, the eye pass rule on a frame shaped as the stock
+# game's, cbCamera's fields and the eyes' off-axis comparison (tests/ac_probe_test.cpp).
+sim_qvfr_test(ac_probe_test tests/ac_probe_test.cpp)
+target_include_directories(ac_probe_test PRIVATE src src/mod_api)
+target_compile_options(ac_probe_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of rFactor 2's QVFR pieces: atlas rule, layout, focus mapping, GPU regulator, eye passes (tests/rf2_test.cpp).
 sim_qvfr_test(rf2_test tests/rf2_test.cpp)
