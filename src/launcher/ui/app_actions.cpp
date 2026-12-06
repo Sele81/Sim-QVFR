@@ -16,6 +16,7 @@
 #include "../preflight.h"
 #include "../report.h"
 #include "../game_tabs.h"
+#include "../implicit_layer.h"
 #include "../settings.h"
 #include "../safe_mode.h"
 #include "../session_history.h"
@@ -562,6 +563,13 @@ void start_launch();
 void launch() {
     if (!game_available(games::launcher_game())) {  // a nightly with no game mod installed yet: Choose games
         open_game_picker();
+        return;
+    }
+    // A game another program starts (Content Manager): nothing to launch from here (implicit_layer.h).
+    if (const std::wstring refusal = external_start_refusal(games::launcher_game()); !refusal.empty()) {
+        app.status = Status::Error;
+        app.error = refusal;
+        InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
     }
     if (!app.iniFound) {

@@ -1962,6 +1962,262 @@ void explicit_layers_checks() {
     fs::remove_all(dir, ec);
 }
 
+// The implicit registration (implicit_layer.h), on a scratch key holding someone else's values (and another install's
+// Sim-QVFR): the ledger first, only this install's value added and taken out, every other value byte for byte as it was,
+// twice is once, a value the user switched off or the ledger doesn't list stays, the key stays. Then the launcher's
+// refusal to start a game another program starts.
+void implicit_layer_checks() {
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path() / L"simqvfr-implicit-test";
+    fs::remove_all(dir, ec);
+    const fs::path pkg = dir / L"Sim-QVFR";
+    fs::create_directories(pkg / L"layer");
+    write_file((pkg / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring(), "{}");
+    const std::wstring scratch = L"Software\\simqvfr-launcher-test-implicit-" + std::to_wstring(GetCurrentProcessId());
+    RegDeleteTreeW(HKEY_CURRENT_USER, scratch.c_str());
+    HKEY base = nullptr, machine = nullptr, key = nullptr, sub = nullptr, machineKey = nullptr;
+    RegCreateKeyExW(HKEY_CURRENT_USER, scratch.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &base, nullptr);
+    RegCreateKeyExW(base, L"Machine", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machine, nullptr);
+    RegCreateKeyExW(base, L"Implicit", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr);
+    RegCreateKeyExW(machine, L"Implicit", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machineKey, nullptr);
+    const auto put = [](HKEY k, const std::wstring& name, DWORD v) {
+        RegSetValueExW(k, name.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+    };
+    const auto value = [&](const std::wstring& name, DWORD& v) {
+        DWORD type = 0, size = sizeof(v);
+        return RegQueryValueExW(key, name.c_str(), nullptr, &type, reinterpret_cast<BYTE*>(&v), &size) == ERROR_SUCCESS &&
+               type == REG_DWORD;
+    };
+    const auto snapshot = [&]() {
+        std::vector<std::wstring> out;
+        for (DWORD i = 0;; ++i) {
+            wchar_t name[1024];
+            BYTE data[1024];
+            DWORD nameLength = 1024, type = 0, size = sizeof(data);
+            if (RegEnumValueW(key, i, name, &nameLength, nullptr, &type, data, &size) != ERROR_SUCCESS)
+                break;
+            std::wstring line = std::wstring(name, nameLength) + L"|" + std::to_wstring(type) + L"|";
+            for (DWORD b = 0; b < size; ++b)
+                line += std::to_wstring(data[b]) + L",";
+            out.push_back(line);
+        }
+        for (DWORD i = 0;; ++i) {
+            wchar_t name[256];
+            DWORD length = 256;
+            if (RegEnumKeyExW(key, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+                break;
+            out.push_back(L"[" + std::wstring(name, length) + L"]");
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const auto has = [](const std::vector<std::wstring>& notes, const wchar_t* text) {
+        return std::any_of(notes.begin(), notes.end(), [&](const std::wstring& n) { return n.find(text) != std::wstring::npos; });
+    };
+
+    ImplicitTarget t = implicit_target(pkg.wstring(), (pkg / L"layer").wstring());
+    check(t.manifest == (pkg / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring() &&
+              t.ledger == (pkg / L"logs" / L"openxr-implicit" / L"HKCU.txt").wstring() && t.root == HKEY_CURRENT_USER &&
+              t.subkey == kImplicitLayersKey,
+          "implicit: this install's value is its layer's manifest, its ledger in logs\\openxr-implicit");
+    const ImplicitTarget build = implicit_target(L"E:\\repo\\build\\Release", L"E:\\repo\\build\\Release");
+    check(build.manifest == L"E:\\repo\\build\\Release\\XR_APILAYER_SIM_qvfr.json",
+          "implicit: a build folder's manifest is the one beside its layer");
+    t.root = base;
+    t.subkey = L"Implicit";
+    t.machineRoot = machine;
+
+    // Someone else's: an enabled and a disabled layer, a string value, a subkey, another install's Sim-QVFR.
+    const std::wstring theirs = L"C:\\Program Files\\Other\\layer.json", theirsOff = L"C:\\Other\\off.json",
+                       otherInstall = L"D:\\Old Sim-QVFR\\layer\\XR_APILAYER_SIM_qvfr.json";
+    put(key, theirs, 0);
+    put(key, theirsOff, 1);
+    put(key, otherInstall, 0);
+    put(machineKey, L"C:\\Program Files\\Sim-QVFR\\layer\\XR_APILAYER_SIM_qvfr.json", 1);
+    const std::wstring text = L"not a layer";
+    RegSetValueExW(key, L"Note", 0, REG_SZ, reinterpret_cast<const BYTE*>(text.c_str()),
+                   static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t)));
+    RegCreateKeyExW(key, L"Sub", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &sub, nullptr);
+    RegCloseKey(sub);
+    const std::vector<std::wstring> before = snapshot();
+
+    ImplicitStatus s = implicit_status(t);
+    check(s.manifestFound && !s.registered && !s.listed && s.others.size() == 2 && has(s.others, L"HKCU: D:\\Old Sim-QVFR") &&
+              has(s.others, L"HKLM: C:\\Program Files\\Sim-QVFR") && has(s.others, L"(off)"),
+          "implicit: status before: not registered; another install's registrations named, with their state");
+
+    // The ledger is written before the value: a ledger that can't be written registers nothing.
+    {
+        ImplicitTarget blocked = t;
+        blocked.ledger = (dir / L"blocked" / L"HKCU.txt").wstring();
+        fs::create_directories(blocked.ledger);  // a folder where the ledger goes: it can't be written
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        check(!register_implicit(blocked, notes, error) && error.find(L"cannot write " + blocked.ledger) == 0 &&
+                  snapshot() == before,
+              "implicit: no ledger, no value: the key exactly as it was");
+    }
+
+    std::vector<std::wstring> notes;
+    std::wstring error;
+    DWORD v = 1;
+    check(register_implicit(t, notes, error) && value(t.manifest, v) && v == 0, "implicit: registered, on (DWORD 0)");
+    std::string ledgerText;
+    Ledger listed;
+    check(read_file(t.ledger, ledgerText) && parse_ledger(ledgerText, listed) &&
+              listed.values == std::vector<std::wstring>{t.manifest} && ledgerText.find("Implicit") != std::string::npos,
+          "implicit: the ledger lists this install's value, and names the key");
+    std::vector<std::wstring> now = snapshot(), others;
+    std::copy_if(now.begin(), now.end(), std::back_inserter(others),
+                 [&](const std::wstring& line) { return line.rfind(t.manifest + L"|", 0) != 0; });
+    check(others == before && now.size() == before.size() + 1,
+          "implicit: every other value and the subkey unchanged, byte for byte");
+    bool backedUp = false;
+    for (fs::directory_iterator it(fs::path(t.ledger).parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        std::string reg;
+        backedUp |= it->path().extension() == L".reg" && read_file(it->path().wstring(), reg) && reg.size() > 2 &&
+                    reg[0] == '\xff' && reg[1] == '\xfe';
+    }
+    check(backedUp, "implicit: a .reg backup of the key as it was, beside the ledger");
+    s = implicit_status(t);
+    check(s.registered && s.on && s.listed && s.others.size() == 2, "implicit: status: registered, on, added by this launcher");
+    const std::vector<std::wstring> lines = implicit_status_lines(t, s);
+    check(lines.size() == 6 && lines[2].find(L"yes, on") != std::wstring::npos &&
+              lines[2].find(L"added by this launcher") != std::wstring::npos,
+          "implicit: the status lines say so");
+
+    // Twice is once: nothing changes, the ledger stays as it was.
+    notes.clear();
+    std::string ledgerAgain;
+    check(register_implicit(t, notes, error) && snapshot() == now && read_file(t.ledger, ledgerAgain) &&
+              ledgerAgain == ledgerText && has(notes, L"already registered by this launcher"),
+          "implicit: registering again changes nothing");
+
+    // A ledger names other values (it is a user-writable file): only this install's own manifest ever comes out.
+    {
+        const std::wstring forged = (dir / L"forged.txt").wstring();
+        write_file(forged, ledger_text(Ledger{{}, {}, {theirs, otherInstall}}));
+        ImplicitTarget f = t;
+        f.ledger = forged;
+        notes.clear();
+        check(unregister_implicit(f, notes) && snapshot() == now && has(notes, L"ignored"),
+              "implicit: values the ledger lists that aren't this install's are left, and said");
+    }
+
+    notes.clear();
+    check(unregister_implicit(t, notes) && !value(t.manifest, v) && snapshot() == before && !fs::exists(t.ledger),
+          "implicit: unregistered: the value out, the key exactly as it was, the ledger gone");
+    notes.clear();
+    check(unregister_implicit(t, notes) && snapshot() == before && has(notes, L"nothing registered"),
+          "implicit: unregistering again does nothing");
+
+    // Switched off by the user (DWORD 1): theirs now, left as it is.
+    notes.clear();
+    check(register_implicit(t, notes, error), "implicit: registered again");
+    put(key, t.manifest, 1);
+    notes.clear();
+    check(unregister_implicit(t, notes) && value(t.manifest, v) && v == 1 && has(notes, L"changed since") && !fs::exists(t.ledger),
+          "implicit: a value switched off is left as it is");
+    s = implicit_status(t);
+    check(s.registered && !s.on && !s.listed, "implicit: status: registered, switched off, not this launcher's any more");
+    notes.clear();
+    check(register_implicit(t, notes, error) && value(t.manifest, v) && v == 1 && has(notes, L"not by this launcher") &&
+              !fs::exists(t.ledger),
+          "implicit: registering over a value that isn't ours leaves it, and lists nothing");
+    RegDeleteValueW(key, t.manifest.c_str());
+    check(snapshot() == before, "implicit: the key back to exactly what it held");
+
+    // No manifest: nothing.
+    {
+        ImplicitTarget missing = t;
+        missing.manifest = (pkg / L"nowhere" / L"XR_APILAYER_SIM_qvfr.json").wstring();
+        notes.clear();
+        check(!register_implicit(missing, notes, error) && error.find(L"missing") != std::wstring::npos && snapshot() == before,
+              "implicit: a missing manifest registers nothing");
+    }
+
+    // No key yet: created (never replaced), and it stays after, empty.
+    RegCloseKey(key);
+    RegDeleteTreeW(base, L"Implicit");
+    notes.clear();
+    check(register_implicit(t, notes, error) && has(notes, L"created"), "implicit: a missing key is created, and said");
+    notes.clear();
+    check(unregister_implicit(t, notes), "implicit: and unregistered");
+    const bool keyStays = RegOpenKeyExW(base, L"Implicit", 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS;
+    check(keyStays && snapshot().empty(), "implicit: the key it created stays, empty");
+    if (keyStays)
+        RegCloseKey(key);
+
+    // A launch from the launcher with the implicit registration there too: one copy only, its own explicit one. The
+    // shipped manifest names the variable the launch sets (DISABLE_<layer>=1), which silences the registered copy, and
+    // the launch's own copy drops it.
+    {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const fs::path shipped = fs::path(self).parent_path() / L"XR_APILAYER_SIM_qvfr.json";
+        std::string manifest;
+        json::Value parsed;
+        const bool read = read_file(shipped.wstring(), manifest) && json::parse(manifest, parsed) && parsed.find("api_layer");
+        const std::string disable = read ? parsed.find("api_layer")->string_at("disable_environment") : "";
+        const LayerPlan none{};
+        const auto vars = launch_variables(none, (dir / L"run-1").wstring(), L"i", L"l", L"r");
+        std::string copied;
+        json::Value copy;
+        const bool written = write_run_folder((dir / L"run-1").wstring(), shipped.wstring(), L"C:\\layer\\sim-qvfr.dll", none, error) &&
+                             read_file((dir / L"run-1" / L"XR_APILAYER_SIM_qvfr.json").wstring(), copied) &&
+                             json::parse(copied, copy) && copy.find("api_layer");
+        check(read && disable == std::string("DISABLE_") + kLayerName && value_of(vars, widen(disable)) == L"1" && written &&
+                  !copy.find("api_layer")->find("disable_environment"),
+              "implicit: a launch silences the registered copy (its disable variable) and loads its own, which has none");
+    }
+
+    // The launcher never starts a game another program starts.
+    const std::wstring refusal = external_start_refusal(ac::kGame);
+    check(refusal.find(L"started from Content Manager; Sim-QVFR loads by itself once registered") != std::wstring::npos &&
+              external_start_refusal(ace::kGame).empty() && external_start_refusal(lmu::kGame).empty() &&
+              external_start_refusal(acc::kGame).empty(),
+          "implicit: the launcher refuses Assetto Corsa only, saying why");
+    {
+        // The launcher itself, on the command line: a dry run of AC refuses and starts nothing.
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const fs::path launcher = fs::path(self).parent_path() / L"sim-qvfr-launcher.exe";
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE read = nullptr, write = nullptr;
+        CreatePipe(&read, &write, &sa, 0);
+        SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = write;
+        PROCESS_INFORMATION pi{};
+        std::wstring command = L"\"" + launcher.wstring() + L"\" --dry-run -ac";
+        const bool started = CreateProcessW(launcher.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                            nullptr, nullptr, &si, &pi) != FALSE;
+        CloseHandle(write);
+        std::string out;
+        char buffer[4096];
+        DWORD got = 0;
+        while (started && ReadFile(read, buffer, sizeof(buffer), &got, nullptr) && got)
+            out.append(buffer, got);
+        DWORD code = 0;
+        if (started) {
+            WaitForSingleObject(pi.hProcess, 30000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(read);
+        check(started && code == 1 && out.find("ERROR: Assetto Corsa is started from Content Manager") != std::string::npos,
+              "implicit: sim-qvfr-launcher --dry-run -ac refuses, saying why");
+    }
+
+    RegCloseKey(machineKey);
+    RegCloseKey(machine);
+    RegCloseKey(base);
+    RegDeleteTreeW(HKEY_CURRENT_USER, scratch.c_str());
+    fs::remove_all(dir, ec);
+}
+
 // The layer DLL's signature before an anti-cheat launch (signature_check.h): the words for each outcome, then the
 // live check on this unsigned test program, a missing file, and a signed program where this PC has one.
 void signature_checks() {
@@ -2023,6 +2279,7 @@ int SIM_QVFR_TEST_MAIN() {
     log_retention_checks();
     log_retention_strict_checks();
     explicit_layers_checks();
+    implicit_layer_checks();
     leftovers_checks();
     return test_result();
 }

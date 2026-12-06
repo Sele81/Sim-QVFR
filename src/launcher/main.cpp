@@ -21,6 +21,9 @@
 //                                            (probe/hang_dump.h)
 //        sim-qvfr-launcher --unregister-after <handle> <ledger>   (from an elevated launch) waits for the game,
 //                                            then takes out the layers registered for it (explicit_layers.h)
+//        sim-qvfr-launcher --register-implicit | --unregister-implicit | --implicit-status   the layer's implicit
+//                                            registration for this user, for a game another program starts (Assetto
+//                                            Corsa from Content Manager; implicit_layer.h), and its status
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +50,7 @@
 #include "../quad/qvfr_settings.h"
 #include "explicit_layers.h"
 #include "game_settings_snapshot.h"
+#include "implicit_layer.h"
 #include "scs_game_config.h"
 #include "launch_plan.h"
 #include "launcher.h"
@@ -521,6 +525,9 @@ void ace_turn_on_single_pass_stereo(bool dryRun, std::vector<std::wstring>& line
 
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).
 int run(bool dryRun, LaunchedGame* launched = nullptr) {
+    // A game another program starts (Content Manager): the implicit registration loads the layer there, not a launch.
+    if (const std::wstring refusal = external_start_refusal(games::launcher_game()); !refusal.empty())
+        return fail(refusal);
     const fs::path here = exe_folder();
     const fs::path layerFolder = layer_folder();
     std::error_code ec;
@@ -947,6 +954,50 @@ int run_and_record(bool dryRun, LaunchedGame* launched = nullptr) {
     return result;
 }
 
+// Command line: report to the console (or pipe) the launcher was started from, if any.
+void attach_cli_out() {
+    cliOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!cliOut || cliOut == INVALID_HANDLE_VALUE) {
+        cliOut = nullptr;
+        if (AttachConsole(ATTACH_PARENT_PROCESS))
+            cliOut = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (cliOut == INVALID_HANDLE_VALUE)
+            cliOut = nullptr;
+    }
+}
+
+// --register-implicit, --unregister-implicit, --implicit-status (implicit_layer.h): what was done, then the status, on
+// the console. What changed the registry is also kept in the ledger's folder, HKCU.log; the status alone writes nothing.
+int implicit_command(const std::wstring& verb) {
+    attach_cli_out();
+    const ImplicitTarget target = implicit_target(exe_folder(), layer_folder());
+    std::vector<std::wstring> notes;
+    bool ok = true;
+    if (_wcsicmp(verb.c_str(), L"--register-implicit") == 0) {
+        std::wstring error;
+        ok = register_implicit(target, notes, error);
+        if (!ok)
+            notes.push_back(L"ERROR: " + error);
+    } else if (_wcsicmp(verb.c_str(), L"--unregister-implicit") == 0) {
+        ok = unregister_implicit(target, notes);
+    }
+    for (const std::wstring& note : notes)
+        say(note);
+    if (!notes.empty()) {
+        const fs::path log = fs::path(target.ledger).parent_path() / L"HKCU.log";
+        std::error_code ec;
+        fs::create_directories(log.parent_path(), ec);
+        std::string text;
+        read_file(log.wstring(), text, 0);
+        for (const std::wstring& note : notes)
+            text += narrow(stamp_now() + L"  " + note) + "\r\n";
+        write_file(log.wstring(), text);
+    }
+    for (const std::wstring& line : implicit_status_lines(target, implicit_status(target)))
+        say(line);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 namespace simqvfr::launcher {
@@ -1199,6 +1250,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
         return unregister_after(handle.c_str(), ledger);
     }
+    if (argv && argc == 2 &&
+        (_wcsicmp(argv[1], L"--register-implicit") == 0 || _wcsicmp(argv[1], L"--unregister-implicit") == 0 ||
+         _wcsicmp(argv[1], L"--implicit-status") == 0)) {  // nothing else either: no settings, no window
+        const std::wstring verb = argv[1];
+        LocalFree(argv);
+        return implicit_command(verb);
+    }
     bool dryRun = false, launchNow = false;
     std::wstring gameArg;  // -lmu, -acc: the game for this run (its id, case ignored); not saved to the ini
     std::wstring request, requestHash;
@@ -1241,15 +1299,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     if (!dryRun && !launchNow)
         return run_window(instance, show);
-    // Command line: report to the console (or pipe) the launcher was started from, if any.
-    cliOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!cliOut || cliOut == INVALID_HANDLE_VALUE) {
-        cliOut = nullptr;
-        if (AttachConsole(ATTACH_PARENT_PROCESS))
-            cliOut = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (cliOut == INVALID_HANDLE_VALUE)
-            cliOut = nullptr;
-    }
+    attach_cli_out();
     if (unknownGame) {
         std::size_t count = 0;
         const games::GameInfo* const* all = games::all_games(count);

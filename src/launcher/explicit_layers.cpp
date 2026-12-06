@@ -86,9 +86,11 @@ bool stamp_running(const ProcessStamp& p) {
     return running;
 }
 
-std::string ledger_text(const Ledger& ledger) {
-    std::string out = std::string(kLedgerHeader) + " (" + narrow(std::wstring(L"HKEY_LOCAL_MACHINE\\") + kExplicitLayersKey) +
-                      "): the values added for one launch, removed when its game exits\r\n";
+std::string ledger_text(const Ledger& ledger, const std::wstring& key) {
+    std::string out = std::string(kLedgerHeader) + " (" +
+                      narrow(key.empty() ? std::wstring(L"HKEY_LOCAL_MACHINE\\") + kExplicitLayersKey : key) +
+                      (key.empty() ? "): the values added for one launch, removed when its game exits\r\n"
+                                   : "): the values Sim-QVFR added there, each taken out only while it still holds DWORD 0\r\n");
     out += "launcher " + std::to_string(ledger.launcher.pid) + " " + std::to_string(ledger.launcher.created) + "\r\n";
     if (ledger.game.pid)
         out += "game " + std::to_string(ledger.game.pid) + " " + std::to_string(ledger.game.created) + "\r\n";
@@ -127,6 +129,10 @@ bool register_layers(HKEY root, const wchar_t* subkey, bool machine, const std::
                      const std::wstring& ledgerPath, const std::wstring& backup, std::vector<std::wstring>& notes,
                      std::wstring& error) {
     const std::wstring where = std::wstring(machine ? L"HKLM\\" : L"HKCU\\") + subkey;
+    // The ledger's header names the key (the elevated launches' HKLM explicit key keeps its old header).
+    const std::wstring header = machine && std::wcscmp(subkey, kExplicitLayersKey) == 0
+                                    ? std::wstring()
+                                    : std::wstring(machine ? L"HKEY_LOCAL_MACHINE\\" : L"HKEY_CURRENT_USER\\") + subkey;
     HKEY key = nullptr;
     const bool existed = RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS;
     if (existed) {
@@ -143,7 +149,7 @@ bool register_layers(HKEY root, const wchar_t* subkey, bool machine, const std::
     ledger.launcher = process_stamp(GetCurrentProcess());
     std::error_code ec;
     fs::create_directories(fs::path(ledgerPath).parent_path(), ec);
-    if (!write_whole(ledgerPath, ledger_text(ledger))) {
+    if (!write_whole(ledgerPath, ledger_text(ledger, header))) {
         error = L"cannot write " + ledgerPath + L"; nothing was registered";
         return false;
     }
@@ -166,7 +172,7 @@ bool register_layers(HKEY root, const wchar_t* subkey, bool machine, const std::
             continue;
         }
         ledger.values.push_back(manifest);
-        if (!write_whole(ledgerPath, ledger_text(ledger))) {
+        if (!write_whole(ledgerPath, ledger_text(ledger, header))) {
             ledger.values.pop_back();
             error = L"cannot write " + ledgerPath;
             ok = false;
@@ -183,7 +189,9 @@ bool register_layers(HKEY root, const wchar_t* subkey, bool machine, const std::
     }
     RegCloseKey(key);
     if (!ok) {
-        unregister_layers(root, subkey, ledgerPath, notes);
+        // What this call listed it added itself (the ledger was written fresh above): all of it comes out again, whatever
+        // folder it is in (an implicit registration's manifest isn't in a run folder).
+        unregister_listed(root, subkey, ledgerPath, [](const std::wstring&) { return true; }, notes);
         return false;
     }
     return true;
@@ -199,6 +207,12 @@ bool ledger_game_started(const std::wstring& ledgerPath, const ProcessStamp& gam
 }
 
 bool unregister_layers(HKEY root, const wchar_t* subkey, const std::wstring& ledgerPath, std::vector<std::wstring>& notes) {
+    return unregister_listed(root, subkey, ledgerPath,
+                             [&](const std::wstring& value) { return in_a_run_folder(value, ledgerPath); }, notes);
+}
+
+bool unregister_listed(HKEY root, const wchar_t* subkey, const std::wstring& ledgerPath,
+                       const std::function<bool(const std::wstring&)>& ours, std::vector<std::wstring>& notes) {
     std::string text;
     if (!read_file(ledgerPath, text))
         return true;  // nothing listed
@@ -221,8 +235,8 @@ bool unregister_layers(HKEY root, const wchar_t* subkey, const std::wstring& led
     }
     std::vector<std::wstring> left;  // still ours, not taken out
     for (const std::wstring& v : ledger.values) {
-        if (!in_a_run_folder(v, ledgerPath)) {
-            notes.push_back(L"not a manifest in one of our run folders, ignored (left as it is): " + v);
+        if (!ours(v)) {
+            notes.push_back(L"not a value of ours, ignored (left as it is): " + v);
             continue;
         }
         DWORD type = 0, data = 1, size = sizeof(data);
@@ -244,7 +258,10 @@ bool unregister_layers(HKEY root, const wchar_t* subkey, const std::wstring& led
         return true;
     }
     ledger.values = left;
-    write_whole(ledgerPath, ledger_text(ledger));
+    // Its own header kept (the key it names): only the lines after it are rewritten.
+    std::string rewritten = ledger_text(ledger);
+    rewritten.replace(0, rewritten.find('\n') + 1, text.substr(0, text.find('\n') + 1));
+    write_whole(ledgerPath, rewritten);
     return false;
 }
 
