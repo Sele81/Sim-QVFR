@@ -1,0 +1,197 @@
+// Offline check of the layer's implicit start (layer/implicit_start.h) and the gate that keeps it inert elsewhere
+// (games/game.h current_game): the package paths for a package and a build folder, which process counts as a game with
+// and without the launcher's variables, the run copy of the settings, and the built sim-qvfr.dll negotiated in a copy of
+// this program named acs.exe (set up: run folder, settings, launch.txt, session log) and AssettoCorsaEVO.exe (nothing
+// made anywhere).
+#include <windows.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "games/ac/game.h"
+#include "games/ace/game.h"
+#include "games/lmu/game.h"
+#include "games/rf2/game.h"
+#include "layer/implicit_start.h"
+#include "layer_chain.h"
+#include "test_util.h"
+
+using namespace simqvfr;
+namespace fs = std::filesystem;
+namespace implicit = simqvfr::layer::implicit;
+
+namespace {
+
+constexpr const wchar_t* kVariables[] = {L"SIM_QVFR_INI", L"SIM_QVFR_LOG", L"SIM_QVFR_RUNTIME_INFO", L"SIM_QVFR_SETTINGS",
+                                         L"SIM_QVFR_LOG_LEVEL", L"SIM_QVFR_CHAIN", L"SIM_QVFR_LAUNCH"};
+
+void put_file(const fs::path& path, const std::string& text) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+std::wstring ini_value(const fs::path& ini, const wchar_t* section, const wchar_t* key) {
+    wchar_t value[256] = {};
+    GetPrivateProfileStringW(section, key, L"<none>", value, 256, ini.c_str());
+    return value;
+}
+
+// Every file and folder under `root`, relative, sorted.
+std::vector<std::wstring> listing(const fs::path& root) {
+    std::vector<std::wstring> out;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+        out.push_back(fs::relative(it->path(), root, ec).wstring());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// This program as `exe`, started with `arguments`, waited for; its exit code (-1: it didn't start).
+int run_copy(const fs::path& exe, const std::wstring& arguments) {
+    for (const wchar_t* v : kVariables)  // a start without the launcher: none of its variables
+        SetEnvironmentVariableW(v, nullptr);
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    std::wstring command = L"\"" + exe.wstring() + L"\" " + arguments;
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return -1;
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
+    // The child (a copy of this program under a game's name): the layer from the manifest folder argv[2], negotiated.
+    if (argc > 2 && std::strcmp(argv[1], "--negotiate") == 0) {
+        chain::Layer layer;
+        std::string why;
+        return chain::load(fs::path(argv[2]).wstring(), "XR_APILAYER_SIM_qvfr", layer, why) ? 0 : 3;
+    }
+
+    // The package's root: a package's layer\ folder's parent, a build folder itself.
+    check(implicit::package_root(L"C:\\Sim-QVFR\\layer") == L"C:\\Sim-QVFR" &&
+              implicit::package_root(L"C:\\Sim-QVFR\\Layer\\") == L"C:\\Sim-QVFR" &&
+              implicit::package_root(L"E:\\repo\\build\\Release") == L"E:\\repo\\build\\Release",
+          "implicit: the package root of a package's layer folder, and of a build folder");
+    {
+        const implicit::Paths p = implicit::paths_for(L"C:\\Sim-QVFR\\layer", L"ac", L"20261206-101112");
+        check(p.root == L"C:\\Sim-QVFR" && p.settings == L"C:\\Sim-QVFR\\sim-qvfr.ini" &&
+                  p.runFolder == L"C:\\Sim-QVFR\\games\\ac\\logs\\run-20261206-101112" &&
+                  p.ini == L"C:\\Sim-QVFR\\games\\ac\\logs\\run-20261206-101112\\sim-qvfr.ini" &&
+                  p.launchText == L"C:\\Sim-QVFR\\games\\ac\\logs\\run-20261206-101112\\launch.txt" &&
+                  p.log == L"C:\\Sim-QVFR\\games\\ac\\logs\\session-20261206-101112.log" &&
+                  p.runtimeInfo == L"C:\\Sim-QVFR\\runtime.ini",
+              "implicit: a package's paths, as the launcher's own launch lays them out");
+        const implicit::Paths b = implicit::paths_for(L"E:\\repo\\build\\Release", L"ac", L"20261206-101112");
+        check(b.root == L"E:\\repo\\build\\Release" && b.settings == L"E:\\repo\\build\\Release\\sim-qvfr.ini" &&
+                  b.log == L"E:\\repo\\build\\Release\\games\\ac\\logs\\session-20261206-101112.log" &&
+                  b.runtimeInfo == L"E:\\repo\\build\\Release\\runtime.ini",
+              "implicit: a build folder's paths (the launcher and the layer side by side)");
+    }
+
+    // The gate: without the launcher's variables only Assetto Corsa (externalStart) is a game; with them, any.
+    check(games::gate_game(L"acs.exe", false) == &ac::kGame && games::gate_game(L"ACS.EXE", false) == &ac::kGame &&
+              games::gate_game(L"acs.exe", true) == &ac::kGame,
+          "gate: acs.exe is a game without the launcher's variables (and with them)");
+    check(!games::gate_game(L"AssettoCorsaEVO.exe", false) && !games::gate_game(L"Le Mans Ultimate.exe", false) &&
+              !games::gate_game(L"rFactor2.exe", false) && !games::gate_game(L"explorer.exe", false) &&
+              !games::gate_game(nullptr, false),
+          "gate: ACE, LMU, rF2 and any other process are no game without the launcher's variables");
+    check(games::gate_game(L"AssettoCorsaEVO.exe", true) == &ace::kGame &&
+              games::gate_game(L"Le Mans Ultimate.exe", true) == &lmu::kGame &&
+              games::gate_game(L"rFactor2.exe", true) == &rf2::kGame && !games::gate_game(L"explorer.exe", true),
+          "gate: with the launcher's variables they are, as before");
+    check(implicit::start_game(L"acs.exe", false) == &ac::kGame && !implicit::start_game(L"acs.exe", true) &&
+              !implicit::start_game(L"AssettoCorsaEVO.exe", false) && !implicit::start_game(L"rFactor2.exe", false),
+          "implicit: the start runs in acs.exe without the launcher's variables only");
+    check(ac::kGame.externalStart && !ace::kGame.externalStart && !lmu::kGame.externalStart && !rf2::kGame.externalStart &&
+              std::wstring(ac::kGame.exeName) == L"acs.exe" && std::wstring(ac::kGame.steamAppId) == L"244210" &&
+              std::wstring(ac::kGame.openComposite) == L"system\\x64\\openvr_api.dll" && ac::kGame.anyBuild,
+          "games: Assetto Corsa's identity (externalStart, acs.exe, 244210, OpenComposite in system\\x64)");
+    check(!games::current_game(), "gate: this test program is no game");
+
+    const fs::path dir = temp_path(L"simqvfr-implicit-start-test");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    // The run copy of the settings: the launcher's ini, the game's own copy's keys over it when the launcher shows
+    // another game, [launcher] game the game's.
+    {
+        const fs::path settings = dir / L"copy" / L"sim-qvfr.ini", into = dir / L"copy" / L"run.ini";
+        put_file(settings, "[launcher]\r\ngame=lmu\r\n[experiment]\r\nmode=views4\r\nperiphery_scale=50\r\n[quad]\r\ngaze=1\r\n");
+        check(implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                  ini_value(into, L"experiment", L"periphery_scale") == L"50" && ini_value(into, L"launcher", L"game") == L"ac" &&
+                  ini_value(into, L"quad", L"gaze") == L"1",
+              "implicit: no copy of the game's yet: the launcher's settings as they are, the game named");
+        put_file(dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini",
+                 "[experiment]\r\nperiphery_scale=70\r\n[profiles]\r\ncurrent=Mine\r\n");
+        check(implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                  ini_value(into, L"experiment", L"periphery_scale") == L"70" &&
+                  ini_value(into, L"experiment", L"mode") == L"views4" && ini_value(into, L"profiles", L"current") == L"Mine" &&
+                  ini_value(into, L"launcher", L"game") == L"ac" && ini_value(settings, L"experiment", L"periphery_scale") == L"50",
+              "implicit: the game's own copy over the launcher's settings, the launcher's ini untouched");
+        put_file(settings, "[launcher]\r\ngame=ac\r\n[experiment]\r\nperiphery_scale=55\r\n");
+        check(implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) && read_text(into.wstring()) == read_text(settings.wstring()),
+              "implicit: the launcher showing the game: its ini copied as it is");
+        check(!implicit::copy_settings((dir / L"copy" / L"none.ini").wstring(), L"ac", (dir / L"copy" / L"none-run.ini").wstring()),
+              "implicit: no launcher settings, no copy");
+    }
+
+    // The built layer in a package (layer\ beside the launcher's settings), negotiated by a copy of this program.
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const fs::path pkg = dir / L"pkg", layerDir = pkg / L"layer";
+    fs::create_directories(layerDir);
+    fs::copy_file(fs::path(self).parent_path() / L"sim-qvfr.dll", layerDir / L"sim-qvfr.dll", ec);
+    put_file(layerDir / L"XR_APILAYER_SIM_qvfr.json",
+             "{\"file_format_version\":\"1.0.0\",\"api_layer\":{\"name\":\"XR_APILAYER_SIM_qvfr\",\"library_path\":\".\\\\sim-qvfr.dll\","
+             "\"api_version\":\"1.0\",\"implementation_version\":\"1\",\"disable_environment\":\"DISABLE_XR_APILAYER_SIM_qvfr\"}}");
+    put_file(pkg / L"sim-qvfr.ini", "[launcher]\r\ngame=ace\r\ndebug_logs=2\r\n[experiment]\r\nmode=off\r\n");
+    const fs::path games = dir / L"game";
+    fs::create_directories(games);
+    fs::copy_file(self, games / L"AssettoCorsaEVO.exe", ec);
+    fs::copy_file(self, games / L"acs.exe", ec);
+    const std::wstring arguments = L"--negotiate \"" + layerDir.wstring() + L"\"";
+
+    const std::vector<std::wstring> before = listing(dir);
+    check(run_copy(games / L"AssettoCorsaEVO.exe", arguments) == 0 && listing(dir) == before,
+          "inert: ACE started without the launcher negotiates the layer and nothing is made anywhere");
+
+    check(run_copy(games / L"acs.exe", arguments) == 0, "implicit: acs.exe negotiates the layer");
+    const fs::path logs = pkg / L"games" / L"ac" / L"logs";
+    fs::path run, session;
+    for (fs::directory_iterator it(logs, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (name.rfind(L"run-", 0) == 0)
+            run = it->path();
+        else if (name.rfind(L"session-", 0) == 0)
+            session = it->path();
+    }
+    check(!run.empty() && !session.empty() &&
+              run.filename().wstring().substr(4) + L".log" == session.filename().wstring().substr(8),
+          "implicit: a run folder and its session log, paired by their stamp");
+    check(ini_value(run / L"sim-qvfr.ini", L"launcher", L"game") == L"ac" &&
+              ini_value(run / L"sim-qvfr.ini", L"experiment", L"mode") == L"off",
+          "implicit: the settings copied into the run folder, for the game");
+    const std::string launch = read_text((run / L"launch.txt").wstring());
+    check(launch.find("implicit start") != std::string::npos && launch.find("acs.exe") != std::string::npos &&
+              launch.find("sim_qvfr_tests.exe") != std::string::npos && launch.find("rights:") != std::string::npos,
+          "implicit: launch.txt says implicit start, the game, who started it and its rights");
+    const std::string log = read_text(session.wstring());
+    check(log.find("debug level") != std::string::npos && log.find("implicit start: Assetto Corsa") != std::string::npos &&
+              log.find("Loader negotiated") != std::string::npos,
+          "implicit: the session log at debug level ([launcher] debug_logs), the start's line first, then the layer's");
+    check(!fs::exists(layerDir / L"logs") && !fs::exists(pkg / L"logs"), "implicit: nothing logged beside the layer");
+
+    fs::remove_all(dir, ec);
+    return test_result();
+}

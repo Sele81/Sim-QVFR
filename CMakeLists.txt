@@ -334,7 +334,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp)
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -569,6 +569,14 @@ target_compile_definitions(layer_chain_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_compile_options(layer_chain_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(layer_chain_test PRIVATE sim_qvfr_core)
 add_dependencies(layer_chain_test sim_qvfr)
+# Offline check of the layer's implicit start and the gate that keeps it inert elsewhere (tests/implicit_start_test.cpp):
+# it negotiates the built sim-qvfr.dll in copies of the test program named after games.
+sim_qvfr_test(implicit_start_test tests/implicit_start_test.cpp)
+target_include_directories(implicit_start_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(implicit_start_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(implicit_start_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(implicit_start_test PRIVATE sim_qvfr_core)
+add_dependencies(implicit_start_test sim_qvfr)
 
 # Offline check of the D3D12 swapchain-write trace on a WARP device (tests/d3d12_trace_test.cpp).
 sim_qvfr_test(d3d12_trace_test tests/d3d12_trace_test.cpp)
