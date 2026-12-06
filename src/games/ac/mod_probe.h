@@ -7,11 +7,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "mod_api.h"
@@ -36,6 +36,7 @@ public:
     void session_start(void* device);
     void session_end();
     void frame_end();
+    void fault(const char* where);
 
     // The observers' work (the static thunks in mod_probe.cpp call these on the render thread).
     void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
@@ -44,20 +45,35 @@ public:
     void on_update(void* context, void* resource);
     void on_resolve(void* context, void* source);
     void on_bind(void* context, int32_t entry, uint32_t start, uint32_t count, void* const* items);
+    void on_clear(void* context, void* view, bool depth);
 
 private:
     enum class Mode { Idle, Describe, Sample };
+    static constexpr int kSlots = 14;  // constant-buffer slots 0-13 looked at
     struct Writes {
         uint32_t map = 0, update = 0;
+    };
+    // What an eye's first scene draw had bound (a scene group that starts an eye by either rule).
+    struct EyeStart {
+        uint32_t pass = 0;
+        uint32_t vsSizes[kSlots] = {};  // byte size per slot, 0 none
+        uint32_t psSizes[kSlots] = {};
+        const void* slot13 = nullptr;
     };
     // One eye's cbCamera, copied on the GPU at its first draw and read back frames later.
     struct CameraCopy {
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;
-        int eye = 0;
+        uint32_t pass = 0;
         const void* buffer = nullptr;
         bool read = false, zero = false;
         uint8_t bytes[kCameraBytes] = {};
+    };
+    // A described frame's two eyes (their first scene groups), for the camera lines once the copies are back.
+    struct FrameEyes {
+        uint64_t frame = 0;
+        uint32_t pass[2] = {};
+        bool logged = false;
     };
 
     void log(const std::string& line) const;
@@ -68,11 +84,14 @@ private:
     void begin_frame(uint64_t frame);
     void finish_frame();
     void describe_finished_frame();
+    void summarize_finished_frame();
     Target describe_view(void* view, bool depth);
-    void eye_pass_draw(ID3D11DeviceContext* context, Pass& pass, Eye& eye, bool opened);
-    void capture_camera(ID3D11DeviceContext* context, int eye, bool describe);
+    void scene_draw(ID3D11DeviceContext* context, Pass& pass);
+    void eye_start(ID3D11DeviceContext* context, const Pass& pass, bool describe);
     void try_read_copies(ID3D11DeviceContext* context);
     void log_cameras();
+    const CameraCopy* copy_for(uint64_t frame, uint32_t pass) const;
+    bool copies_pending() const;
 
     const SqvfrHost* host_;
     ProbeSettings settings_;
@@ -92,29 +111,27 @@ private:
     // The render thread's own (reset at each install).
     uint64_t current_ = UINT64_MAX;
     Mode mode_ = Mode::Idle;
-    bool quiet_ = false;  // no eye pass in kQuietAfter frames: only every ac_probe_every-th frame looks again
+    bool quiet_ = false;  // no eye in kQuietAfter frames: only every ac_probe_every-th frame looks again
     uint32_t framesWithoutEye_ = 0;
     FrameOutline outline_;
     std::unordered_map<const void*, Target> views_;
     std::unordered_map<const void*, Writes> writes_;
-    std::unordered_set<const void*> shaders_[2];
-    bool cameraTaken_[2] = {};
-    const void* vsSlot0_ = nullptr;
+    std::vector<EyeStart> starts_;
+    uint32_t startTaken_ = UINT32_MAX;  // the pass whose first draw was looked at as an eye start
     const void* vsSlot13_ = nullptr;
     const void* camera_ = nullptr;  // cbCamera as recognised (compared only)
     std::vector<CameraCopy> copies_;
-    uint64_t copiesLogged_ = 0;
-    uint64_t lastCopyFrame_ = 0;
+    std::vector<FrameEyes> frameEyes_;
+    uint64_t summaryFrame_ = 0;
+    std::chrono::steady_clock::time_point summaryTime_{};
 
     // Across sessions (the process).
     uint32_t described_ = 0;
+    uint16_t vsEver_ = 0, psEver_ = 0;  // constant-buffer slots bound at the described frames' eye scene draws
     bool noEyeSaid_ = false;
     bool slot13Said_ = false;
     uint64_t slot13Binds_ = 0;
     bool faultSaid_ = false;
-
-public:
-    void fault(const char* where);
 };
 
 // The observers for host->d3d11_hooks_install, bound to `probe` (one per process).

@@ -1258,6 +1258,7 @@ void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
         f[18] = offAxis;  // the projection's term at +72
         f[21] = 0.78f;
         f[30] = 1;
+        f[48] = offAxis * 0.1f;  // the camera's position (+192): the eyes 5 cm apart
         f[56] = kW;
         f[57] = kH;
         std::memcpy(m.pData, f, sizeof(f));
@@ -1265,6 +1266,7 @@ void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
     };
     const auto eye = [&](float offAxis, ID3D11RenderTargetView* final) {
         write_camera(offAxis);
+        context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);  // the eye's start (the clear rule)
         ID3D11RenderTargetView* rtv = sceneRtv.Get();
         context->OMSetRenderTargets(1, &rtv, dsv.Get());
         ID3D11Buffer* cb = camera.Get();
@@ -1336,23 +1338,33 @@ void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
     check(has("frame 0 described (1 of 3)") && has("frame 2 described (3 of 3)") && !has("described (4 of 3)") &&
               has("3 frames described; from here one summary line every 600 frames"),
           "the probe's log: the first three frames with eyes described, then summaries");
-    check(has("eye A: first pass into an MSAA x4 colour target with depth at the offered 64x48") &&
-              has("eye B: pass") && has("after eye A's 1 post pass and its resolve (the same target)"),
-          "the probe's log: eye A and eye B recognised by structure, and how");
+    check(has("2 eyes by the clear rule (clear rule 2 eyes (2 eye-size MSAA depth clears), final rule 2 eyes)") &&
+              has("eye A: clear rule: the eye-size MSAA depth was cleared before pass 0, its first scene group pass 0") &&
+              has("eye B: clear rule: the eye-size MSAA depth was cleared before pass 2") &&
+              has("clear before pass 0: eye-size MSAA depth 64x48 D32_FLOAT x4"),
+          "the probe's log: eye A and eye B by the clear rule, the clears in the outline");
+    check(has("1 scene group from pass 0 into 64x48 R16G16B16A16_FLOAT x4") && has("2 scene draws") &&
+              has("0 side passes between its groups"),
+          "the probe's log: each eye's scene groups, draws and side passes");
+    check(has("eye A at its first scene draw: VS constant buffers 0:320 1:- 2:-") && has("nothing at VS slot 13") &&
+              has("VS constant-buffer slots never bound (0-13): 1 2 3 4 5 6 7 8 9 10 11 12 13; PS: 0 1 2"),
+          "the probe's log: the constant-buffer slots at each eye's start and those never bound");
     check(has("64x48 R16G16B16A16_FLOAT x4") && has("depth 64x48 D32_FLOAT x4") && has("plain 1, instanced 1"),
           "the probe's log: the passes' targets and draws by kind");
     check(has("largest instance count 5") && has("distinct vertex shaders 0"), "the probe's log: the multi-view counts");
-    check(has("eye A ended in pass") && has("64x48 R8G8B8A8_UNORM x1") && has("the eyes' final targets are two textures"),
+    check(has("eye A ended in 64x48 R8G8B8A8_UNORM x1") && has("last drawn at pass 1, 1 pass drew into it") &&
+              has("the eyes' final targets are two textures"),
           "the probe's log: the final target each eye ended in");
     check(has("cbCamera") && has("written 2 times (Map/Unmap 2, UpdateSubresource 0)"),
           "the probe's log: cbCamera recognised and its writes counted");
-    check(has("projection [0.62 0 -0.25 0]") && has("off-axis (+72) 0.25") && has("screen (+224) 64 48") &&
+    check(has("projection (+64) [0.62 0 -0.25 0]") && has("off-axis (+72) 0.25") && has("screen (+224) 64 48") &&
+              has("position (+192) -0.025 0 0 0") && has("positions 0.0500 m apart") &&
               has("cbCamera is the same buffer object for both eyes; eyes A and B: projections differ only in the "
                   "off-axis term (+72): -0.25 / 0.25"),
           "the probe's log: each eye's camera read back from a GPU copy, the eyes differing only off-axis");
     check(has("VS constant-buffer slot 13"), "the probe's log: a buffer at VS slot 13 noticed");
-    check(has("summary frame 600: 2 eye scene pass groups, draws eye A 2 eye B 2, 4 passes 6 draws, cbCamera writes 2 "
-              "(Map 2, UpdateSubresource 0), VS slot 13 binds so far 1") &&
+    check(has("summary frame 600: 2 eyes by the clear rule, scene draws A 2 (1 group), B 2 (1 group); 4 passes 6 draws; "
+              "cbCamera writes 2 (Map 2, UpdateSubresource 0); VS slot 13 binds so far 1; ") &&
               !has("summary frame 0"),
           "the probe's log: a summary line every 600 frames after the described ones, in a later session too");
 }
