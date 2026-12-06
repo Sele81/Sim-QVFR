@@ -115,6 +115,17 @@ inline bool view_rect(const SqvfrHost* host, int32_t view, uint32_t targetWidth,
     return host->view_rect(host, view, targetWidth, targetHeight, &out) != 0;
 }
 
+// Where view `view` sits inside its own eye's image, for separate views with room beside each eye
+// (SqvfrHost::view_rect_in_image): false before qvfr_start, for another layout, or from a core without the entry.
+inline bool view_rect_in_image(const SqvfrHost* host, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                               SqvfrRect& out) {
+    out = sized<SqvfrRect>();
+    if (!host || host->size < offsetof(SqvfrHost, view_rect_in_image) + sizeof(host->view_rect_in_image) ||
+        !host->view_rect_in_image)
+        return false;
+    return host->view_rect_in_image(host, view, imageWidth, imageHeight, &out) != 0;
+}
+
 // The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
 // multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
 // read slot 13, kMultiViewRemapSlot).

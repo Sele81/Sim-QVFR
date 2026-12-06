@@ -655,6 +655,16 @@ typedef struct SqvfrHost {
      * already made), the log saying why, and the slots stay as they were. Not called: the defaults, for every twin
      * exactly as before. sqvfr::multi_view_shaders_slots (mod.hpp) wraps it. */
     int32_t (*multi_view_shaders_slots)(uint32_t vertexRemapSlot, uint32_t pixelRemapSlot);
+    /* For a game whose views are separate images with room for each focus view beside its eye (qvfr_separate_views
+     * with the multi-view layout: the core offers each eye an image of the outer view's shape, beside_scale times its
+     * size): where view `view` (0, 1 the eyes; 2, 3 their focus views) sits inside its own eye's image of `imageWidth`
+     * x `imageHeight`. The eye at the image's top-left, its focus view beside it from the eye's right edge, top-aligned;
+     * at the launch's sizes, or the live ones from the last qvfr_set_live_layout. `out` an out struct. 1, or 0 (`out`
+     * untouched) before qvfr_start, for a view outside 0-3, or when the game's layout isn't separate views with that
+     * room (view_rect answers the double-wide and eye-column layouts). `host` is this table.
+     * sqvfr::view_rect_in_image (mod.hpp) wraps it. */
+    int32_t (*view_rect_in_image)(const struct SqvfrHost* host, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                                  SqvfrRect* out);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

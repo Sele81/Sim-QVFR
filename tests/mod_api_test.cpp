@@ -953,7 +953,8 @@ void host_table_filled() {
               h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
-              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots,
+              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
+              h.view_rect_in_image,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -1151,6 +1152,92 @@ void host_view_rects() {
     older.width = -5;
     check(h.view_rect(&h, 3, W, H, &older) == 1 && older.left == want.left && older.width == -5,
           "view_rect: an older out struct written only as far as its size");
+}
+
+// Separate views with room beside each eye (SqvfrHost::view_rect_in_image): each view's rect in its own eye's image, from
+// the layout's own maths (Views4Layout: beside_scale, layer_width, views4_live_one_size); 0 for another layout.
+void host_view_rects_in_image() {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    struct Separate final : sqvfr::Mod {
+        int32_t has_qvfr() override { return 1; }
+        int32_t qvfr_separate_views() override { return 1; }
+        bool qvfr_start(const SqvfrQvfrStart&) override { return true; }
+    } mod;
+    const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    std::string why;
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    if (!a) {
+        check(false, "view_rect_in_image: the table is taken");
+        return;
+    }
+    // Periphery 50%, focus views 60% x 45% of the native eye: the image the outer view's shape, beside_scale() times it.
+    QvfrStart s;
+    s.layout = simqvfr::views4_layout(0.5, 0.6, 0.45);
+    s.layout.secondViewRoom = s.layout.secondViewBeside = true;
+    check(a->qvfr_start(s), "view_rect_in_image: QVFR started (separate views, room beside)");
+    const Views4Layout& l = s.layout;
+    const int native = 2000;
+    const int W = static_cast<int>(l.layer_width() * native), H = static_cast<int>(l.layer_height() * native);
+    SqvfrRect r[4];
+    bool all = true;
+    for (int v = 0; v < 4; ++v) {
+        r[v] = sqvfr::sized<SqvfrRect>();
+        all = all && h.view_rect_in_image(&h, v, W, H, &r[v]) == 1;
+    }
+    char what[300];
+    std::snprintf(what, sizeof(what),
+                  "view_rect_in_image: image %dx%d (beside_scale %.4f): eye %dx%d at 0,0, focus %dx%d at %d,%d", W, H,
+                  l.beside_scale(), r[0].width, r[0].height, r[2].width, r[2].height, r[2].left, r[2].top);
+    // The eye: the outer view's size (the image 1 / beside_scale of it each way); its focus view beside it at its own
+    // size, inside the image.
+    check(all && r[0].left == 0 && r[0].top == 0 && std::abs(r[0].width - native * l.outer_width()) <= 1 &&
+              std::abs(r[0].height - native * l.outer_height()) <= 1 &&
+              std::abs(r[0].width - W / l.beside_scale()) <= 1 && r[2].left == r[0].width && r[2].top == 0 &&
+              std::abs(r[2].width - native * l.focus) <= 1 && std::abs(r[2].height - native * l.focusHeight) <= 1 &&
+              r[2].left + r[2].width <= W && r[2].height <= H && r[1].width == r[0].width && r[3].left == r[2].left &&
+              r[3].width == r[2].width,
+          what);
+    SqvfrRect viaHelper;
+    check(sqvfr::view_rect_in_image(&h, 2, W, H, viaHelper) && viaHelper.left == r[2].left && viaHelper.width == r[2].width,
+          "view_rect_in_image: mod.hpp's helper");
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, view_rect_in_image));
+    check(!sqvfr::view_rect_in_image(&oldCore, 2, W, H, viaHelper), "view_rect_in_image: a core without it, the helper says so");
+    SqvfrRect untouched = sqvfr::sized<SqvfrRect>();
+    untouched.left = 77;
+    check(h.view_rect_in_image(&h, 4, W, H, &untouched) == 0 && h.view_rect_in_image(&h, -1, W, H, &untouched) == 0 &&
+              h.view_rect_in_image(&h, 0, 0, H, &untouched) == 0 && untouched.left == 77 &&
+              h.view_rect_in_image(&h, 0, W, H, nullptr) == 0,
+          "view_rect_in_image: none for a view outside 0-3 or an empty image");
+    // Live sizes (the layer's live layout for separate views): periphery 40%, focus 50% x 40%, as the layer lays them out.
+    const Views4Layout live = simqvfr::views4_live_one_size(l, 0.4, 0.5, 0.4);
+    a->qvfr_set_live_layout(live);
+    SqvfrRect e = sqvfr::sized<SqvfrRect>(), f = sqvfr::sized<SqvfrRect>();
+    const bool liveOk = h.view_rect_in_image(&h, 0, W, H, &e) == 1 && h.view_rect_in_image(&h, 2, W, H, &f) == 1;
+    std::snprintf(what, sizeof(what), "view_rect_in_image: live, eye %dx%d, focus %dx%d at %d", e.width, e.height, f.width,
+                  f.height, f.left);
+    check(liveOk && std::abs(e.width - 2 * live.width[0] * W) <= 1 && std::abs(e.width - native * 0.4 * l.cropWidth) <= 1 &&
+              std::abs(e.height - native * 0.4) <= 1 && f.left == e.width && std::abs(f.width - native * 0.5) <= 1 &&
+              std::abs(f.height - native * 0.4) <= 1,
+          what);
+    // Another layout: no room (the layer without multi-view), or twice each way (lmu_mvr_beside=0), or eye columns.
+    QvfrStart plain;
+    plain.layout = simqvfr::views4_layout(0.5, 0.6, 0.45);
+    a->qvfr_start(plain);
+    SqvfrRect none = sqvfr::sized<SqvfrRect>();
+    const bool noRoom = h.view_rect_in_image(&h, 0, W, H, &none) == 0;
+    plain.layout.secondViewRoom = true;
+    a->qvfr_start(plain);
+    check(noRoom && h.view_rect_in_image(&h, 2, W, H, &none) == 0,
+          "view_rect_in_image: 0 without room beside the eyes (no multi-view, or twice each way)");
+    Recorder columns;
+    simqvfr::mod_api::AdapterMod columnsMod(columns);
+    const SqvfrMod ct = sqvfr::mod_table(columnsMod, "testgame");
+    auto c = PluginAdapter::create(&test_game(), &ct, why);
+    if (c) {
+        c->qvfr_start(s);
+        check(h.view_rect_in_image(&h, 0, W, H, &none) == 0, "view_rect_in_image: 0 for eye columns (view_rect's)");
+    }
 }
 
 // The patching services (mod_ext.h sqvfr.game_code) only for a table the core marked first-party: a community mod's
@@ -2753,6 +2840,7 @@ int SIM_QVFR_TEST_MAIN() {
     host_table_filled();
     game_code_first_party_only();
     host_view_rects();
+    host_view_rects_in_image();
     mod_reads_its_settings();
     sdk_example_loads();
     ac_mod_loads();

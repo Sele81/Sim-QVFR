@@ -361,6 +361,41 @@ inline ViewRect views4_rect_eye_columns(const Views4Layout& l, int view, int tar
     return r;
 }
 
+// Separate views with room beside each eye (Views4Layout::beside(): LMU's multi-view layout): view `view`'s rect inside
+// its own eye's image of `imageWidth` x `imageHeight` (the image the layer offered, layer_width() x layer_height() of the
+// native eye, or any image the game made of that shape). The eye (views 0-1) at the image's top-left at its size, the
+// focus view (2-3) beside it from the eye's right edge, top-aligned (where LMU's pass draws it: the eye's corner, then
+// its focus view), clamped to the image. Sizes are the launch's, or with `live` the live layout's
+// (views4_live_one_size: width[v] and height[v] half the view's share of the layer). False for any other layout.
+inline bool views4_rect_beside(const Views4Layout& l, int view, int imageWidth, int imageHeight, ViewRect& out) {
+    if (!l.beside() || view < 0 || view > 3 || imageWidth <= 0 || imageHeight <= 0)
+        return false;
+    const double layerW = l.layer_width(), layerH = l.layer_height();
+    if (!(layerW > 0) || !(layerH > 0))
+        return false;
+    const auto pixels = [](double fraction, int size) { return static_cast<int>(std::floor(fraction * size + 1e-6)); };
+    const auto share = [&](int v, bool across) {
+        if (l.live)
+            return 2 * (across ? l.width[v] : l.height[v]);
+        if (across)
+            return (v < 2 ? l.outer_width() : l.focus) / layerW;
+        return (v < 2 ? l.outer_height() : l.focusHeight) / layerH;
+    };
+    const int eye = view & 1;
+    const int eyeWidth = std::clamp(pixels(share(eye, true), imageWidth), 1, imageWidth);
+    ViewRect r;
+    if (view < 2) {
+        r.width = eyeWidth;
+        r.height = std::clamp(pixels(share(eye, false), imageHeight), 1, imageHeight);
+    } else {
+        r.left = std::min(eyeWidth, imageWidth - 1);
+        r.width = std::clamp(pixels(share(view, true), imageWidth), 1, imageWidth - r.left);
+        r.height = std::clamp(pixels(share(view, false), imageHeight), 1, imageHeight);
+    }
+    out = r;
+    return true;
+}
+
 // The rect as a texture region (u0, v0, du, dv) of a target of that size.
 inline void views4_uv(const Views4Layout& l, int view, int targetWidth, int targetHeight, float (&uv)[4]) {
     const ViewRect r = views4_rect(l, view, targetWidth, targetHeight);

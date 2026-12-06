@@ -522,6 +522,25 @@ int32_t host_view_rect(const SqvfrHost*, int32_t view, uint32_t targetWidth, uin
     return 1;
 }
 
+// Separate views with room beside each eye (SqvfrHost::view_rect_in_image): each view's rect in its own eye's image.
+int32_t host_view_rect_in_image(const SqvfrHost*, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                                SqvfrRect* out) {
+    if (!out || imageWidth == 0 || imageHeight == 0 || imageWidth > 1u << 16 || imageHeight > 1u << 16)
+        return 0;
+    Views4Layout layout;
+    {
+        std::lock_guard<std::mutex> lock(viewLayoutMutex);
+        if (!viewLayoutKnown || viewEyeColumns)
+            return 0;
+        layout = viewLayout;
+    }
+    ViewRect r;
+    if (!views4_rect_beside(layout, view, static_cast<int>(imageWidth), static_cast<int>(imageHeight), r))
+        return 0;
+    sqvfr::write_sized(out, SqvfrRect{sizeof(SqvfrRect), r.left, r.top, r.width, r.height});
+    return 1;
+}
+
 // ---- Extensions by name (mod_ext.h) ----
 
 const SqvfrExtAftermath& aftermath_table() {
@@ -812,6 +831,7 @@ const SqvfrHost& host_table() {
         h.qvfr_off_test = host_qvfr_off_test;
         h.framegen_wanted = host_framegen_wanted;
         h.multi_view_shaders_slots = host_mvs_slots;
+        h.view_rect_in_image = host_view_rect_in_image;
         return h;
     }();
     return host;
