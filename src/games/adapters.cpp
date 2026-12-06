@@ -18,6 +18,7 @@
 #ifndef SIM_QVFR_ACE_AS_MOD
 #include "ace/adapter.h"
 #endif
+#include "ac/game.h"
 #include "ace/game.h"
 #include "acc/adapter.h"
 #include "acc/game.h"
@@ -309,6 +310,20 @@ GameAdapter& adapter_for(const GameInfo* game) {
         static GameAdapter& rf2 = through_mod(game, &::rf2::mod_entry);
 #endif
         return rf2;
+    }
+    // Assetto Corsa (started from Content Manager, layer/implicit_start.h): its own mod DLL, mods\ac\sim-qvfr-ac.dll,
+    // through the trust check like rF2's. Until that mod ships, no DLL there: known by its identity, the layer only logs.
+    if (game == &::ac::kGame) {
+        static GameAdapter& ac = [game]() -> GameAdapter& {
+            const std::wstring path = mod_api::mod_dll_path(L"ac", L"sim-qvfr-ac.dll");
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path, ec)) {
+                logf("game: %ls: no mod DLL at %ls yet: Sim-QVFR only logs in this launch.", game->name, path.c_str());
+                return *new IdentityAdapter(game);
+            }
+            return through_mod_dll(game, L"ac", L"sim-qvfr-ac.dll", mod_api::first_party_mod(L"ac"), protectedLaunch);
+        }();
+        return ac;
     }
     return none;
 }
