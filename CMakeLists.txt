@@ -920,6 +920,14 @@ target_compile_definitions(multi_view_slots_test PRIVATE UNICODE _UNICODE WIN32_
 target_compile_options(multi_view_slots_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(multi_view_slots_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# A game's shaders against the twins at a chosen remap slot (tests/multi_view_census_check.cpp): not in the suite (no _test
+# suffix); its arguments are folders of a game's shader bytecode, kept local.
+sim_qvfr_test(multi_view_census_check tests/multi_view_census_check.cpp)
+target_include_directories(multi_view_census_check PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_census_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_census_check PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_census_check PRIVATE sim_qvfr_core d3d11)
+
 # Offline check of the frame records carried to the composition (tests/frame_records_test.cpp).
 sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
 target_include_directories(frame_records_test PRIVATE src)
