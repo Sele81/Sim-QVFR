@@ -567,7 +567,8 @@ endif()
 # What sqvfr_add_mod (sdk/cmake/SqvfrMod.cmake) does, mirrored: its own folder is <build>/mods/<config>/<id> where the
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
-set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp)
+set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_cut.cpp
+  src/games/ac/mod_hooks.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1105,6 +1106,24 @@ target_link_libraries(compare_regions_test PRIVATE sim_qvfr_core d3d11 d3dcompil
 sim_qvfr_test(ac_probe_test tests/ac_probe_test.cpp)
 target_include_directories(ac_probe_test PRIVATE src src/mod_api)
 target_compile_options(ac_probe_test PRIVATE /W4 /permissive- /utf-8)
+
+# Offline check of Assetto Corsa's cut, its pure parts: the live eye tracker on the game's frame shape (learning the side
+# passes, the post's start, the frames that don't match), the cut's maths, the eyes' rects (tests/ac_cut_test.cpp).
+sim_qvfr_test(ac_cut_test tests/ac_cut_test.cpp)
+target_include_directories(ac_cut_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_cut_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_cut_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_cut_test PRIVATE sim_qvfr_core)
+
+# Assetto Corsa's mod on a WARP device through the core's hooks (tests/ac_cut_warp_test.cpp): a frame of the game's shape
+# in the wider image, cut and uncut frames, the eye extent and the layer's submit, the A/B's compare lines.
+sim_qvfr_test(ac_cut_warp_test tests/ac_cut_warp_test.cpp)
+target_compile_definitions(ac_cut_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_cut_warp_test sim_qvfr_ac)
+target_include_directories(ac_cut_warp_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_cut_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_cut_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 
 # Offline check of rFactor 2's QVFR pieces: atlas rule, layout, focus mapping, GPU regulator, eye passes (tests/rf2_test.cpp).
 sim_qvfr_test(rf2_test tests/rf2_test.cpp)
@@ -1668,7 +1687,7 @@ set(SIM_QVFR_GPU_TESTS
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
-  sdk_abi1_compat_test multi_view_slots_test compare_regions_test)
+  sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_cut_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

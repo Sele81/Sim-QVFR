@@ -17,8 +17,6 @@ namespace acmod {
 
 namespace {
 
-std::atomic<Probe*> g_probe{nullptr};
-
 // A frame without any eye this many times (frames with draws): one line, then only every ac_probe_every-th frame looks
 // again.
 constexpr uint32_t kQuietAfter = 1800;
@@ -26,55 +24,6 @@ constexpr size_t kViewCacheMax = 4096;
 // A camera copy not back this many frames after it was made: logged as lost.
 constexpr uint64_t kReadbackFrames = 300;
 constexpr size_t kMaxCopies = 4u * ProbeSettings::kMaxFrames;
-
-template <class F> void guarded(const char* where, F&& f) {
-    Probe* p = g_probe.load(std::memory_order_acquire);
-    if (!p)
-        return;
-    try {
-        f(*p);
-    } catch (...) {
-        p->fault(where);
-    }
-}
-
-void t_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
-    guarded("targets", [&](Probe& p) { p.on_targets(c, n, rtvs, dsv); });
-}
-void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
-    guarded("draw", [&](Probe& p) { p.on_draw(c, call); });
-}
-void t_unmap(void* c, void* resource, uint32_t) {
-    guarded("unmap", [&](Probe& p) { p.on_unmap(c, resource); });
-}
-void t_update(void* c, void* resource, uint32_t, const void*, const void*, uint32_t, uint32_t) {
-    guarded("update", [&](Probe& p) { p.on_update(c, resource); });
-}
-void t_resolve(void* c, void*, uint32_t, void* src, uint32_t, uint32_t) {
-    guarded("resolve", [&](Probe& p) { p.on_resolve(c, src); });
-}
-void t_bind(void* c, int32_t entry, uint32_t start, uint32_t count, void* const* items, const uint32_t*, const uint32_t*) {
-    guarded("bind", [&](Probe& p) { p.on_bind(c, entry, start, count, items); });
-}
-void t_clear_target(void* c, void* rtv, const float*) {
-    guarded("clear_target", [&](Probe& p) { p.on_clear(c, rtv, false); });
-}
-void t_clear_depth(void* c, void* dsv, uint32_t flags, float, uint32_t) {
-    if (flags & D3D11_CLEAR_DEPTH)
-        guarded("clear_depth", [&](Probe& p) { p.on_clear(c, dsv, true); });
-}
-
-constexpr uint32_t bit(int entry) { return 1u << entry; }
-
-// The D3D11 entries the probe asks the core to hook.
-constexpr uint32_t kWanted =
-    bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS) | bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS) |
-    bit(SQVFR_D3D11_DRAW_INDEXED) | bit(SQVFR_D3D11_DRAW) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED) |
-    bit(SQVFR_D3D11_DRAW_INSTANCED) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED_INDIRECT) |
-    bit(SQVFR_D3D11_DRAW_INSTANCED_INDIRECT) | bit(SQVFR_D3D11_DRAW_AUTO) | bit(SQVFR_D3D11_UNMAP) |
-    bit(SQVFR_D3D11_UPDATE_SUBRESOURCE) | bit(SQVFR_D3D11_RESOLVE_SUBRESOURCE) |
-    bit(SQVFR_D3D11_VS_SET_CONSTANT_BUFFERS) | bit(SQVFR_D3D11_VS_SET_CONSTANT_BUFFERS1) | bit(SQVFR_D3D11_CLEAR_STATE) |
-    bit(SQVFR_D3D11_CLEAR_RENDER_TARGET_VIEW) | bit(SQVFR_D3D11_CLEAR_DEPTH_STENCIL_VIEW);
 
 template <class T> void release(T*& p) {
     if (p)
@@ -93,33 +42,11 @@ std::string slot_sizes(const uint32_t* sizes, int n) {
 
 }  // namespace
 
-SqvfrD3D11Observers probe_observers(Probe* probe) {
-    g_probe.store(probe, std::memory_order_release);
-    SqvfrD3D11Observers o = {};
-    o.size = sizeof(o);
-    o.targets = t_targets;
-    o.draw_call_after = t_draw_call_after;
-    o.unmap = t_unmap;
-    o.update = t_update;
-    o.resolve = t_resolve;
-    o.bind = t_bind;
-    o.clear_target = t_clear_target;
-    o.clear_depth = t_clear_depth;
-    return o;
-}
-
-void probe_unbind() { g_probe.store(nullptr, std::memory_order_release); }
-
 // ---- Outside the render thread ----
 
 void Probe::log(const std::string& line) const {
     if (host_ && host_->log)
         host_->log(SQVFR_LOG_INFO, ("ac probe: " + line).c_str());
-}
-
-bool Probe::hooks_available() const {
-    return host_ && host_->size >= offsetof(SqvfrHost, d3d11_hooks_bypass) + sizeof(host_->d3d11_hooks_bypass) &&
-           host_->d3d11_hooks_install && host_->d3d11_hooks_uninstall && host_->d3d11_hooks_rescan;
 }
 
 void Probe::configure(const ProbeSettings& settings) { settings_ = settings; }
@@ -130,26 +57,20 @@ void Probe::offered(uint32_t width, uint32_t height) {
         log(printf_string("the runtime offered %ux%u per eye: the eye rules' size", width, height));
 }
 
-void Probe::session_start(void* device) {
-    std::lock_guard<std::mutex> lock(mutex_);
+bool Probe::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     ++sessions_;
     if (!settings_.on)
-        return;
-    if (installed_)  // a session that never ended: start clean
-        uninstall_locked();
+        return false;
     if (done_.load()) {
         log(printf_string("session %u: nothing left to observe (the probe has finished)", sessions_));
-        return;
+        return false;
     }
-    if (!device || !hooks_available()) {
-        log(printf_string("session %u: %s: nothing observed", sessions_,
-                          device ? "this core offers no D3D11 hooks" : "no D3D11 device"));
-        return;
-    }
-    device_ = static_cast<ID3D11Device*>(device);
+    device_ = device;
     device_->AddRef();
-    device_->GetImmediateContext(&context_);
-    // The render thread's state, fresh (no observer runs until the install below).
+    context_ = context;
+    context_->AddRef();
+    attached_ = true;
+    // The render thread's state, fresh (no observer runs until the hooks go in).
     current_ = UINT64_MAX;
     mode_ = Mode::Idle;
     framesWithoutEye_ = 0;
@@ -159,37 +80,22 @@ void Probe::session_start(void* device) {
     vsSlot13_ = nullptr;
     camera_ = nullptr;
     summaryTime_ = {};
-    const SqvfrD3D11Observers observers = probe_observers(this);
-    if (context_ && host_->d3d11_hooks_install(context_, kWanted, &observers)) {
-        installed_ = true;
-        const uint32_t left = settings_.frames - std::min(described_, settings_.frames);
-        log(printf_string("session %u: observing the game's immediate context (offered %ux%u; %u frame%s to describe, "
-                          "then a summary every %u frames)",
-                          sessions_, offeredW_.load(), offeredH_.load(), left, left == 1 ? "" : "s", settings_.every));
-        return;
-    }
-    probe_unbind();
-    release(context_);
-    release(device_);
-    log(printf_string("session %u: the core refused the D3D11 hooks (its log says why): nothing observed", sessions_));
+    const uint32_t left = settings_.frames - std::min(described_, settings_.frames);
+    log(printf_string("session %u: observing the game's immediate context (offered %ux%u; %u frame%s to describe, then a "
+                      "summary every %u frames)",
+                      sessions_, offeredW_.load(), offeredH_.load(), left, left == 1 ? "" : "s", settings_.every));
+    return true;
 }
 
-void Probe::session_end() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!installed_)
+// After the hooks are out (the observers waited out): the render thread's state let go.
+void Probe::detach() {
+    if (!attached_)
         return;
-    uninstall_locked();
-    log(printf_string("session %u ended: hooks removed", sessions_));
-}
-
-// mutex_ held. The observers are waited out by the core's uninstall; only then is the render thread's state let go.
-void Probe::uninstall_locked() {
-    probe_unbind();
-    host_->d3d11_hooks_uninstall();
-    installed_ = false;
+    attached_ = false;
     release_copies(true);
     release(context_);
     release(device_);
+    log(printf_string("session %u ended: hooks removed", sessions_));
 }
 
 void Probe::release_copies(bool sayLost) {
@@ -204,18 +110,7 @@ void Probe::release_copies(bool sayLost) {
     frameEyes_.clear();
 }
 
-void Probe::frame_end() {
-    frame_.fetch_add(1, std::memory_order_acq_rel);
-    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-    if (!lock.owns_lock() || !installed_)
-        return;
-    if (done_.load()) {
-        uninstall_locked();
-        log("finished: hooks removed for the rest of the process");
-        return;
-    }
-    host_->d3d11_hooks_rescan();
-}
+void Probe::frame_end() { frame_.fetch_add(1, std::memory_order_acq_rel); }
 
 void Probe::fault(const char* where) {
     done_.store(true);

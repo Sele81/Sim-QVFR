@@ -1,15 +1,15 @@
-// Assetto Corsa's mod: the log-only D3D11 probe (ac_probe), observing the game through the SDK's D3D11 hooks
-// (SqvfrHost::d3d11_hooks_install) and nothing else. It changes nothing the game draws. mod_probe_logic.h has the rules.
+// Assetto Corsa's mod: the log-only D3D11 probe (ac_probe, off by default: a diagnostic), observing the game through the
+// SDK's D3D11 hooks, which the mod installs once for it and the cut (mod_hooks.h). It changes nothing the game draws.
+// mod_probe_logic.h has the rules.
 //
-// Threads: settings, offered(), session_start() and session_end() come on the threads the OpenXR calls come on;
-// frame_end() on xrEndFrame's; the observers on the game's render thread (its immediate context). The render thread
-// owns the frame's outline; the others only touch atomics, or hold mutex_ around the install.
+// Threads: settings, offered(), attach() and detach() come on the threads the OpenXR calls come on, attach before the
+// hooks go in and detach after they are out; frame_end() on xrEndFrame's; the observers on the game's render thread (its
+// immediate context). The render thread owns the frame's outline; the others only touch atomics.
 #pragma once
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -33,12 +33,15 @@ public:
     bool on() const { return settings_.on; }
     const ProbeSettings& settings() const { return settings_; }
     void offered(uint32_t width, uint32_t height);
-    void session_start(void* device);
-    void session_end();
+    // The session's device and context (kept until detach). False: nothing to observe (off, or finished).
+    bool attach(ID3D11Device* device, ID3D11DeviceContext* context);
+    void detach();
     void frame_end();
     void fault(const char* where);
+    // Nothing left to observe this process (its frames described, no summaries).
+    bool finished() const { return done_.load(); }
 
-    // The observers' work (the static thunks in mod_probe.cpp call these on the render thread).
+    // The observers' work (mod_hooks.cpp's thunks call these on the render thread).
     void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
     void on_draw(void* context, const SqvfrDrawCall* call);
     void on_unmap(void* context, void* resource);
@@ -77,8 +80,6 @@ private:
     };
 
     void log(const std::string& line) const;
-    bool hooks_available() const;
-    void uninstall_locked();
     void release_copies(bool sayLost);
     void tick(void* context);
     void begin_frame(uint64_t frame);
@@ -97,16 +98,15 @@ private:
     ProbeSettings settings_;
     std::atomic<uint32_t> offeredW_{0}, offeredH_{0};
 
-    // The install (mutex_): the device kept for the session, the context hooked.
-    std::mutex mutex_;
+    // The session: the device kept, the context observed.
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
-    bool installed_ = false;
+    bool attached_ = false;
     uint32_t sessions_ = 0;
 
     // xrEndFrame's counter, and the render thread's view of it.
     std::atomic<uint64_t> frame_{0};
-    std::atomic<bool> done_{false};  // nothing left to observe this process: frame_end uninstalls
+    std::atomic<bool> done_{false};  // nothing left to observe this process
 
     // The render thread's own (reset at each install).
     uint64_t current_ = UINT64_MAX;
@@ -133,9 +133,5 @@ private:
     uint64_t slot13Binds_ = 0;
     bool faultSaid_ = false;
 };
-
-// The observers for host->d3d11_hooks_install, bound to `probe` (one per process).
-SqvfrD3D11Observers probe_observers(Probe* probe);
-void probe_unbind();
 
 }  // namespace acmod

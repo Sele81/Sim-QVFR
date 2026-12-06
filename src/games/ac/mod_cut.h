@@ -1,0 +1,176 @@
+// Assetto Corsa's mod: S1 of its QVFR, "room and cut". The layer offers the game a wider image (the room beside each eye
+// that a focus view will take); the game sizes its eye targets from it, and this draws each eye's scene into the eye's
+// corner of them (SqvfrHost::view_rect_in_image): in an eye's scene part (mod_cut_logic.h's tracker) every viewport and
+// scissor that is exactly the whole image becomes the eye's rect, and with ac_cut_mips the mid-scene downsample chain's
+// full-level viewports their level of it; the post runs as the game wrote it, over the whole image, so the eye's final
+// 8-bit target holds the eye in its corner, which the core submits (qvfr_eye_extent). No focus view yet.
+//
+// The in-run A/B: every ac_cut_every-th frame is drawn uncut (the stock picture over the whole wider image, submitted
+// whole); eye 0's corner of the cut frame right before it, copied, is compared with the uncut frame's whole image
+// (SqvfrHost::compare_regions) at the scene's resolve and at the final target.
+//
+// Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
+// calls (settings, offered, attach/detach under the hooks' install, frame_end, eye_extent) touch atomics only.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "mod_api.h"
+#include "mod_cut_logic.h"
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11DeviceContext1;
+struct ID3D11Buffer;
+struct ID3D11Texture2D;
+
+namespace acmod {
+
+class Cut {
+public:
+    explicit Cut(const SqvfrHost* host) : host_(host) {}
+    Cut(const Cut&) = delete;
+    Cut& operator=(const Cut&) = delete;
+
+    void configure(const CutSettings& settings) { settings_ = settings; }
+    const CutSettings& settings() const { return settings_; }
+    // QVFR started (qvfr_start): the rects can be asked for from here.
+    void started(bool on) { started_.store(on); }
+    bool active() const { return started_.load() && !off_.load(); }
+    void offered(uint32_t width, uint32_t height);
+    // xrLocateViews: view 0's (the left eye's) FOV tangents, to say which span is which eye.
+    void left_fov(double tanLeft, double tanRight);
+    // The session's device and context (AddRef'd by the caller; kept until detach). Before the hooks go in.
+    void attach(ID3D11Device* device, ID3D11DeviceContext* context);
+    // After the hooks are out: the session's objects let go.
+    void detach();
+    void frame_end();
+    // qvfr_eye_extent: the part of each eye's image its final holds as of the last frame drawn (the eye's rect after a
+    // cut frame, the whole image after an uncut one). False: the whole image (nothing cut yet, or off).
+    bool eye_extent(uint32_t (&width)[2], uint32_t (&height)[2]) const;
+    void fault(const char* where);
+
+    // The observers' work (render thread).
+    void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
+    void on_clear_depth(void* context, void* dsv, uint32_t flags);
+    void on_draw(void* context);
+    void on_clear_state(void* context);
+    bool on_viewports(void* context, uint32_t count, const void* in, void* out);
+    bool on_scissors(void* context, uint32_t count, const void* in, void* out);
+
+private:
+    struct EyeCopy {  // eye 0's corner of the cut frame before an uncut one
+        ID3D11Texture2D* texture = nullptr;
+        uint64_t frame = UINT64_MAX;
+        bool full = false;  // a resolve of the whole scene (no resolve of the game's identified), its corner compared
+    };
+    struct CameraRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+    };
+
+    void log(const std::string& line) const;
+    void tick(ID3D11DeviceContext* context);
+    void begin_frame(uint64_t frame, ID3D11DeviceContext* context);
+    void finish_frame(ID3D11DeviceContext* context);
+    void summary(bool once);
+    Target describe(void* view, bool depth, uint32_t* colours = nullptr) const;
+    // The viewports / scissors to apply for the game's own under the current state (true: changed).
+    bool filter_viewports(uint32_t count, const void* in, void* out, bool count_them);
+    bool filter_scissors(uint32_t count, const void* in, void* out, bool count_them);
+    void reapply(ID3D11DeviceContext* context);
+    bool cutting() const;
+    void eye_started(ID3D11DeviceContext* context);
+    void post_started(ID3D11DeviceContext* context);
+    void after_post_start_pass(ID3D11DeviceContext* context);
+    void eye0_final_done(ID3D11DeviceContext* context);
+    bool copy_region(ID3D11DeviceContext* context, ID3D11Texture2D* source, const Rect& r, EyeCopy& copy, bool resolve,
+                     uint32_t format);
+    void clear_room(ID3D11DeviceContext* context, void* rtv);
+    void camera_copy(ID3D11DeviceContext* context);
+    void read_cameras(ID3D11DeviceContext* context);
+    void twin_census(ID3D11DeviceContext* context);
+    void release_copies();
+    void go_off(const std::string& why);
+
+    const SqvfrHost* host_;
+    CutSettings settings_;
+    std::atomic<bool> started_{false}, off_{false};
+    std::atomic<uint32_t> offeredW_{0}, offeredH_{0};
+    std::atomic<double> tanLeft_{0}, tanRight_{0};
+
+    // The session (attach/detach).
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    ID3D11DeviceContext1* context1_ = nullptr;
+    uint32_t sessions_ = 0;
+
+    // xrEndFrame's count, the frame the render thread is in, and what the core submits (eye_extent).
+    std::atomic<uint64_t> frame_{0};
+    std::atomic<uint32_t> extentW_[2] = {}, extentH_[2] = {};
+    std::atomic<bool> extentKnown_{false};
+
+    // ---- The render thread's own ----
+    uint64_t current_ = UINT64_MAX;
+    Tracker tracker_;
+    Rect eye_[2];          // each eye's rect in the image (view_rect_in_image)
+    bool rects_ = false;
+    uint64_t applied_ = 0;         // frames since the structure was learned
+    bool cutFrame_ = false;        // this frame is being cut (until it stops matching)
+    bool uncutFrame_ = false;      // this frame is the A/B's uncut one
+    bool beforeUncut_ = false;     // this frame's eye 0 is copied for the next one's compare
+    bool eyeCut_[2] = {};          // anything of that eye's scene part cut this frame
+    bool roomCleared_ = false;     // this eye's room cleared
+    uint32_t mismatchRun_ = 0;     // frames in a row that didn't match
+    // The bound targets.
+    uint32_t boundW_ = 0, boundH_ = 0;
+    void* boundRtv_ = nullptr;
+    void* boundResource_ = nullptr;
+    uint32_t boundFormat_ = 0, boundSamples_ = 0;
+    bool drawnSinceBind_ = false;
+    // The game's own viewports and scissors (the filters' `in`), and what is applied.
+    float gameVp_[16 * 6] = {};
+    uint32_t gameVpCount_ = 0;
+    int32_t gameSc_[16 * 4] = {};
+    uint32_t gameScCount_ = 0;
+    bool vpCut_ = false, scCut_ = false;  // what's applied differs from the game's
+    // The post's start in eye 0: its resolve pass, then the final target.
+    int postStartPending_ = -1;  // the eye whose post's first pass is bound (its draws not done yet)
+    void* resolveResource_ = nullptr;
+    uint32_t resolveFormat_ = 0;
+    void* sceneResource_ = nullptr;
+    uint32_t sceneFormat_ = 0;
+    void* finalResource_ = nullptr;  // eye 0's last full-size 8-bit target in its post
+    uint32_t finalFormat_ = 0;
+    EyeCopy sceneCopy_, finalCopy_;
+    uint32_t pairs_ = 0, pairsSaid_ = 0;
+    bool verdictSaid_ = false;
+    // Counters since the session's start (the summaries) and since the last summary.
+    struct Counts {
+        uint64_t vpFull = 0, vpMip = 0, scFull = 0, scMip = 0;
+        uint64_t mipLevels[16] = {};
+        uint64_t framesCut = 0, framesUncut = 0, framesMismatch = 0, framesNoEyes = 0, framesLearning = 0;
+        uint64_t roomClears = 0;
+    } counts_;
+    SizeCounts keptVp_, keptSc_;
+    std::string lastMismatch_;
+    uint64_t summaryFrame_ = 0;
+    std::chrono::steady_clock::time_point summaryTime_{};
+    bool onceSaid_ = false, learnSaid_ = false;
+    // Which span is which eye (cbCamera's off-axis term, read back from a GPU copy at each eye's first scene draw).
+    std::vector<CameraRead> cameraReads_;
+    float offAxis_[2] = {};
+    bool offAxisRead_[2] = {}, cameraSaid_ = false;
+    bool firstSceneDraw_ = false;
+    // The vertex shaders seen in the eyes' scenes, with a multi-view twin or not (sampled frames).
+    std::set<const void*> withTwin_, withoutTwin_;
+    bool faultSaid_ = false;
+};
+
+}  // namespace acmod

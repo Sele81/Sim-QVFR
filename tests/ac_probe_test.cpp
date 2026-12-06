@@ -316,7 +316,7 @@ void camera() {
 
 void settings_and_kinds() {
     ProbeSettings s = probe_settings(-1, -1, -1);
-    check(s.on && s.frames == 3 && s.every == 600, "unset: on, 3 frames described, a summary every 600");
+    check(!s.on && s.frames == 3 && s.every == 600, "unset: off (a diagnostic since S1), 3 frames described, a summary every 600");
     s = probe_settings(0, 100, 5000000);
     check(!s.on && s.frames == ProbeSettings::kMaxFrames && s.every == ProbeSettings::kMaxEvery, "clamped");
     check(draw_kind(SQVFR_D3D11_DRAW_INDEXED) == kIndexed && draw_kind(SQVFR_D3D11_DRAW) == kPlain &&

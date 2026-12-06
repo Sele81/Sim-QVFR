@@ -1456,8 +1456,10 @@ void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
           "the probe's log: a summary line every 600 frames after the described ones, in a later session too");
 }
 // Assetto Corsa's mod (src/games/ac), Sim-QVFR's own but built with the SDK alone: it loads through the loader under its
-// first-party id, answers for AC only, leaves its rendering alone, observes D3D11 for its log-only probe (on by
-// default), and has its mod.json and settings.json beside it.
+// first-party id, answers for AC only, gives it QVFR's S1 (separate views, the D3D11 compositor; tests/ac_cut_warp_test.cpp
+// draws it), observes D3D11, runs its log-only probe when ac_probe=1 (off by default), and has its mod.json and
+// settings.json beside it. instance_created isn't called here: it would install the multi-view shader service, which
+// hooks device creation for the rest of this test's process.
 void ac_mod_loads() {
     check(simqvfr::mod_api::first_party_mod(L"ac"), "\"ac\" is one of Sim-QVFR's own mod ids");
     std::string why;
@@ -1468,11 +1470,22 @@ void ac_mod_loads() {
     auto a = simqvfr::mod_api::load_mod_dll(path, &::ac::kGame, why, "ac");
     check(a != nullptr, "Assetto Corsa's mod loads");
     if (a) {
-        check(!a->has_qvfr() && std::strcmp(a->table().gameId, "ac") == 0,
-              "it answers for Assetto Corsa and gives it no QVFR (the game renders as stock)");
-        a->instance_created(L"", L"");
-        check(a->observes_d3d11(), "its probe asks for the game's D3D11 device (ac_probe on by default)");
+        check(a->has_qvfr() && std::strcmp(a->table().gameId, "ac") == 0 && a->qvfr_separate_views() &&
+                  !a->qvfr_composable() && a->qvfr_compose_d3d11(),
+              "it answers for Assetto Corsa: QVFR on separate views, composed by the D3D11 compositor");
+        check(a->observes_d3d11(), "it asks for the game's D3D11 device");
+        // The probe on for its check ([mod_ac] ac_probe=1 in the launch's ini, read at the session's start).
+        wchar_t before[MAX_PATH] = {};
+        const DWORD had = GetEnvironmentVariableW(L"SIM_QVFR_INI", before, MAX_PATH);
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring probeIni = std::wstring(temp) + L"simqvfr-ac-probe-test.ini";
+        DeleteFileW(probeIni.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_probe", L"1", probeIni.c_str());
+        SetEnvironmentVariableW(L"SIM_QVFR_INI", probeIni.c_str());
         ac_mod_probe_on_warp(*a);
+        SetEnvironmentVariableW(L"SIM_QVFR_INI", had && had < MAX_PATH ? before : nullptr);
+        DeleteFileW(probeIni.c_str());
     }
     std::string otherWhy;
     check(!simqvfr::mod_api::load_mod_dll(path, &::ats::kGame, otherWhy, "ac"), "asked for another game, it refuses");
@@ -1487,6 +1500,8 @@ void ac_mod_loads() {
           "its mod.json beside it: id ac, its DLL, the game ac");
     check(read_text(folder + L"\\settings.json").find("\"ac_probe_every\"") != std::string::npos,
           "its settings.json beside it, with the probe's settings");
+    check(read_text(folder + L"\\settings.json").find("\"ac_cut_every\"") != std::string::npos,
+          "and the cut's (ac_cut, ac_cut_mips, ac_cut_every, ac_cut_samples)");
 }
 
 // A game a community mod adds (games/game.h mod games): listed after Sim-QVFR's own, found by id and exe, tied to its

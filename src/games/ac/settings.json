@@ -2,6 +2,50 @@
   "settings": [
     {
       "type": "section",
+      "id": "cut",
+      "label": "QVFR test (stage 1)",
+      "help": "Each eye is drawn into the corner of a wider image, with room beside it for a focus view to come, and the headset shows that corner. Read at each session's start."
+    },
+    {
+      "key": "ac_cut",
+      "type": "toggle",
+      "label": "Draw each eye in its corner",
+      "help": "Off: the eyes are drawn over the whole wider image, as the game draws them.",
+      "default": true
+    },
+    {
+      "key": "ac_cut_mips",
+      "type": "toggle",
+      "label": "Cut the scene's downsample chain too",
+      "help": "The half, quarter... sizes the scene's own passes draw at follow the eye's corner.",
+      "default": true,
+      "enable_if": { "key": "ac_cut", "equals": true }
+    },
+    {
+      "key": "ac_cut_every",
+      "type": "number",
+      "label": "An uncut frame every",
+      "help": "Every this many frames one frame is drawn uncut, and the log compares it with the cut frame before it (0: never).",
+      "min": 0,
+      "max": 100000,
+      "integer": true,
+      "default": 90,
+      "unit": " frames",
+      "enable_if": { "key": "ac_cut", "equals": true }
+    },
+    {
+      "key": "ac_cut_samples",
+      "type": "number",
+      "label": "Comparisons before the summary",
+      "help": "How many cut and uncut pairs the log compares before it sums them up.",
+      "min": 1,
+      "max": 1000,
+      "integer": true,
+      "default": 8,
+      "enable_if": { "key": "ac_cut", "equals": true }
+    },
+    {
+      "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",
       "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."
@@ -11,7 +55,7 @@
       "type": "toggle",
       "label": "Frame probe",
       "help": "Writes the frame's passes, the eyes and the eye camera to the game's Sim-QVFR log.",
-      "default": true
+      "default": false
     },
     {
       "key": "ac_probe_frames",

@@ -641,7 +641,7 @@ inline std::string describe_projection_diff(const Camera& a, const Camera& b) {
 // ---- Settings ----
 
 struct ProbeSettings {
-    bool on = true;           // ac_probe
+    bool on = false;          // ac_probe (a diagnostic, off by default since S1)
     uint32_t frames = 3;      // ac_probe_frames: scene frames described in full
     uint32_t every = 600;     // ac_probe_every: one summary line every N frames after them (0: none)
     static constexpr uint32_t kMaxFrames = 8;
