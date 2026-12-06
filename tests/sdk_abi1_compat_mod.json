@@ -1,0 +1,9 @@
+{
+  "id": "abi1compat",
+  "name": "ABI 1 compatibility check (built with the 2026-12-06 SDK)",
+  "author": "Sim-QVFR tests",
+  "version": "0.1.0",
+  "license": "MIT",
+  "dll": "sim-qvfr-abi1compat.dll",
+  "games": [{ "id": "ats" }]
+}

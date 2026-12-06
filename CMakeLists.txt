@@ -896,6 +896,22 @@ if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(mod_api_test PRIVATE SIM_QVFR_SCS_AS_MOD)
 endif()
 
+# ABI 1's promise to mods already built (tests/sdk_abi1_compat_test.cpp): a mod compiled against the SDK's headers as they
+# were frozen on 2026-12-06 (tests/sdk_abi1_snapshot_2026-12-06, a copy never edited again; never src/mod_api), loaded by
+# the current core. Built like any mod (sqvfr_add_mod) with only the snapshot on its include path.
+set(_sqvfr_sdk_include ${SQVFR_SDK_INCLUDE})
+set(SQVFR_SDK_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_snapshot_2026-12-06)
+sqvfr_add_mod(abi1compat ID abi1compat VERSION 0.1.0 SOURCES tests/sdk_abi1_compat_mod.cpp
+  MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_compat_mod.json)
+set(SQVFR_SDK_INCLUDE ${_sqvfr_sdk_include})
+sim_qvfr_test(sdk_abi1_compat_test tests/sdk_abi1_compat_test.cpp)
+target_compile_definitions(sdk_abi1_compat_test PRIVATE "SQVFR_ABI1_COMPAT_DLL=L\"$<TARGET_FILE:sqvfr_mod_abi1compat>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(sdk_abi1_compat_test sqvfr_mod_abi1compat)
+target_include_directories(sdk_abi1_compat_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_options(sdk_abi1_compat_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sdk_abi1_compat_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Offline check of the frame records carried to the composition (tests/frame_records_test.cpp).
 sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
 target_include_directories(frame_records_test PRIVATE src)
