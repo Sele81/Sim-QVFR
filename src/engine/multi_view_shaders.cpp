@@ -110,6 +110,22 @@ std::atomic<bool> ownLoadsTwins{false};  // the SCS games' scene draws: pixel sh
 std::atomic<bool> tintRows{false};       // the SCS games: shaders' colour rows (kCb0TintRowsGuid)
 std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11PixelShader>> ownLoadsByCode;  // (or null), under twinMutex
 std::atomic<bool> cbRows{false};  // the SCS mirror diagnostic: shader ids and slots 0-3's fixed rows
+// The twins' remap slots (mvr_probe_remap_slots): set before the install, before any twin; the defaults otherwise.
+std::atomic<uint32_t> vertexRemapSlot{sqvfr::kMultiViewRemapSlot};
+std::atomic<uint32_t> pixelRemapSlot{sqvfr::kMultiViewPixelRemapSlot};
+std::atomic<bool> installed{false};  // mvr_probe_install ran
+std::atomic<bool> twinsMade{false};  // a game shader was examined for its twins (the slots are fixed from then on)
+
+dxbc::SecondViewOptions second_view_options() {
+    dxbc::SecondViewOptions o;
+    o.cbSlot = vertexRemapSlot.load(std::memory_order_relaxed);
+    return o;
+}
+dxbc::InstancedViewOptions instanced_view_options() {
+    dxbc::InstancedViewOptions o;
+    o.cbSlot = vertexRemapSlot.load(std::memory_order_relaxed);
+    return o;
+}
 
 // The SCS mirror diagnostic's tags (mvr_probe_cb_rows).
 // A shader that reads a row of constant buffer 0 as a colour: its rows read by a fixed index and those colour rows.
@@ -402,7 +418,7 @@ Microsoft::WRL::ComPtr<ID3D11VertexShader> make_instanced(ID3D11Device* device, 
                                                           uint64_t id) {
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
-    const dxbc::InstancedView iv = dxbc::add_instanced_view(code, size);
+    const dxbc::InstancedView iv = dxbc::add_instanced_view(code, size, instanced_view_options());
     Microsoft::WRL::ComPtr<ID3D11VertexShader> twin;
     HRESULT hr = E_FAIL;
     if (!iv.bytecode.empty())
@@ -430,6 +446,7 @@ Microsoft::WRL::ComPtr<ID3D11VertexShader> make_instanced(ID3D11Device* device, 
 
 void examine(ID3D11Device* device, const uint8_t* code, size_t size, ID3D11VertexShader* original) {
     inProbe = true;
+    twinsMade.store(true, std::memory_order_relaxed);
     log_support(device, "first vertex shader");
     const uint64_t id = id_of(code, size);
     Microsoft::WRL::ComPtr<ID3D11VertexShader> twin, instancedTwin;
@@ -460,7 +477,7 @@ void examine(ID3D11Device* device, const uint8_t* code, size_t size, ID3D11Verte
         instancedTwin = make_instanced(device, code, size, id);
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
-    const dxbc::SecondView sv = dxbc::add_second_view(code, size);
+    const dxbc::SecondView sv = dxbc::add_second_view(code, size, second_view_options());
     const double convertMs = ms_since(start);
     int status = 0;
     double nvapiMs = 0;
@@ -960,6 +977,7 @@ void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }
 
 bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
+    installed.store(true, std::memory_order_relaxed);
     dump = ini && GetPrivateProfileIntW(L"experiment", L"lmu_mvr_dump", 0, ini) != 0;
     attach = attachTwins;
     // Texture sharpening's twins only when it's on at launch (as its hook, qvfr_frame.cpp install_mvr).
@@ -1136,6 +1154,42 @@ uint64_t mvr_probe_final_blits() { return 0; }
 
 uint64_t mvr_shader_generation() { return shaderGeneration.load(std::memory_order_acquire); }
 uint64_t mvr_pixel_shader_generation() { return pixelGeneration.load(std::memory_order_acquire); }
+
+bool mvr_probe_remap_slots(uint32_t vertexSlot, uint32_t pixelSlot, std::string* why) {
+    const char* refused = vertexSlot >= sqvfr::kMultiViewSlotCount || pixelSlot >= sqvfr::kMultiViewSlotCount
+                              ? "a slot outside D3D11's 0-13"
+                          : installed.load(std::memory_order_relaxed)
+                              ? "after multi_view_shaders_install (set the slots before it)"
+                          : twinsMade.load(std::memory_order_relaxed) ? "after twins were made" : nullptr;
+    if (refused) {
+        if (why)
+            *why = refused;
+        return false;
+    }
+    vertexRemapSlot.store(vertexSlot, std::memory_order_relaxed);
+    pixelRemapSlot.store(pixelSlot, std::memory_order_relaxed);
+    return true;
+}
+uint32_t mvr_probe_vertex_remap_slot() { return vertexRemapSlot.load(std::memory_order_relaxed); }
+uint32_t mvr_probe_pixel_remap_slot() { return pixelRemapSlot.load(std::memory_order_relaxed); }
+
+std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind kind, std::string* why) {
+    const auto* bytes = static_cast<const uint8_t*>(code);
+    std::vector<uint8_t> out;
+    std::string error;
+    if (kind == MvrTwinKind::nvidia) {
+        dxbc::SecondView v = dxbc::add_second_view(bytes, size, second_view_options());
+        out = std::move(v.bytecode);
+        error = std::move(v.error);
+    } else {
+        dxbc::InstancedView v = dxbc::add_instanced_view(bytes, size, instanced_view_options());
+        out = std::move(v.bytecode);
+        error = std::move(v.error);
+    }
+    if (why)
+        *why = error;
+    return out;
+}
 
 bool mvr_world_matrix_place(const void* code, size_t size, unsigned& slot, unsigned& offset) {
     UINT s = 0, o = 0;

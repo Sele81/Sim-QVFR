@@ -635,6 +635,20 @@ typedef struct SqvfrHost {
      * draw them (SqvfrMod::framegen_view) only then. Any thread; the same answer for the whole launch. sqvfr::framegen_wanted
      * (mod.hpp) wraps it. A vector helper (the core making vectors from depth and camera matrices) is planned. */
     int32_t (*framegen_wanted)(void);
+
+    /* ---- Appended to ABI 1 (2026-12-06): multi-view for a game drawn as separate views ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer as without them). A mod
+     * that can't do without one sets "minSimQvfr" to the first release that has them in its mod.json. */
+
+    /* The constant buffer slots the multi-view twins read their remap from (mod_multi_view.hpp): `vertexRemapSlot` for
+     * the vertex shaders' twins (kMultiViewTwin, kMultiViewInstancedTwin; default 13, kMultiViewRemapSlot) and
+     * `pixelRemapSlot` for the pixel twins that read a remap of their own (default 12, kMultiViewPixelRemapSlot), each a
+     * D3D11 slot 0-13 the game's shaders don't declare (a shader that declares it gets no twin). Call it before
+     * multi_view_shaders_install: 1 taken; 0 refused (a slot outside 0-13, the service already installed, or twins
+     * already made), the log saying why, and the slots stay as they were. Not called: the defaults, for every twin
+     * exactly as before. sqvfr::multi_view_shaders_slots (mod.hpp) wraps it. */
+    int32_t (*multi_view_shaders_slots)(uint32_t vertexRemapSlot, uint32_t pixelRemapSlot);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

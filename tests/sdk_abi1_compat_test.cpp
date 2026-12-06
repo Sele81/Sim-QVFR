@@ -20,6 +20,7 @@
 #include "mod_api/mod_loader.h"
 #include "mod_api/plugin_adapter.h"
 #include "test_util.h"
+#include "two_view_draw.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -30,90 +31,6 @@ using HostChecksFn = int32_t (*)(char*, uint32_t);
 using CountsFn = void (*)(int32_t*);
 using TwinFn = void* (*)(void*, int32_t);
 using RemapFn = uint32_t (*)(float*);
-
-std::vector<uint8_t> compile(const char* source, const char* profile) {
-    ComPtr<ID3DBlob> code, errors;
-    if (FAILED(D3DCompile(source, std::strlen(source), "compat", nullptr, nullptr, "main", profile, 0, 0, &code, &errors)))
-        return {};
-    const auto* p = static_cast<const uint8_t*>(code->GetBufferPointer());
-    return {p, p + code->GetBufferSize()};
-}
-
-// A quad over the middle of its view, NDC -0.25..0.25 each way, from SV_VertexID alone (no input layout).
-constexpr const char* kQuadVs = R"(
-float4 main(uint id : SV_VertexID) : SV_Position {
-    float x = ((0x34u >> id) & 1u) != 0u ? 0.25 : -0.25;
-    float y = ((0x16u >> id) & 1u) != 0u ? 0.25 : -0.25;
-    return float4(x, y, 0.5, 1);
-})";
-
-// Draws `vs` (an instanced twin) with 2 instances into a 64 x 32 target split into two 32 x 32 viewports, with
-// `remap` in vertex constant buffer `slot` (null: nothing bound), and reads back which pixels were drawn.
-struct Drawn {
-    bool ok = false;
-    std::vector<uint8_t> lit;  // 64 x 32, 1 where drawn
-    bool at(int x, int y) const { return ok && lit[static_cast<size_t>(y) * 64 + x] != 0; }
-};
-Drawn draw_two_views(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11VertexShader* vs, uint32_t slot,
-                     const float* remap) {
-    Drawn d;
-    const std::vector<uint8_t> ps = compile("float4 main() : SV_Target { return 1; }", "ps_4_0");
-    D3D11_TEXTURE2D_DESC td = {64, 32, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
-                               D3D11_BIND_RENDER_TARGET, 0, 0};
-    ComPtr<ID3D11Texture2D> target, staging;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11PixelShader> pixel;
-    ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11Buffer> cb;
-    D3D11_RASTERIZER_DESC rd = {};
-    rd.FillMode = D3D11_FILL_SOLID;
-    rd.CullMode = D3D11_CULL_NONE;
-    rd.DepthClipEnable = TRUE;
-    if (ps.empty() || FAILED(device->CreateTexture2D(&td, nullptr, &target)) ||
-        FAILED(device->CreateRenderTargetView(target.Get(), nullptr, &rtv)) ||
-        FAILED(device->CreatePixelShader(ps.data(), ps.size(), nullptr, &pixel)) ||
-        FAILED(device->CreateRasterizerState(&rd, &raster)))
-        return d;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.BindFlags = 0;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
-        return d;
-    if (remap) {
-        const D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-        const D3D11_SUBRESOURCE_DATA init = {remap, 0, 0};
-        if (FAILED(device->CreateBuffer(&bd, &init, &cb)))
-            return d;
-    }
-    context->ClearState();
-    const float black[4] = {0, 0, 0, 0};
-    context->ClearRenderTargetView(rtv.Get(), black);
-    ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
-    context->OMSetRenderTargets(1, rtvs, nullptr);
-    const D3D11_VIEWPORT vps[2] = {{0, 0, 32, 32, 0, 1}, {32, 0, 32, 32, 0, 1}};
-    context->RSSetViewports(2, vps);
-    context->RSSetState(raster.Get());
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->VSSetShader(vs, nullptr, 0);
-    if (cb) {
-        ID3D11Buffer* buffers[1] = {cb.Get()};
-        context->VSSetConstantBuffers(slot, 1, buffers);
-    }
-    context->PSSetShader(pixel.Get(), nullptr, 0);
-    context->DrawInstanced(6, 2, 0, 0);
-    context->CopyResource(staging.Get(), target.Get());
-    D3D11_MAPPED_SUBRESOURCE m = {};
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
-        return d;
-    d.lit.resize(64 * 32);
-    for (int y = 0; y < 32; ++y)
-        for (int x = 0; x < 64; ++x)
-            d.lit[static_cast<size_t>(y) * 64 + x] = static_cast<const uint8_t*>(m.pData)[y * m.RowPitch + x * 4] ? 1 : 0;
-    context->Unmap(staging.Get(), 0);
-    context->ClearState();
-    d.ok = true;
-    return d;
-}
 
 }  // namespace
 
@@ -188,7 +105,7 @@ int SIM_QVFR_TEST_MAIN() {
                   n[0], n[1], n[2], n[4], n[5]);
     check(n[0] == 1 && n[1] == 1 && n[2] == 1 && n[4] == 1 && n[5] == 1, what);
 
-    const std::vector<uint8_t> vsCode = compile(kQuadVs, "vs_4_0");
+    const std::vector<uint8_t> vsCode = two_view_draw::compile(two_view_draw::kQuadVs, "vs_4_0");
     ComPtr<ID3D11VertexShader> vs;
     check(!vsCode.empty() && SUCCEEDED(device->CreateVertexShader(vsCode.data(), vsCode.size(), nullptr, &vs)) && vs,
           "the game's vertex shader created as before");
@@ -207,8 +124,8 @@ int SIM_QVFR_TEST_MAIN() {
     check(slot == 13 && remap[0] == 2 && remap[1] == 0 && remap[2] == 2 && remap[3] == 0, what);
     // The eye's quad covers its viewport's pixels 12-19; the focus view's, scaled 2x by the remap, 8-23. Without the
     // remap bound the second view collapses to a point and draws nothing.
-    const Drawn bound = draw_two_views(device.Get(), context.Get(), instanced.Get(), slot, remap);
-    const Drawn unbound = draw_two_views(device.Get(), context.Get(), instanced.Get(), slot, nullptr);
+    const two_view_draw::Drawn bound = two_view_draw::draw(device.Get(), context.Get(), instanced.Get(), slot, remap);
+    const two_view_draw::Drawn unbound = two_view_draw::draw(device.Get(), context.Get(), instanced.Get(), slot, nullptr);
     check(bound.ok && unbound.ok, "drawn both ways on WARP");
     check(bound.at(16, 16) && !bound.at(9, 9) && !bound.at(2, 2), "view 0: the eye's quad in viewport 0, as the game drew it");
     check(bound.at(32 + 16, 16) && bound.at(32 + 9, 9) && !bound.at(32 + 6, 6),

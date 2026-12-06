@@ -337,6 +337,16 @@ void host_mvs_option(int32_t option, int32_t on) {
     }
 }
 void host_mvs_frame_end() { simqvfr::mvs::mvr_probe_frame_end(); }
+int32_t host_mvs_slots(uint32_t vertexSlot, uint32_t pixelSlot) {
+    std::string why;
+    if (simqvfr::mvs::mvr_probe_remap_slots(vertexSlot, pixelSlot, &why)) {
+        logf("mod: multi-view twins read their remap from vertex constant buffer %u, pixel %u", vertexSlot, pixelSlot);
+        return 1;
+    }
+    logf("mod: multi_view_shaders_slots(%u, %u) refused: %s; the twins keep vertex slot %u, pixel %u", vertexSlot,
+         pixelSlot, why.c_str(), simqvfr::mvs::mvr_probe_vertex_remap_slot(), simqvfr::mvs::mvr_probe_pixel_remap_slot());
+    return 0;
+}
 int32_t host_mvs_backend() {
     switch (simqvfr::mvs::mvr_probe_backend()) {
         case simqvfr::mvs::MvrBackend::nvapi: return SQVFR_MVS_BACKEND_NVAPI;
@@ -799,6 +809,7 @@ const SqvfrHost& host_table() {
         h.fixation_metres = host_fixation_metres;
         h.qvfr_off_test = host_qvfr_off_test;
         h.framegen_wanted = host_framegen_wanted;
+        h.multi_view_shaders_slots = host_mvs_slots;
         return h;
     }();
     return host;

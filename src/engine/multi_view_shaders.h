@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 struct ID3D11Device;
 struct ID3D11DeviceChild;
@@ -113,5 +114,18 @@ uint64_t mvr_pixel_shader_generation();
 // Where a vertex shader's bytecode reads its `worldMatrix` (the constant buffer slot and byte offset, from its
 // reflection; kVsWorldMatrixGuid holds the same). False: it reads none.
 bool mvr_world_matrix_place(const void* code, size_t size, unsigned& slot, unsigned& offset);
+
+// The constant buffer slots the twins read their remap from (a mod's SqvfrHost::multi_view_shaders_slots): the vertex
+// twins' (NVIDIA's and the instanced one; sqvfr::kMultiViewRemapSlot until set) and the pixel twins' that read a remap
+// of their own (sqvfr::kMultiViewPixelRemapSlot). Taken only before mvr_probe_install and before any twin was made, each
+// a D3D11 slot 0-13; false otherwise, with `why`. Every game that doesn't set them keeps the defaults, byte for byte.
+bool mvr_probe_remap_slots(uint32_t vertexSlot, uint32_t pixelSlot, std::string* why = nullptr);
+uint32_t mvr_probe_vertex_remap_slot();
+uint32_t mvr_probe_pixel_remap_slot();
+// The twin the service makes of a vertex shader's bytecode with the slots as they are now: NVIDIA's (add_second_view)
+// or the instanced one; empty when refused (`why` says why). The same conversion as at the shader's creation, made
+// nothing of (the tests compare its bytes).
+enum class MvrTwinKind { nvidia, instanced };
+std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind kind, std::string* why = nullptr);
 
 }  // namespace simqvfr::mvs

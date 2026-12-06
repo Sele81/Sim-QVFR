@@ -76,4 +76,14 @@ inline MultiViewRemap multi_view_remap(const float (&eye)[4], const float (&focu
     return r;
 }
 
+// ---- Added 2026-12-06 (a core older than that has none of it: SqvfrHost::multi_view_shaders_slots says) ----
+
+// The remap's slots, chosen (SqvfrHost::multi_view_shaders_slots; sqvfr::multi_view_shaders_slots in mod.hpp): a game
+// that binds its own constant buffer at slot 13 in the passes you double can have the twins read theirs elsewhere, any
+// D3D11 slot 0-13 its shaders don't declare (a shader that declares the slot gets no twin: the log's "the remap's
+// constant buffer slot is in use"). Not called: kMultiViewRemapSlot for the vertex twins, as above, and
+// kMultiViewPixelRemapSlot for the pixel twins that read a remap of their own.
+inline constexpr std::uint32_t kMultiViewPixelRemapSlot = 12;
+inline constexpr std::uint32_t kMultiViewSlotCount = 14;  // the constant buffer slots a D3D11 shader can name: 0-13
+
 }  // namespace sqvfr

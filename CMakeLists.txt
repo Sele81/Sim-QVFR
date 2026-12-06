@@ -912,6 +912,14 @@ target_include_directories(sdk_abi1_compat_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_options(sdk_abi1_compat_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sdk_abi1_compat_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# The multi-view twins' remap slots (tests/multi_view_slots_test.cpp): the defaults byte for byte as before, a chosen slot
+# drawn on WARP.
+sim_qvfr_test(multi_view_slots_test tests/multi_view_slots_test.cpp)
+target_include_directories(multi_view_slots_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_slots_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_slots_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_slots_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Offline check of the frame records carried to the composition (tests/frame_records_test.cpp).
 sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
 target_include_directories(frame_records_test PRIVATE src)

@@ -115,6 +115,16 @@ inline bool view_rect(const SqvfrHost* host, int32_t view, uint32_t targetWidth,
     return host->view_rect(host, view, targetWidth, targetHeight, &out) != 0;
 }
 
+// The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
+// multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
+// read slot 13, kMultiViewRemapSlot).
+inline bool multi_view_shaders_slots(const SqvfrHost* host, uint32_t vertexRemapSlot, uint32_t pixelRemapSlot) {
+    if (!host || host->size < offsetof(SqvfrHost, multi_view_shaders_slots) + sizeof(host->multi_view_shaders_slots) ||
+        !host->multi_view_shaders_slots)
+        return false;
+    return host->multi_view_shaders_slots(vertexRemapSlot, pixelRemapSlot) != 0;
+}
+
 // "Sim-QVFR is off" (SqvfrHost::qvfr_off): your QVFR gave up for this launch and the game renders as without it (you do
 // the pass-through; this shows the headset's notice once and logs `detail`). `reason` SQVFR_QVFR_OFF_GAME_BUILD (the
 // game updated: a build you don't know) or SQVFR_QVFR_OFF_RENDERING (the build was fine, the frames aren't what you
