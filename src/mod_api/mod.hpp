@@ -126,6 +126,23 @@ inline bool view_rect_in_image(const SqvfrHost* host, int32_t view, uint32_t ima
     return host->view_rect_in_image(host, view, imageWidth, imageHeight, &out) != 0;
 }
 
+// Two regions of the game's textures compared, the result a line in the session log a few frames later
+// (SqvfrHost::compare_regions): false when not queued, or from a core without the entry. `textureA` null: only the
+// reads that came back are logged (once a frame while compares wait).
+inline bool compare_regions(const SqvfrHost* host, void* context, void* textureA, const int32_t (&rectA)[4],
+                            void* textureB, const int32_t (&rectB)[4], const char* tag) {
+    if (!host || host->size < offsetof(SqvfrHost, compare_regions) + sizeof(host->compare_regions) ||
+        !host->compare_regions)
+        return false;
+    return host->compare_regions(context, textureA, rectA, textureB, rectB, tag) > 0;
+}
+inline int32_t compare_regions_poll(const SqvfrHost* host, void* context) {
+    if (!host || host->size < offsetof(SqvfrHost, compare_regions) + sizeof(host->compare_regions) ||
+        !host->compare_regions)
+        return 0;
+    return host->compare_regions(context, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
 // The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
 // multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
 // read slot 13, kMultiViewRemapSlot).

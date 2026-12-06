@@ -665,6 +665,25 @@ typedef struct SqvfrHost {
      * sqvfr::view_rect_in_image (mod.hpp) wraps it. */
     int32_t (*view_rect_in_image)(const struct SqvfrHost* host, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
                                   SqvfrRect* out);
+
+    /* ---- Appended to ABI 1 (2026-12-06): comparing two regions of the game's images ---- */
+
+    /* A diagnostic for a mod changing how the game draws: how alike two regions of D3D11 textures are, in the session
+     * log, without stalling the frame. Call on the thread that draws with the hooked immediate context `context`
+     * (inside your observers; d3d11_hooks_install first): region `rectA` (x, y, width, height) of `textureA` and
+     * `rectB` of `textureB` (ID3D11Texture2D*, one layer; colour formats RGBA8/BGRA8 (gamma-encoded 8-bit decoded as
+     * sRGB), R11G11B10_FLOAT, RGBA16F; multisampled ones resolved; each readable by shaders) are copied now into the
+     * core's own textures, B resampled to A's size with a linear filter (both made at most 512 pixels on their longer
+     * side, box-filtered), and read back at later polls. Then one line: "compare <tag>: <w>x<h> ..., best alignment
+     * dx,dy, brightness ratio (B / A), cell median ratio, differing <p>% of the cells (each of 16 x 16 cells whose B / A
+     * ratio is off the brightness ratio by more than 10%)". `tag` (UTF-8, may be null) names the line. 1 queued; 0 not
+     * (another context than the hooked one, no hooks, a texture or rect it can't read, or 8 compares already waiting: a
+     * counted line says so), with nothing done. `textureA` null (a poll): no compare; the reads that came back are
+     * logged, tried from the second poll after their compare on and never waiting on the GPU; returns how many. Poll
+     * once a frame while compares wait. Everything is let go at d3d11_hooks_uninstall. sqvfr::compare_regions and
+     * sqvfr::compare_regions_poll (mod.hpp) wrap it. */
+    int32_t (*compare_regions)(void* context, void* textureA, const int32_t rectA[4], void* textureB,
+                               const int32_t rectB[4], const char* tag);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

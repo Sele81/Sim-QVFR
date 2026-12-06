@@ -954,7 +954,7 @@ void host_table_filled() {
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
               h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
-              h.view_rect_in_image,
+              h.view_rect_in_image && h.compare_regions,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance

@@ -36,6 +36,7 @@
 #include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
+#include "compare_regions.h"
 #include "mod.hpp"
 #include "mod_ext.h"
 #include "mod_guard.h"
@@ -310,7 +311,10 @@ int32_t host_gpu_load_latest(SqvfrGpuLoad* out) {
     return b(g.valid);
 }
 void host_d3d11_hooks_rescan() { ch::rescan(); }
-void host_d3d11_hooks_uninstall() { ch::uninstall(); }
+void host_d3d11_hooks_uninstall() {
+    ch::uninstall();
+    compare_regions_release();  // (nothing to let go for a mod that never compared)
+}
 int32_t host_d3d11_hooks_installed() { return b(ch::installed()); }
 void host_d3d11_hooks_bypass(int32_t enter) {
     // A Bypass is a depth count on this thread (context_hooks.cpp): entering constructs one, leaving destroys one.
@@ -787,6 +791,16 @@ static int32_t host_framegen_wanted() {
     return wanted ? 1 : 0;
 }
 
+// Two regions of the game's textures compared (compare_regions.h); nothing thrown crosses the table.
+int32_t host_compare_regions(void* context, void* textureA, const int32_t rectA[4], void* textureB, const int32_t rectB[4],
+                             const char* tag) {
+    try {
+        return compare_regions(context, textureA, rectA, textureB, rectB, tag);
+    } catch (...) {
+        return 0;
+    }
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -832,6 +846,7 @@ const SqvfrHost& host_table() {
         h.framegen_wanted = host_framegen_wanted;
         h.multi_view_shaders_slots = host_mvs_slots;
         h.view_rect_in_image = host_view_rect_in_image;
+        h.compare_regions = host_compare_regions;
         return h;
     }();
     return host;
