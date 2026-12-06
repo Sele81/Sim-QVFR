@@ -285,7 +285,8 @@ try {
                         'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json', 'mods\lmu\layout.json',
                         'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json',
                         'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json',
-                        'mods\acc\settings.json')
+                        'mods\acc\settings.json',
+                        'mods\ac\sim-qvfr-ac.dll', 'mods\ac\mod.json', 'mods\ac\settings.json')
     foreach ($file in $firstPartyMods) {
         $target = Join-Path $stage $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
