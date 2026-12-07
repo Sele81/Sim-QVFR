@@ -174,4 +174,13 @@ inline void multi_view_ms_dims(MultiViewPixelConstants& c, std::uint32_t t, std:
     c.dims[t] = {width, height, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)};
 }
 
+// ---- Added 2026-12-07: shaders the service saw made (SQVFR_MVS_MARK_SEEN) ----
+
+// On every game ID3D11VertexShader and ID3D11PixelShader whose creation the service examined
+// (multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1) before the game makes its shaders): a UINT 1. Not there: the shader
+// was made before the service hooked or adopted its device (or the option was off), so it has none of the service's
+// twins or marks, and its bytecode isn't known: a mod that must change how such a shader reads (a widened texture's
+// size) changes what it reads instead (an asked-size copy). The service's own twins don't carry it.
+inline constexpr GUID kMultiViewShaderSeen = {0x4a9d2e61, 0xc03b, 0x4f7a, {0x9e, 0x15, 0x63, 0xb8, 0x0d, 0x47, 0xe2, 0x9c}};
+
 }  // namespace sqvfr

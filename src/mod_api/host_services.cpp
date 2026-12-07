@@ -342,6 +342,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_KEEP_DEVICE_HOOKS: simqvfr::mvs::mvr_probe_keep_device_hooks(on != 0); break;
         case SQVFR_MVS_MS_DIMS_TWINS: simqvfr::mvs::mvr_probe_ms_dims_twins(on != 0); break;
         case SQVFR_MVS_ADOPT_EXISTING_DEVICE: simqvfr::mvs::mvr_probe_adopt_existing(on != 0); break;
+        case SQVFR_MVS_MARK_SEEN: simqvfr::mvs::mvr_probe_mark_seen(on != 0); break;
         default: break;
     }
 }
@@ -388,6 +389,7 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC: return static_cast<uint64_t>(simqvfr::widen::first_match_qpc());
         case SQVFR_MVS_COUNT_ADOPTION: return static_cast<uint64_t>(mvs::mvr_probe_adoption_state());
         case SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES: return static_cast<uint64_t>(mvs::mvr_probe_adoption_patched_entries());
+        case SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN: return mvs::mvr_probe_seen_marked();
         default: return 0;
     }
 }

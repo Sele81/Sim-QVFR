@@ -89,6 +89,10 @@ void mvr_probe_pixel_position_twins(bool on);
 // (sqvfr::kMultiViewMsDimsRegisters) and get their MS-dims twin (sqvfr::kMultiViewMsDimsTwin: dxbc::add_ms_dims at the
 // pixel remap slot) from now on. Off by default.
 void mvr_probe_ms_dims_twins(bool on);
+// A mod (SQVFR_MVS_MARK_SEEN): every vertex and pixel shader whose creation the service examines from now on carries
+// sqvfr::kMultiViewShaderSeen (the service's own twins don't). Off by default (no private data written); how many marked.
+void mvr_probe_mark_seen(bool on);
+uint64_t mvr_probe_seen_marked();
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and

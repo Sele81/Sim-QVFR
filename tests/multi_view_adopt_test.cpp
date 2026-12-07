@@ -5,7 +5,9 @@
 // runtime" (its calls judged as d3d11.dll's, outside the game's folder) is never adopted and its calls are untouched; a
 // device hooked at its creation is served once per call (no second twin, no second widening); a call that reaches the
 // function past a copy is served once; xrCreateSession on an adopted device says so and hooks nothing again; many threads
-// at once. The option off is multi_view_keep_hooks_test's (d3d11's functions untouched).
+// at once. The option off is multi_view_keep_hooks_test's (d3d11's functions untouched). SQVFR_MVS_MARK_SEEN: off, no
+// shader carries kMultiViewShaderSeen; on, every vertex and pixel shader the service examines does (on an adopted
+// device), never one made before its device was adopted, never a twin.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -65,6 +67,12 @@ ComPtr<IUnknown> twin_of(ID3D11DeviceChild* shader) {
     return out;
 }
 
+bool seen_mark(ID3D11DeviceChild* shader) {
+    UINT value = 0, size = sizeof(value);
+    return shader && SUCCEEDED(shader->GetPrivateData(sqvfr::kMultiViewShaderSeen, &size, &value)) && size == sizeof(value) &&
+           value == 1;
+}
+
 ComPtr<ID3D11VertexShader> make_vs(ID3D11Device* d, const std::vector<uint8_t>& code) {
     ComPtr<ID3D11VertexShader> vs;
     if (d)
@@ -104,6 +112,13 @@ int SIM_QVFR_TEST_MAIN() {
     check(gameA && gameB && gameC && runtime && plain, "four WARP devices made before the service");
     const std::vector<uint8_t> code0 = vertex_shader(0);
     check(!code0.empty(), "a vertex shader compiled");
+    // Game B's shaders made before the service exists (Assetto Corsa's start-up shaders, before the layer loads).
+    const std::vector<uint8_t> psCode = compile("float4 main(float4 p : SV_Position) : SV_Target { return p * 0.5; }",
+                                                "ps_4_0");
+    ComPtr<ID3D11VertexShader> bEarlyVs = make_vs(gameB.Get(), vertex_shader(60));
+    ComPtr<ID3D11PixelShader> bEarlyPs;
+    gameB->CreatePixelShader(psCode.data(), psCode.size(), nullptr, &bEarlyPs);
+    check(bEarlyVs && bEarlyPs, "game B's shaders made before the service");
 
     const SqvfrHost& host = simqvfr::mod_api::host_table();
     const size_t logStart = read_text(simqvfr::log_file()).size();
@@ -157,6 +172,8 @@ int SIM_QVFR_TEST_MAIN() {
     check(a0 && twin_of(a0.Get()) && vtable_of(gameA.Get()) != plain && mvs::mvr_probe_adopted_devices() == 1 &&
               mvs::mvr_probe_stats().created == s0.created + 1,
           "game A adopted at its first CreateVertexShader: on a copy, that shader twinned, examined once");
+    check(!seen_mark(a0.Get()) && host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) == 0,
+          "SQVFR_MVS_MARK_SEEN off (the default): no seen mark on a shader the service examined, none counted");
     check(log1.find("adopted the game's existing D3D11 device at its first CreateVertexShader by ") != std::string::npos &&
               log1.find("(made before the layer loaded: shaders and textures made before this aren't seen") !=
                   std::string::npos,
@@ -178,8 +195,23 @@ int SIM_QVFR_TEST_MAIN() {
               mvs::mvr_probe_adopted_devices() == 2 &&
               log_now().find("adopted the game's existing D3D11 device at its first CreateTexture2D by ") != std::string::npos,
           "game B adopted at its first CreateTexture2D, that texture widened");
+    host.multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1);
     ComPtr<ID3D11VertexShader> b0 = make_vs(gameB.Get(), vertex_shader(1));
     check(b0 && twin_of(b0.Get()), "game B's later shader twinned");
+    ComPtr<ID3D11PixelShader> bPs;
+    gameB->CreatePixelShader(psCode.data(), psCode.size(), nullptr, &bPs);
+    {
+        ComPtr<IUnknown> twin = twin_of(b0.Get());
+        ComPtr<ID3D11DeviceChild> twinChild;
+        if (twin)
+            twin.As(&twinChild);
+        check(seen_mark(b0.Get()) && seen_mark(bPs.Get()) && twinChild && !seen_mark(twinChild.Get()) &&
+                  host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) == 2,
+              "SQVFR_MVS_MARK_SEEN on: game B's vertex and pixel shaders made since carry the seen mark (2 counted), the "
+              "twin doesn't");
+        check(!seen_mark(bEarlyVs.Get()) && !seen_mark(bEarlyPs.Get()),
+              "game B's shaders made before its adoption carry no seen mark (the service never saw them made)");
+    }
 
     // A device hooked at its creation (made now): one service per call, through its copy (the function hooks pass on).
     ComPtr<ID3D11Device> hooked = warp();

@@ -356,7 +356,13 @@ enum {
      * as on a device hooked at its creation. Calls by the runtime, other tools or Sim-QVFR on devices not adopted go
      * straight on. Shaders and textures made on it before that first call aren't seen. Use with
      * SQVFR_MVS_KEEP_DEVICE_HOOKS. */
-    SQVFR_MVS_ADOPT_EXISTING_DEVICE = 7
+    SQVFR_MVS_ADOPT_EXISTING_DEVICE = 7,
+    /* Appended 2026-12-07 (an older core ignores it: no shader carries the mark, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN
+     * answers 0). Off by default. On (before the game makes its shaders): every vertex and pixel shader whose creation
+     * the service examines (on a device hooked at its creation, hooked late or adopted) carries the mark
+     * mod_multi_view.hpp kMultiViewShaderSeen, so a mod can tell a shader the service saw made from one made before it
+     * hooked or adopted the device (whose twins and marks it can't have). The service's own twins don't carry it. */
+    SQVFR_MVS_MARK_SEEN = 8
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -383,7 +389,9 @@ enum {
     SQVFR_MVS_COUNT_SESSION_TEXTURES = 17,       /* its CreateTexture2D(1) calls seen since then (while a rule was set) */
     SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC = 18,  /* when texture_widen's rule first matched a creation (ticks; 0: never) */
     SQVFR_MVS_COUNT_ADOPTION = 19,               /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: 0 not asked, 1 hooks in, 2 refused */
-    SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES = 20 /* d3d11 vtable entries another hooker had overwritten (of 5) */
+    SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES = 20, /* d3d11 vtable entries another hooker had overwritten (of 5) */
+    /* Appended 2026-12-07 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN = 21 /* shaders given kMultiViewShaderSeen (SQVFR_MVS_MARK_SEEN; the process's) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {

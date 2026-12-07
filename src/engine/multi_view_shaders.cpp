@@ -178,6 +178,18 @@ struct MsDimsEntry {
     int reads = 0;
 };
 std::unordered_map<uint64_t, MsDimsEntry> msDimsByCode;
+// A mod's seen marks (SQVFR_MVS_MARK_SEEN): every vertex and pixel shader whose creation the service examined carries
+// sqvfr::kMultiViewShaderSeen (a UINT 1), so the mod tells them from shaders made before it hooked or adopted the device.
+// Off (the default): nothing but this flag's load, no private data written.
+std::atomic<bool> markSeen{false};
+std::atomic<uint64_t> seenMarked{0};
+void mark_seen(ID3D11DeviceChild* shader) {
+    if (!shader || !markSeen.load(std::memory_order_relaxed))
+        return;
+    const UINT one = 1;
+    if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewShaderSeen, sizeof(one), &one)))
+        seenMarked.fetch_add(1, std::memory_order_relaxed);
+}
 
 dxbc::SecondViewOptions second_view_options() {
     dxbc::SecondViewOptions o;
@@ -784,6 +796,8 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
         tag_cb_rows(*shader, code, size);
     if (SUCCEEDED(hr) && !inProbe)
         currentHook->vertexSeen.fetch_add(1, std::memory_order_relaxed);
+    if (SUCCEEDED(hr) && !inProbe && shader)
+        mark_seen(*shader);
     if (SUCCEEDED(hr))  // after its twin is attached: a lookup that sees the new count sees the twin too
         shaderGeneration.fetch_add(1, std::memory_order_release);
     return hr;
@@ -841,8 +855,10 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
     const HRESULT hr = pixel_original()(device, code, size, linkage, shader);
     if (FAILED(hr) || !shader || !*shader)
         return hr;
-    if (!inProbe)
+    if (!inProbe) {
         currentHook->pixelSeen.fetch_add(1, std::memory_order_relaxed);
+        mark_seen(*shader);
+    }
     if (code && size && dxbc::checksum_ok(static_cast<const uint8_t*>(code), size)) {
         const UINT vectors = dxbc::constant_buffer_vectors(static_cast<const uint8_t*>(code), size, 0);  // 0: none
         (*shader)->SetPrivateData(kCb0VectorsGuid, sizeof(vectors), &vectors);
@@ -2014,6 +2030,8 @@ void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_ord
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_ms_dims_twins(bool on) { msDimsTwins.store(on, std::memory_order_relaxed); }
+void mvr_probe_mark_seen(bool on) { markSeen.store(on, std::memory_order_relaxed); }
+uint64_t mvr_probe_seen_marked() { return seenMarked.load(std::memory_order_relaxed); }
 void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
 bool mvr_probe_keeps_device_hooks() { return keepDeviceHooks.load(std::memory_order_acquire); }
 void mvr_probe_adopt_existing(bool on) {
