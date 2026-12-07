@@ -23,7 +23,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.4";
+constexpr const char* kVersion = "0.3.5";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -103,10 +103,10 @@ public:
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
-                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d",
+                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d, ac_depth_copy_fix %d",
                                      l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
                                      s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0,
-                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0));
+                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0, s.depthCopyFix ? 1 : 0));
         });
         return ok;
     }
@@ -185,7 +185,8 @@ private:
         probe_.configure(p);
         w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
                                          toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy"),
-                                         toggle("ac_widen_any_bind"), toggle("ac_copy_fix")));
+                                         toggle("ac_widen_any_bind"), toggle("ac_copy_fix"),
+                                         toggle("ac_depth_copy_fix")));
         w0_.save_at(p.at);
     }
     int toggle(const char* key) const {

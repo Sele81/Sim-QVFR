@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "mod_probe_logic.h"
 
@@ -30,13 +31,18 @@ struct W0Settings {
                                   // (0.3.3's rule, for A/B)
     bool copyFix = true;          // ac_copy_fix: a copy or resolve between a widened texture and one of the asked size
                                   // (which D3D11 drops) done by W0 on the eye's part; 0: observed and logged only
+    bool depthCopyFix = true;     // ac_depth_copy_fix: the mid-scene depth copy whose shader is fed the REAL width by
+                                  // the game (its constants, read back) reads a stretched copy of the eye's part
+                                  // (mod_asked_copy.h); 0: observed and logged only
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
 inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1,
-                              int anyBind = -1, int copyFix = -1) {
+                              int anyBind = -1, int copyFix = -1, int depthCopyFix = -1) {
     W0Settings s;
+    if (depthCopyFix >= 0)
+        s.depthCopyFix = depthCopyFix != 0;
     if (anyBind >= 0)
         s.anyBind = anyBind != 0;
     if (copyFix >= 0)
@@ -133,6 +139,158 @@ inline CopyPlan plan_resolve(const CopySide& src, const CopySide& dst, bool fix,
     if (!fix)
         return CopyPlan::Fails;
     return drawable && src.layers == 1 ? CopyPlan::Replace : CopyPlan::Cannot;
+}
+
+// ---- What a pass's shader is fed: sizes in its constants ----
+
+// What a pass's constants say about the size it reads at: the real (widened) width, the asked one, or neither.
+enum class SizeHint { Unknown = 0, Real = 1, Asked = 2, None = 3 };
+
+inline const char* size_hint_name(SizeHint h) {
+    return h == SizeHint::Real ? "the REAL width" : h == SizeHint::Asked ? "the asked width"
+                                                : h == SizeHint::None   ? "neither width" : "not read";
+}
+
+// The floats `f` (`n` of them, from byte `base` of a constant buffer's bound range) looked through for the real width
+// (within 0.5), the asked width (within 0.5), their reciprocals (within 0.1%) and the ratio asked/real or real/asked
+// (within 0.2%): each found said in `text` ("gSize-like value 4435 at +16 (the REAL width)", "; "-joined), and what
+// they add up to: Real when the real width (or its reciprocal) is there, else Asked when the asked one is, else None.
+inline SizeHint flag_sizes(const float* f, size_t n, uint32_t base, uint32_t realW, uint32_t askedW, std::string& text) {
+    bool real = false, asked = false;
+    const auto near_rel = [](double v, double want, double rel) { return want != 0 && std::fabs(v - want) <= std::fabs(want) * rel; };
+    for (size_t i = 0; i < n; ++i) {
+        const double v = f[i];
+        if (!std::isfinite(v) || v == 0)
+            continue;
+        const char* what = nullptr;
+        if (realW && std::fabs(v - realW) <= 0.5) {
+            what = "the REAL width";
+            real = true;
+        } else if (askedW && std::fabs(v - askedW) <= 0.5) {
+            what = "the asked width";
+            asked = true;
+        } else if (realW && near_rel(v, 1.0 / realW, 1e-3)) {
+            what = "1 / the REAL width";
+            real = true;
+        } else if (askedW && near_rel(v, 1.0 / askedW, 1e-3)) {
+            what = "1 / the asked width";
+            asked = true;
+        } else if (realW && askedW && near_rel(v, static_cast<double>(askedW) / realW, 2e-3)) {
+            what = "asked / real";
+        } else if (realW && askedW && near_rel(v, static_cast<double>(realW) / askedW, 2e-3)) {
+            what = "real / asked";
+        }
+        if (what)
+            text += printf_string("%sgSize-like value %g at +%u (%s)", text.empty() ? "" : "; ", v,
+                                  base + static_cast<uint32_t>(i * 4), what);
+    }
+    return real ? SizeHint::Real : asked ? SizeHint::Asked : SizeHint::None;
+}
+
+// ---- The mid-scene check's grid: contrast and the squeeze detector ----
+
+// One point of the grid W0 reads back after the mid-scene draw: A the eye's depth (sample 0) at the eye pixel, S the
+// same depth where a copy that maps its whole width onto the WHOLE widened width reads for that pixel (x' = (x + 0.5) *
+// real / asked, inside the eye's part: `valid`), B the pass's output at the pixel.
+struct GridPoint {
+    float a = 0, s = 0, b = 0, valid = 0;
+};
+enum class GridKind { Pending = -1, Unknown = 0, TooUniform = 1, Same = 2, Squeezed = 3, Different = 4 };
+struct GridVerdict {
+    GridKind kind = GridKind::Unknown;
+    double p5 = 0, p95 = 0, contrast = 0;  // A's 5th and 95th percentiles, their difference
+    double mean1 = 0;                      // mean |B - A| over every point
+    double mean1s = 0, meanS = 0;          // over the points where S is inside the eye: |B - A|, |B - S|
+    size_t points = 0, pointsS = 0;
+    double ratio = 0;                      // asked / real (the share of its width a squeezed copy holds the eye in)
+};
+inline constexpr double kGridMinContrast = 0.01;  // A's p95 - p5 at least (raw depth): else not judged
+inline constexpr double kGridSame = 1e-4;         // mean |B - A| at most: the copy is the eye's depth 1:1
+
+// The mean of the smallest 95% of `d` (the largest 5% left out: edges where a copy averaging its samples and A's sample 0
+// differ, whatever the copy's scale).
+inline double trimmed_mean(std::vector<float>& d) {
+    if (d.empty())
+        return 0;
+    std::sort(d.begin(), d.end());
+    const size_t keep = std::max<size_t>(1, static_cast<size_t>(d.size() * 0.95));
+    double sum = 0;
+    for (size_t i = 0; i < keep; ++i)
+        sum += d[i];
+    return sum / keep;
+}
+
+inline GridVerdict grid_verdict(const GridPoint* p, size_t n, uint32_t realW, uint32_t askedW) {
+    GridVerdict v;
+    v.ratio = realW ? static_cast<double>(askedW) / realW : 0;
+    if (!p || !n) {
+        v.kind = GridKind::Unknown;
+        return v;
+    }
+    std::vector<float> a, d1, d1s, dS;
+    a.reserve(n);
+    d1.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(p[i].a) || !std::isfinite(p[i].b))
+            continue;
+        a.push_back(p[i].a);
+        d1.push_back(std::fabs(p[i].b - p[i].a));
+        if (p[i].valid > 0.5f && std::isfinite(p[i].s)) {
+            d1s.push_back(std::fabs(p[i].b - p[i].a));
+            dS.push_back(std::fabs(p[i].b - p[i].s));
+        }
+    }
+    v.points = a.size();
+    v.pointsS = dS.size();
+    if (!v.points) {
+        v.kind = GridKind::Unknown;
+        return v;
+    }
+    std::sort(a.begin(), a.end());
+    v.p5 = a[static_cast<size_t>((a.size() - 1) * 0.05)];
+    v.p95 = a[static_cast<size_t>((a.size() - 1) * 0.95)];
+    v.contrast = v.p95 - v.p5;
+    v.mean1 = trimmed_mean(d1);
+    v.mean1s = trimmed_mean(d1s);
+    v.meanS = trimmed_mean(dS);
+    if (v.contrast < kGridMinContrast)
+        v.kind = GridKind::TooUniform;
+    else if (v.pointsS && v.mean1s > kGridSame && v.meanS < 0.25 * v.mean1s)
+        v.kind = GridKind::Squeezed;
+    else if (v.mean1 <= kGridSame)
+        v.kind = GridKind::Same;
+    else
+        v.kind = GridKind::Different;
+    return v;
+}
+
+inline std::string grid_text(const GridVerdict& v) {
+    const std::string head = printf_string("A (the eye's depth) spans %.5f..%.5f between its 5th and 95th percentiles "
+                                           "(contrast %.5f); B against A 1:1: mean difference (the closest 95%%) %.6f over "
+                                           "%zu points; against A squeezed to %.3f of its width: %.6f (1:1 there %.6f, %zu "
+                                           "points)",
+                                           v.p5, v.p95, v.contrast, v.mean1, v.points, v.ratio, v.meanS, v.mean1s,
+                                           v.pointsS);
+    switch (v.kind) {
+        case GridKind::TooUniform:
+            return head + printf_string(" -> not judged: the depth is too uniform at this moment (contrast under %.2f)",
+                                        kGridMinContrast);
+        case GridKind::Squeezed:
+            return head + printf_string(" -> the copy is the eye's depth squeezed to %.3f of its width", v.ratio);
+        case GridKind::Same: return head + " -> the copy matches the eye's depth 1:1";
+        case GridKind::Different: return head + " -> the copy is neither the eye's depth 1:1 nor squeezed";
+        default: return "the grid couldn't be read";
+    }
+}
+
+// The mid-scene check's outcome from its compare (1 PASS, 2 FAIL) and its grid: not judged (0) on a depth too uniform
+// to tell, FAIL on a squeezed copy whatever the compare said, else the compare's.
+inline int mid_outcome(int compare, GridKind grid) {
+    if (grid == GridKind::TooUniform)
+        return 0;
+    if (grid == GridKind::Squeezed)
+        return 2;
+    return compare;
 }
 
 // ---- The verdict ----

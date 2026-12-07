@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "games/ac/game.h"
 #include "games/ac/mod_w0_logic.h"
@@ -162,6 +163,72 @@ int SIM_QVFR_TEST_MAIN() {
         const W0Settings s = w0_settings(-1, -1, -1, -1, -1, 0, 0);
         check(w0_settings(-1, -1, -1, -1).anyBind && w0_settings(-1, -1, -1, -1).copyFix && !s.anyBind && !s.copyFix,
               "ac_widen_any_bind and ac_copy_fix: on unless set to 0");
+    }
+    // ---- What a pass's shader is fed: sizes in its constants (0.3.5) ----
+    {
+        check(w0_settings(-1, -1, -1, -1).depthCopyFix && !w0_settings(-1, -1, -1, -1, -1, -1, -1, 0).depthCopyFix,
+              "ac_depth_copy_fix: on unless set to 0");
+        // Custom Shaders Patch's cbData { gRegion@0, gSize@16 } as the headset fed it (the real width) and as asked.
+        const float real[8] = {0, 0, 1, 1, 4435, 2084, 0, 0}, asked[8] = {0, 0, 1, 1, 2595, 2084, 0, 0};
+        std::string t1, t2, t3, t4;
+        const SizeHint h1 = flag_sizes(real, 8, 0, 4435, 2595, t1), h2 = flag_sizes(asked, 8, 0, 4435, 2595, t2);
+        std::snprintf(what, sizeof(what), "the real width at +16: %s (%s); the asked: %s (%s)", size_hint_name(h1),
+                      t1.c_str(), size_hint_name(h2), t2.c_str());
+        check(h1 == SizeHint::Real && t1 == "gSize-like value 4435 at +16 (the REAL width)" && h2 == SizeHint::Asked &&
+                  t2 == "gSize-like value 2595 at +16 (the asked width)",
+              what);
+        const float other[6] = {1.0f / 4435, 2595.0f / 4435, 4435.0f / 2595, 1.0f / 2595, 1920, 0.5f};
+        const SizeHint h3 = flag_sizes(other, 6, 32, 4435, 2595, t3);
+        std::snprintf(what, sizeof(what), "reciprocals and ratios flagged at their offsets (from +32): %s -> %s", t3.c_str(),
+                      size_hint_name(h3));
+        check(h3 == SizeHint::Real && t3.find("at +32 (1 / the REAL width)") != std::string::npos &&
+                  t3.find("at +36 (asked / real)") != std::string::npos &&
+                  t3.find("at +40 (real / asked)") != std::string::npos &&
+                  t3.find("at +44 (1 / the asked width)") != std::string::npos && t3.find("1920") == std::string::npos,
+              what);
+        const float none[4] = {1, 2, 3, 1920};
+        check(flag_sizes(none, 4, 0, 4435, 2595, t4) == SizeHint::None && t4.empty(), "no width-like value: None");
+    }
+    // ---- The mid-scene check's grid: contrast and the squeeze detector ----
+    {
+        // A depth over a 64-wide eye (real 100): a ramp with steps; B as the eye's own, as squeezed, as uniform.
+        const uint32_t eyeW = 64, realW = 100, rows = 8;
+        const auto depth = [](uint32_t x, uint32_t y) { return 0.2f + 0.01f * static_cast<float>((x * 7 + y * 3) % 50); };
+        std::vector<GridPoint> same, squeezed, flat;
+        for (uint32_t y = 0; y < rows; ++y)
+            for (uint32_t x = 0; x < eyeW; ++x) {
+                const uint32_t sx = static_cast<uint32_t>((x + 0.5) * realW / eyeW);
+                const bool valid = sx < eyeW;
+                GridPoint p;
+                p.a = depth(x, y);
+                p.s = valid ? depth(sx, y) : depth(eyeW - 1, y);
+                p.valid = valid ? 1.0f : 0.0f;
+                p.b = p.a;
+                same.push_back(p);
+                p.b = valid ? p.s : 1.0f;  // the squeezed copy: the eye's depth at sx, far past the eye's part
+                squeezed.push_back(p);
+                p.a = p.b = p.s = 0.9995f;
+                flat.push_back(p);
+            }
+        const GridVerdict vs = grid_verdict(same.data(), same.size(), realW, eyeW),
+                          vq = grid_verdict(squeezed.data(), squeezed.size(), realW, eyeW),
+                          vf = grid_verdict(flat.data(), flat.size(), realW, eyeW);
+        std::snprintf(what, sizeof(what), "the grid: the eye's own %s; squeezed %s; uniform %s", grid_text(vs).c_str(),
+                      grid_text(vq).c_str(), grid_text(vf).c_str());
+        check(vs.kind == GridKind::Same && vq.kind == GridKind::Squeezed && vf.kind == GridKind::TooUniform &&
+                  grid_text(vq).find("-> the copy is the eye's depth squeezed to 0.640 of its width") != std::string::npos &&
+                  grid_text(vf).find("-> not judged: the depth is too uniform at this moment") != std::string::npos,
+              what);
+        // A copy that averages its samples (CSP's) against sample 0: a few edge points differ, still the eye's own.
+        std::vector<GridPoint> edges = same;
+        for (size_t i = 0; i < edges.size(); i += 40)
+            edges[i].b += 0.05f;
+        check(grid_verdict(edges.data(), edges.size(), realW, eyeW).kind == GridKind::Same,
+              "a few edge points apart (2.5%): still the eye's own (the closest 95% judged)");
+        check(mid_outcome(1, GridKind::TooUniform) == 0 && mid_outcome(1, GridKind::Squeezed) == 2 &&
+                  mid_outcome(1, GridKind::Same) == 1 && mid_outcome(2, GridKind::Same) == 2 &&
+                  mid_outcome(1, GridKind::Unknown) == 1,
+              "the mid-scene outcome: not judged on a uniform depth, FAIL when squeezed, else the compare's");
     }
     // ---- Its identity on this path ----
     check(!ac::kGame.features.multiView && !ac::kGame.features.multiViewSwitch &&

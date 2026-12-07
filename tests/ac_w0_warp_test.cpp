@@ -11,7 +11,14 @@
 // ac_w0_adopt_warp_test (the device made before the layer loads, adopted at its first call): the side pass's shader is
 // one the game made BEFORE the layer loaded (never seen, no twin: Assetto Corsa's start-up PS_361); W0 binds an
 // asked-size copy of the widened depth for its draw (the game's view back after it), the final is still the plain run's;
-// with ac_unseen_copy=0 the mid-scene check FAILS (it tests the right copy).
+// with ac_unseen_copy=0 the mid-scene check FAILS (it tests the right copy) and its grid says the copy is the eye's
+// depth squeezed.
+// ac_w0_csp_warp_test (SQVFR_AC_W0_CSP=1): the mid-scene copy is Custom Shaders Patch's region reader (its PS_14264:
+// TEXCOORD * gSize, Load; no resinfo, so no MS-dims mark), gSize fed from a pointer to d3d11's GetDesc the "game" took
+// from a texture's vtable and calls directly (past the widened texture's own vtable): the core's function-level GetDesc
+// answers the asked size, the constants read show it, no fix needed, PASS, the final byte-identical.
+// ac_w0_csp_real_warp_test (SQVFR_AC_W0_CSP=2): the same reader fed the REAL width (as the headset showed): the constants
+// read show it, ac_depth_copy_fix binds the stretched copy, PASS, the negative control FAILS, the final byte-identical.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -24,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/texture_widen_record.h"
 #include "games/ac/game.h"
 #include "log.h"
 #include "mod_api/host_services.h"
@@ -35,7 +43,16 @@
 
 using Microsoft::WRL::ComPtr;
 
+#ifndef SQVFR_AC_W0_CSP
+#define SQVFR_AC_W0_CSP 0
+#endif
+#ifndef SQVFR_AC_W0_ADOPT
+#define SQVFR_AC_W0_ADOPT 0
+#endif
+
 namespace {
+
+using GetDescFn = void(STDMETHODCALLTYPE*)(ID3D11Texture2D*, D3D11_TEXTURE2D_DESC*);
 
 constexpr char kShaders[] = R"(
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -63,6 +80,9 @@ float DepthCopy(V v) : SV_Target {
     depth.GetDimensions(w, h, s);
     return depth.Load(int2(float2(w, h) * v.uv), 0);
 }
+// Custom Shaders Patch's region reader (its PS_14264, the depth's sample 0 here): the size from its constants.
+cbuffer cbData : register(b10) { float4 gRegion; float2 gSize; };
+float CspCopy(V v) : SV_Target { return depth.Load(int2((v.uv * gRegion.zw + gRegion.xy) * gSize), 0); }
 Texture2DMS<float4> scene : register(t0);
 float4 Resolve(V v) : SV_Target {
     int2 p = int2(v.pos.xy);
@@ -93,7 +113,9 @@ struct Game {
     ID3D11DeviceContext* c = nullptr;
     UINT W = 0, H = 0;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> scenePs, copyPs, resolvePs, finalPs;
+    ComPtr<ID3D11PixelShader> scenePs, copyPs, resolvePs, finalPs, cspPs;
+    ComPtr<ID3D11Buffer> cbData;
+    GetDescFn cachedGetDesc = nullptr;  // d3d11's GetDesc as a texture's vtable names it, called directly (CSP-style)
     ID3D11PixelShader* sidePs = nullptr;  // the mid-scene copy's shader: copyPs, or one made before the layer loaded
     ComPtr<ID3D11Buffer> camera;
     ComPtr<ID3D11Texture2D> scene, mask, depth, copy, postCopy, resolve, finalTex[2];
@@ -149,7 +171,30 @@ struct Game {
              SUCCEEDED(d->CreateShaderResourceView(postCopy.Get(), nullptr, &postCopySrv));
         if (!sidePs)
             sidePs = copyPs.Get();
+#if SQVFR_AC_W0_CSP
+        const auto csp = compile("CspCopy", "ps_5_0");
+        D3D11_BUFFER_DESC cd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        ok = ok && !csp.empty() && SUCCEEDED(d->CreatePixelShader(csp.data(), csp.size(), nullptr, &cspPs)) &&
+             SUCCEEDED(d->CreateBuffer(&cd, nullptr, &cbData));
+        if (ok) {
+            sidePs = cspPs.Get();
+            cachedGetDesc = reinterpret_cast<GetDescFn>((*reinterpret_cast<void***>(copy.Get()))[10]);  // not widened
+        }
+#endif
         return ok;
+    }
+    // CSP's constants for its region reader over CSP's copy of the depth: gSize as the "game" finds it.
+    void csp_size() {
+        D3D11_TEXTURE2D_DESC td = {};
+#if SQVFR_AC_W0_CSP == 1
+        cachedGetDesc(cspCopy.Get(), &td);  // d3d11's function, past the texture's own vtable
+#else
+        simqvfr::widen::real_texture_desc(cspCopy.Get(), td);  // the real (widened) size, as the headset's run showed
+#endif
+        const float k[8] = {0, 0, 1, 1, static_cast<float>(td.Width), static_cast<float>(td.Height), 0, 0};
+        c->UpdateSubresource(cbData.Get(), 0, nullptr, k, 0, 0);
+        ID3D11Buffer* b = cbData.Get();
+        c->PSSetConstantBuffers(10, 1, &b);
     }
     void viewport() {
         const D3D11_VIEWPORT v = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
@@ -190,6 +235,8 @@ struct Game {
             viewport();
             ID3D11ShaderResourceView* csrv[] = {cspCopySrv.Get()};
             c->PSSetShaderResources(1, 1, csrv);
+            if (cspPs)
+                csp_size();
             draw(sidePs);
             ID3D11ShaderResourceView* back = nullptr;
             c->PSGetShaderResources(1, 1, &back);
@@ -469,7 +516,7 @@ int SIM_QVFR_TEST_MAIN() {
                                                       "%zu of %zu bytes of its final differ from the plain run's",
                   controlDiffer, squashed.size());
     check(controlDiffer > squashed.size() / 4, control_what);
-#if !SQVFR_AC_W0_ADOPT
+#if !SQVFR_AC_W0_ADOPT && !SQVFR_AC_W0_CSP
     // 0.3.3's rule (ac_widen_any_bind=0: render targets and depths only): CSP's read-only copy of the depth stays at the
     // asked size, so its CopyResource from the widened depth is one D3D11 drops: the copy is stale, the mid-scene check
     // (the process's scene frame 900 falls in this session) FAILS, and the copy is said as one W0 can't do. Then the copy
@@ -584,6 +631,10 @@ int SIM_QVFR_TEST_MAIN() {
     const std::string offLog = log_text().substr(beforeOff);
     check(offDiffer > off.size() / 8 && offLog.find("left as it is (ac_unseen_copy 0)") != std::string::npos,
           "ac_unseen_copy=0: the unseen reader reads the widened depth as it is, the final squashed");
+    check(offLog.find(" grid (scene frame 900): the mid-scene depth copy (B) against the eye's depth (A), 200x160 points: ") !=
+                  std::string::npos &&
+              offLog.find("-> the copy is the eye's depth squeezed to 0.556 of its width") != std::string::npos,
+          "ac_unseen_copy=0: the mid-scene check's grid says the copy is the eye's depth squeezed (200 / 360)");
     check(offLog.find("the mid-scene depth copy (the side pass the soft particles read) (eye 0, its shader never seen "
                       "made, reading the widened depth as it is (ac_unseen_copy 0))") != std::string::npos &&
               offLog.find("self-check result (mid-scene depth copy): ") != std::string::npos &&
@@ -638,6 +689,45 @@ int SIM_QVFR_TEST_MAIN() {
     check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, its shader never seen made, "
               "reading W0's asked-size copy)"),
           "the mid-scene check: the unseen reader's draw through the copy");
+#elif SQVFR_AC_W0_CSP
+    check(has("ac mvr: W0: 4 textures widened (+") &&
+              has("eye viewports stock, dims twin on 2.00 draws a frame, 0 unhandled size readers, unseen readers 0 "
+                  "(copies 0.00 a frame), twins 100.0% of scene draws, the game's copies and resolves on widened textures ") &&
+#if SQVFR_AC_W0_CSP == 1
+              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy)"),
+#else
+              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
+#endif
+          "the verdict after 600 scene frames: PASS, both copies checked (the post's by its twin, the mid-scene CSP-style "
+          "reader as fed), no unseen reader");
+#if SQVFR_AC_W0_CSP == 1
+    check(has("texture widen: d3d11's own ID3D11Texture2D::GetDesc (") &&
+              has("texture widen: GetDesc on a widened texture reached d3d11's function past the texture's own vtable "
+                  "entry, called by ") &&
+              has("past it (the core's \"reached d3d11's function past\" lines name the callers)"),
+          "the core hooked GetDesc at the function level, named the caller past the vtable; the summary counts it");
+    check(has("ac mvr: the mid-scene depth copy's shape in eye 0 (ac_depth_copy_fix: its constants read at the shader's "
+              "first such draw) (scene frame ") &&
+              has("(seen yes, MS-dims mark no), viewport 0,0 200x160, scissor off: ") &&
+              has("PS cb slot 10 (32 bytes): 0 0 1 1 200 160 0 0; slot 10: gSize-like value 200 at +16 (the asked width) "
+                  "(real width 360, asked 200)") &&
+              has("pixel shader ") && has("'s constants hold the asked width: path none needed"),
+          "the CSP-style reader's constants read back: gSize the asked width (the function-level GetDesc's answer), no fix");
+    check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, W0 changed nothing it reads) "
+              "reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160 (widened, bind 0x8)"),
+          "the mid-scene check: the CSP-style reader's draw as the game bound it");
+#else
+    check(has("PS cb slot 10 (32 bytes): 0 0 1 1 360 160 0 0; slot 10: gSize-like value 360 at +16 (the REAL width) "
+              "(real width 360, asked 200)") &&
+              has("'s constants hold the REAL width: path STRETCH (its draws read W0's stretched copy of the eye's part)") &&
+              has(": path STRETCH active (its constants hold the real width): t1 (R32_TYPELESS x4, the eye's 200x160 "
+                  "stretched over 360x160)"),
+          "the reader fed the real width: its constants say so, ac_depth_copy_fix's stretched copy bound");
+    check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, its shader fed the real width, "
+              "reading W0's stretched copy (ac_depth_copy_fix)) reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160"),
+          "the mid-scene check: the reader's draw through the stretched copy");
+    check(has("draws read W0's stretched copy ("), "the summary counts the stretched draws");
+#endif
 #else
     check(has("ac mvr: W0: 4 textures widened (+") &&
               has("eye viewports stock, dims twin on 4.00 draws a frame, 0 unhandled size readers, unseen readers 0 "
@@ -662,15 +752,27 @@ int SIM_QVFR_TEST_MAIN() {
                   "1.00000") &&
               has("-> PASS (the copy is the eye's own depth)"),
           "the self-checks at scene frame 300: both depth copies are the eye's own depth");
+#if SQVFR_AC_W0_CSP != 1
     check(has("self-check result (mid-scene negative control): ") &&
               has("-> FAIL as it must (read as the game bound it, the depth comes out squeezed: the check tells)"),
           "the negative control: the mid-scene draw again without W0's change FAILS");
+#endif
+    check(has("self-check 1 grid (scene frame 300): the mid-scene depth copy (B) against the eye's depth (A), 200x160 "
+              "points: ") &&
+              has("-> the copy matches the eye's depth 1:1"),
+          "the mid-scene check's grid at scene frame 300: contrast enough, the copy the eye's depth 1:1");
+    check(has("mid-scene depth copy (scene frame 300, eye 0 side pass): pixel shader ") &&
+              has("post depth copy (scene frame 300, eye 0 post): pixel shader "),
+          "the constants of both depth copies dumped at the check frame");
+    check(has("summary frame 600: GetDesc on widened textures: d3d11's function hooked (reportAskedDesc at the function "
+              "level); "),
+          "the summary: GetDesc hooked at the function level");
     check(has("ac_save: eye 0's final at scene frame 20 queued") && has("save ac-W0-final-eye0-scene-frame20"),
           "ac_save: eye 0's final saved at the described frame");
     check(has("cbCamera (eye 0, frame ") && has("screen (+224) 200x160 (= the offered 200x160), near/far (+208/+212) 0.05 / "
                                                 "5000"),
           "cbCamera's screen size the offered one");
-#if SQVFR_AC_W0_ADOPT
+#if SQVFR_AC_W0_ADOPT || SQVFR_AC_W0_CSP
     const bool dimsSummary = has("dims twin on 1200 draws (2.00 a frame; in ");
 #else
     const bool dimsSummary = has("dims twin on 2400 draws (4.00 a frame; in eye 0 scene, a R32_FLOAT x1 eye-size pass");

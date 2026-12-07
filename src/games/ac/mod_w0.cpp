@@ -3,7 +3,7 @@
 // observer, where our calls go straight to D3D11 and aren't observed.
 #include "mod_w0.h"
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <windows.h>
 
@@ -77,7 +77,24 @@ float4 FromFlat(float4 p : SV_Position) : SV_Target { float d = flat.Load(int3(p
 float4 Grey(float d) { float v = clamp(d, 0, 0.9995); float x = v / (1 - v); return float4(x, x, x, 1); }
 float4 SaveMs(float4 p : SV_Position) : SV_Target { return Grey(ms.Load(int2(p.xy), 0)); }
 float4 SaveFlat(float4 p : SV_Position) : SV_Target { return Grey(flat.Load(int3(p.xy, 0))); }
+// The mid-scene check's grid: at the grid point's eye pixel q, A the depth's sample 0, S its sample 0 where a copy that
+// maps its whole width onto the widened width reads for q (x' = (q.x + 0.5) * real / asked; `valid` when inside the
+// eye's part), B the pass's output. k: eye W / grid W, eye H / grid H, real / asked, the eye's width.
+cbuffer Grid : register(b0) { float4 k; };
+Texture2D<float> flatB : register(t1);
+float4 GridPoint(float4 p : SV_Position) : SV_Target {
+    int2 q = int2(p.xy * k.xy);
+    int eyeW = int(k.w);
+    int sx = int((q.x + 0.5) * k.z);
+    float valid = sx < eyeW ? 1 : 0;
+    float a = ms.Load(q, 0);
+    float s = ms.Load(int2(min(sx, eyeW - 1), q.y), 0);
+    float b = flatB.Load(int3(q, 0));
+    return float4(a, s, b, valid);
+}
 )";
+constexpr uint32_t kGridMaxW = 512, kGridMaxH = 256;  // the grid's size (the eye's, at most this)
+constexpr uint64_t kReadGiveUp = 300;                 // frames a read back is waited for
 
 // A multisampled depth texture's shader-readable format (its depth plane).
 DXGI_FORMAT depth_read_format(DXGI_FORMAT f) {
@@ -179,6 +196,11 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     dustPending_ = midSave_ = false;
     copySaid_.clear();
     copyNotSaid_ = 0;
+    sizeHint_.clear();
+    fixSaid_.clear();
+    stretchDraw_ = false;
+    stretchDraws_ = stretchCopies_ = 0;
+    midWaiting_ = false;
     counts_ = sinceSummary_ = Counts();
     verdictSaid_ = false;
     cameraRead_ = false;
@@ -222,6 +244,18 @@ void W0::detach() {
     for (CameraRead& r : cameraReads_)
         release(r.staging);
     cameraReads_.clear();
+    for (CbDump& d : dumps_)
+        for (ID3D11Buffer*& b : d.staging)
+            release(b);
+    dumps_.clear();
+    for (GridRead& g : grids_)
+        release(g.staging);
+    grids_.clear();
+    release(gridRtv_);
+    release(gridTex_);
+    release(gridCb_);
+    release(gridPs_);
+    gridTried_ = false;
     release(checkArtv_);
     release(checkBrtv_);
     release(checkA_);
@@ -335,6 +369,10 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     copies_.poll(context);
     if (!cameraReads_.empty())
         read_cameras(context);
+    if (!dumps_.empty())
+        read_dumps(context);
+    if (!grids_.empty())
+        read_grids(context);
     if (frame && frame % kSummaryEvery == 0)
         summary();
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
@@ -558,6 +596,23 @@ void W0::summary() {
                       pct(s.sceneDrawsVsUnseen, s.sceneDraws), pct(noPositionTwin, s.sceneDraws),
                       pct(s.sceneDrawsPsUnseen, s.sceneDraws),
                       pct(noPositionTwin - std::min(noPositionTwin, s.sceneDrawsPsUnseen), s.sceneDraws)));
+    const uint64_t hook = count(host_, SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK),
+                   past = count(host_, SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE);
+    unsigned real = 0, asked = 0, neither = 0, unread = 0;
+    for (const auto& [ps, h] : sizeHint_)
+        (h == SizeHint::Real ? real : h == SizeHint::Asked ? asked : h == SizeHint::None ? neither : unread) += 1;
+    log(printf_string("summary frame %llu: GetDesc on widened textures: d3d11's function %s; %llu calls through the "
+                      "texture's own vtable entry, %llu past it%s; the mid-scene depth copy fix (ac_depth_copy_fix %d): "
+                      "%llu draws read W0's stretched copy (%llu copies made); shaders of its shape fed the real width %u, "
+                      "the asked width %u, neither %u, not read yet %u",
+                      u(current_),
+                      hook == 1   ? "hooked (reportAskedDesc at the function level)"
+                      : hook == 2 ? "NOT hooked (refused: the core's log says why)"
+                                  : "not hooked (no widened creation with reportAskedDesc yet, or an older core)",
+                      u(count(host_, SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE)), u(past),
+                      past ? " (the core's \"reached d3d11's function past\" lines name the callers)"
+                           : " (none: GetDesc is not how the real size leaks)",
+                      settings_.depthCopyFix ? 1 : 0, u(stretchDraws_), u(stretchCopies_), real, asked, neither, unread));
     sinceSummary_ = Counts();
     summaryTime_ = now;
     summaryFrame_ = current_ == UINT64_MAX ? 0 : current_;
@@ -758,8 +813,11 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         release(vs);
         release(ps);
     }
+    stretchDraw_ = false;
     if (sceneWide_.widened || depthWide_.widened)
         dims_check(context);
+    if (settings_.depthCopyFix && (sceneWide_.widened || depthWide_.widened) && !swapped_ && unseenSwaps_.empty())
+        depth_copy_fix(context, entry, drawCount, instances);
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
     const double ms = ms_since(start);
@@ -773,6 +831,8 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
         return;
     if (check_ != Check::None)
         self_check(context);  // the pass's output as the draw left it
+    if (check_ == Check::Mid)
+        grid_read(context);
     if (check_ == Check::Mid && midSave_)
         save_mid(context);
     if (swapped_)
@@ -958,7 +1018,7 @@ void W0::dims_check(ID3D11DeviceContext* context) {
                                                                                                          : "other-size");
     if (sinceSummary_.dimsPasses.find(where) == std::string::npos && sinceSummary_.dimsPasses.size() < 400)
         sinceSummary_.dimsPasses += (sinceSummary_.dimsPasses.empty() ? "" : "; ") + where;
-    check_before(nullptr);
+    check_before(context, nullptr);
 }
 
 std::string W0::pass_kind() const {
@@ -1076,7 +1136,7 @@ void W0::unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
         ++counts_.unseenDraws;
         ++sinceSummary_.unseenDraws;
     }
-    check_before(midDepth);
+    check_before(context, midDepth);
     release(midDepth);
 }
 
@@ -1092,10 +1152,10 @@ void W0::restore_unseen(ID3D11DeviceContext* context) {
 // Whether the draw about to go on is one a self-check frame compares (eye 0's): the mid-scene depth copy (the first
 // eye-size R32F side pass in its scene part reading the widened multisampled depth, `midDepth` from the unseen path or
 // the twin's), or the post's (the first eye-size R32F post pass drawn by an MS-dims twin).
-void W0::check_before(ID3D11ShaderResourceView* midDepth) {
+void W0::check_before(ID3D11DeviceContext* context, ID3D11ShaderResourceView* midDepth) {
     check_ = Check::None;
     checkChanged_ = false;
-    if (!selfCheckPending_ || tracker_.eye() != 0)
+    if ((!selfCheckPending_ && !dustPending_) || tracker_.eye() != 0)
         return;
     if (!boundRtv_ || boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != tracker_.width() ||
         boundH_ != tracker_.height())
@@ -1103,6 +1163,9 @@ void W0::check_before(ID3D11ShaderResourceView* midDepth) {
     (void)midDepth;  // the mid-scene copy is found by what it writes (mid_check_before), whatever it reads
     if (tracker_.phase() == Phase::Post && swapped_ && swapDepthSrv_ && !postDone_) {
         postDone_ = true;
+        cb_dump(context, prevPs_, "post depth copy", false);  // the game's shader's marks; its twin bound
+        if (!selfCheckPending_)
+            return;  // an ac_save frame alone: dumped, not compared
         check_ = Check::Post;
         checkSrv_ = swapDepthSrv_;
         checkSrv_->AddRef();
@@ -1140,11 +1203,11 @@ ID3D11ShaderResourceView* W0::own_depth_view() {
 }
 
 // The mid-scene depth copy by what it writes (see mod_w0.h); its multisampled reads said in its line.
-void W0::mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
-    if (tracker_.eye() != 0 || tracker_.phase() != Phase::Scene || boundKind_ == BindKind::Scene || !boundRtv_ ||
+bool W0::mid_copy_shape(int32_t entry, uint32_t count, uint32_t instances) const {
+    if (tracker_.eye() < 0 || tracker_.phase() != Phase::Scene || boundKind_ == BindKind::Scene || !boundRtv_ ||
         boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != tracker_.width() ||
         boundH_ != tracker_.height())
-        return;
+        return false;
     const bool fullScreenCount = count == 3 || count == 4 || count == 6;
     const bool plain = entry == SQVFR_D3D11_DRAW || entry == SQVFR_D3D11_DRAW_INDEXED ||
                        ((entry == SQVFR_D3D11_DRAW_INSTANCED || entry == SQVFR_D3D11_DRAW_INDEXED_INSTANCED) &&
@@ -1152,7 +1215,11 @@ void W0::mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t 
     const bool covers = lastVpCount_ >= 1 && lastVp_[0] == 0 && lastVp_[1] == 0 &&
                         lastVp_[2] == static_cast<float>(tracker_.width()) &&
                         lastVp_[3] == static_cast<float>(tracker_.height());
-    if (!plain || !fullScreenCount || !covers)
+    return plain && fullScreenCount && covers;
+}
+
+void W0::mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
+    if (tracker_.eye() != 0 || !mid_copy_shape(entry, count, instances))
         return;
     // What it reads: its multisampled views (as bound now: W0's asked-size copy where it swapped one in).
     constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
@@ -1202,6 +1269,12 @@ void W0::mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t 
     release(fallback);
     checkChanged_ = swapped_ || !unseenSwaps_.empty();
     midSave_ = dustPending_;
+    // What its shader is fed (its constants; the game's shader's marks: the bound one may be its MS-dims twin).
+    ID3D11PixelShader* ps = nullptr;
+    if (!swapped_)
+        context->PSGetShader(&ps, nullptr, nullptr);
+    cb_dump(context, swapped_ ? prevPs_ : ps, "mid-scene depth copy", false);
+    release(ps);
 }
 
 void W0::save_mid(ID3D11DeviceContext* context) {
@@ -1603,8 +1676,15 @@ void W0::self_check(ID3D11DeviceContext* context) {
     const bool queued = copy && compare_copy(context, checkSrv_, copy, mid ? kMidTag : kPostTag);
     release(copy);
     ++selfChecks_;
+    if (mid && queued) {  // its outcome waits for the grid too (grid_read, right after)
+        midWaiting_ = true;
+        midCompare_ = -1;
+        midGrid_ = GridKind::Pending;
+    }
     const char* how = !mid                     ? "drawn by its MS-dims twin"
                       : swapped_               ? "drawn by its MS-dims twin"
+                      : stretchDraw_           ? "its shader fed the real width, reading W0's stretched copy "
+                                                 "(ac_depth_copy_fix)"
                       : !unseenSwaps_.empty()  ? "its shader never seen made, reading W0's asked-size copy"
                       : !unseenDraw_           ? "W0 changed nothing it reads"
                       : settings_.unseenCopy   ? "its shader never seen made, reading the widened depth as it is (NOT "
@@ -1696,8 +1776,411 @@ void W0::collect_results(ID3D11DeviceContext* context) {
         }
     };
     take(kPostTag, "post depth copy", postResult_, false);
-    take(kMidTag, "mid-scene depth copy", midResult_, false);
+    int mid = -1;
+    take(kMidTag, "mid-scene depth copy", mid, false);
+    if (mid >= 0) {
+        if (midWaiting_) {
+            midCompare_ = mid;
+            mid_resolve();
+        } else {
+            midResult_ = mid;
+        }
+    }
     take(kNegativeTag, "mid-scene negative control", negResult_, true);
+}
+
+// The mid-scene check's outcome once its compare and its grid are both in (mod_w0_logic.h mid_outcome).
+void W0::mid_resolve() {
+    if (!midWaiting_ || midCompare_ < 0 || midGrid_ == GridKind::Pending)
+        return;
+    midWaiting_ = false;
+    const int outcome = mid_outcome(midCompare_, midGrid_);
+    if (outcome != midCompare_)
+        log(printf_string("self-check result (mid-scene depth copy): the compare's %s set aside by the grid: %s",
+                          check_word(midCompare_),
+                          midGrid_ == GridKind::TooUniform ? "not judged (the depth is too uniform at this moment)"
+                                                           : "FAIL (the copy is the eye's depth squeezed)"));
+    midResult_ = outcome;
+}
+
+// ---- What the mid-scene depth copy's shader is fed; ac_depth_copy_fix ----
+
+void W0::depth_copy_fix(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
+    if (!mid_copy_shape(entry, count, instances))
+        return;
+    ID3D11PixelShader* ps = nullptr;
+    context->PSGetShader(&ps, nullptr, nullptr);
+    if (!ps)
+        return;
+    const PsInfo& info = ps_info(ps);
+    if ((marksSeen_ && !info.seen) || info.marked) {  // the unseen copy's or the MS-dims twin's case
+        release(ps);
+        return;
+    }
+    constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* srvs[kSlots] = {};
+    context->PSGetShaderResources(0, kSlots, srvs);
+    struct Hit {
+        uint32_t slot;
+        Widened w;
+    };
+    Hit hits[8];
+    uint32_t nHits = 0;
+    for (uint32_t slot = 0; slot < kSlots && nHits < 8; ++slot) {
+        if (!srvs[slot])
+            continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        srvs[slot]->GetDesc(&sd);
+        if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMS)
+            continue;
+        ID3D11Resource* res = nullptr;
+        srvs[slot]->GetResource(&res);
+        const Widened w = widened_of(res);
+        release(res);
+        if (w.widened)
+            hits[nHits++] = {slot, w};
+    }
+    const auto done = [&] {
+        for (ID3D11ShaderResourceView*& v : srvs)
+            release(v);
+        release(ps);
+    };
+    if (!nHits) {
+        done();
+        return;
+    }
+    const auto it = sizeHint_.find(ps);
+    const SizeHint hint = it == sizeHint_.end() ? SizeHint::Unknown : it->second;
+    if (it == sizeHint_.end()) {
+        if (sizeHint_.size() >= 256)
+            sizeHint_.clear();
+        sizeHint_[ps] = SizeHint::Unknown;
+        cb_dump(context, ps,
+                printf_string("the mid-scene depth copy's shape in eye %d (ac_depth_copy_fix: its constants read at the "
+                              "shader's first such draw)",
+                              tracker_.eye()),
+                true);
+    }
+    if (hint != SizeHint::Real) {
+        done();
+        return;
+    }
+    // Fed the real width: the stretched copy of each widened multisampled view it reads, for this draw.
+    std::string said;
+    for (uint32_t i = 0; i < nHits; ++i) {
+        const Hit& h = hits[i];
+        AskedCopies::Outcome outcome = AskedCopies::Outcome::Skipped;
+        std::string why;
+        ID3D11ShaderResourceView* copy =
+            copies_.get(context, srvs[h.slot], h.w.askedW, h.w.askedH, outcome, why, h.w.w, h.w.h);
+        if (!copy) {
+            said += printf_string("%st%u NOT stretched (%s)", said.empty() ? "" : ", ", h.slot, why.c_str());
+            continue;
+        }
+        stretchCopies_ += outcome == AskedCopies::Outcome::Copied ? 1 : 0;
+        context->PSSetShaderResources(h.slot, 1, &copy);
+        unseenSwaps_.push_back({h.slot, srvs[h.slot], copy});  // put back in on_draw_after (restore_unseen)
+        srvs[h.slot] = nullptr;
+        stretchDraw_ = true;
+        said += printf_string("%st%u (%s x%u, the eye's %ux%u stretched over %ux%u)", said.empty() ? "" : ", ", h.slot,
+                              format_name(h.w.format).c_str(), h.w.samples, h.w.askedW, h.w.askedH, h.w.w, h.w.h);
+    }
+    stretchDraws_ += stretchDraw_ ? 1 : 0;
+    if (std::find(fixSaid_.begin(), fixSaid_.end(), ps) == fixSaid_.end() && fixSaid_.size() < kSaidMax) {
+        fixSaid_.push_back(ps);
+        log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1): pixel shader %p in %s: path STRETCH active "
+                          "(its constants hold the real width): %s",
+                          static_cast<const void*>(ps), pass_kind().c_str(), said.c_str()));
+    }
+    done();
+}
+
+void W0::cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix) {
+    if (dumps_.size() >= 16)
+        return;
+    CbDump d;
+    d.ps = ps;
+    d.forFix = forFix;
+    d.frame = current_;
+    const Widened& wide = depthWide_.widened ? depthWide_ : sceneWide_;
+    d.realW = wide.w;
+    d.askedW = wide.askedW;
+    ID3D11Buffer* cbs[14] = {};
+    UINT first[14] = {}, num[14] = {};
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) && c1)
+        c1->PSGetConstantBuffers1(0, 14, cbs, first, num);
+    else
+        context->PSGetConstantBuffers(0, 14, cbs);
+    release(c1);
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < 14; ++i) {
+        if (!cbs[i])
+            continue;
+        D3D11_BUFFER_DESC bd = {};
+        cbs[i]->GetDesc(&bd);
+        D3D11_BUFFER_DESC sd = {};
+        sd.ByteWidth = bd.ByteWidth;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (bd.ByteWidth && SUCCEEDED(device_->CreateBuffer(&sd, nullptr, &d.staging[i])) && d.staging[i]) {
+            context->CopyResource(d.staging[i], cbs[i]);  // the whole buffer (read back frames later, never mapped here)
+            d.bytes[i] = bd.ByteWidth;
+            d.first[i] = first[i] * 16;
+            d.count[i] = num[i] * 16;
+            ++slots;
+        }
+        release(cbs[i]);
+    }
+    std::string marks = "none bound";
+    if (ps) {
+        const PsInfo& info = ps_info(ps);
+        marks = printf_string("%p (seen %s, MS-dims mark %s)", static_cast<const void*>(ps), info.seen ? "yes" : "NO",
+                              info.marked ? "yes" : "no");
+    }
+    D3D11_VIEWPORT vp[2] = {};
+    UINT nvp = 2;
+    context->RSGetViewports(&nvp, vp);
+    D3D11_RECT sc[2] = {};
+    UINT nsc = 2;
+    context->RSGetScissorRects(&nsc, sc);
+    ID3D11RasterizerState* rs = nullptr;
+    context->RSGetState(&rs);
+    D3D11_RASTERIZER_DESC rd = {};
+    if (rs)
+        rs->GetDesc(&rd);
+    release(rs);
+    const std::string scissor = !rd.ScissorEnable ? std::string("off")
+                                : nsc ? printf_string("%ld,%ld..%ld,%ld", sc[0].left, sc[0].top, sc[0].right, sc[0].bottom)
+                                      : std::string("on, none set");
+    d.head = printf_string("%s (scene frame %llu, %s): pixel shader %s, viewport %s, scissor %s", label.c_str(),
+                           static_cast<unsigned long long>(sceneFramesTotal_ + 1), pass_kind().c_str(), marks.c_str(),
+                           nvp ? printf_string("%g,%g %gx%g", vp[0].TopLeftX, vp[0].TopLeftY, vp[0].Width, vp[0].Height)
+                                         .c_str()
+                               : "none",
+                           scissor.c_str());
+    if (!slots) {
+        log(d.head + ": no pixel-shader constant buffer bound");
+        if (forFix)
+            sizeHint_[ps] = SizeHint::None;
+        return;
+    }
+    dumps_.push_back(d);
+}
+
+void W0::read_dumps(ID3D11DeviceContext* context) {
+    for (auto it = dumps_.begin(); it != dumps_.end();) {
+        CbDump& d = *it;
+        if (current_ < d.frame + 2) {
+            ++it;
+            continue;
+        }
+        // Every slot's copy done (the GPU runs them in order: the last one done, all are), else later.
+        D3D11_MAPPED_SUBRESOURCE m[14] = {};
+        bool waiting = false, failed = false;
+        int mapped = -1;
+        for (int i = 0; i < 14 && !waiting; ++i) {
+            if (!d.staging[i])
+                continue;
+            const HRESULT hr = context->Map(d.staging[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[i]);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                waiting = true;
+            } else if (FAILED(hr) || !m[i].pData) {
+                failed = true;
+                m[i].pData = nullptr;
+            }
+            if (!waiting)
+                mapped = i;
+        }
+        if (waiting) {
+            for (int i = 0; i <= mapped; ++i)
+                if (d.staging[i] && m[i].pData)
+                    context->Unmap(d.staging[i], 0);
+            if (current_ < d.frame + kReadGiveUp) {
+                ++it;
+                continue;
+            }
+            failed = true;
+        }
+        std::string slots, flags;
+        SizeHint hint = SizeHint::None;
+        for (int i = 0; i < 14; ++i) {
+            if (!d.staging[i])
+                continue;
+            if (!waiting && m[i].pData) {
+                const uint32_t from = d.first[i] < d.bytes[i] ? d.first[i] : 0;
+                const uint32_t range = d.count[i] ? std::min(d.count[i], d.bytes[i] - from) : d.bytes[i] - from;
+                const uint32_t n = std::min<uint32_t>(16, range / 4);
+                float f[16] = {};
+                std::memcpy(f, static_cast<const uint8_t*>(m[i].pData) + from, n * 4);
+                context->Unmap(d.staging[i], 0);
+                std::string values;
+                for (uint32_t k = 0; k < n; ++k)
+                    values += printf_string("%s%g", k ? " " : "", f[k]);
+                slots += printf_string("%sPS cb slot %d (%u bytes%s): %s", slots.empty() ? "" : "; ", i, d.bytes[i],
+                                       from || range != d.bytes[i]
+                                           ? printf_string(", bound +%u..+%u", from, from + range).c_str()
+                                           : "",
+                                       values.c_str());
+                std::string text;
+                const SizeHint h = flag_sizes(f, n, from, d.realW, d.askedW, text);
+                if (!text.empty())
+                    flags += printf_string("%sslot %d: %s", flags.empty() ? "" : "; ", i, text.c_str());
+                if (h == SizeHint::Real || (h == SizeHint::Asked && hint != SizeHint::Real))
+                    hint = h;
+            }
+            release(d.staging[i]);
+        }
+        if (failed && slots.empty()) {
+            log(d.head + ": its constant buffers couldn't be read back");
+            if (d.forFix)
+                sizeHint_[d.ps] = SizeHint::None;
+        } else {
+            log(printf_string("%s: %s; %s (real width %u, asked %u)", d.head.c_str(), slots.c_str(),
+                              flags.empty() ? "no width-like value in the first 64 bytes of any" : flags.c_str(), d.realW,
+                              d.askedW));
+            if (d.forFix) {
+                sizeHint_[d.ps] = hint;
+                log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1): pixel shader %p's constants hold %s: "
+                                  "path %s",
+                                  d.ps, size_hint_name(hint),
+                                  hint == SizeHint::Real    ? "STRETCH (its draws read W0's stretched copy of the eye's part)"
+                                  : hint == SizeHint::Asked ? "none needed (it reads the eye's part as it is)"
+                                                            : "none (no width found: left as it is)"));
+            }
+        }
+        it = dumps_.erase(it);
+    }
+}
+
+void W0::grid_read(ID3D11DeviceContext* context) {
+    const bool forCheck = selfCheckPending_ && midWaiting_ && midGrid_ == GridKind::Pending;
+    const auto fail = [&](const char* why) {
+        log(printf_string("self-check grid (scene frame %llu): %s: no contrast or squeeze judgement",
+                          static_cast<unsigned long long>(sceneFramesTotal_ + 1), why));
+        if (forCheck) {
+            midGrid_ = GridKind::Unknown;
+            mid_resolve();
+        }
+    };
+    const uint32_t W = tracker_.width(), H = tracker_.height();
+    if (!midOwnDepth_ || !checkSrv_ || !depthWide_.widened) {
+        fail("A isn't W0's own read of the eye's widened depth");
+        return;
+    }
+    if (grids_.size() >= 8 || !make_check_tools())
+        return fail("its tools or its queue");
+    const uint32_t gw = std::min(W, kGridMaxW), gh = std::min(H, kGridMaxH);
+    if (!gridTried_) {
+        gridTried_ = true;
+        ID3DBlob* code = nullptr;
+        D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_TEXTURE2D_DESC td = {gw, gh, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET, 0, 0};
+        if (!compile("GridPoint", "ps_4_1", &code) ||
+            FAILED(device_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &gridPs_)) ||
+            FAILED(device_->CreateBuffer(&bd, nullptr, &gridCb_)) ||
+            FAILED(device_->CreateTexture2D(&td, nullptr, &gridTex_)) ||
+            FAILED(device_->CreateRenderTargetView(gridTex_, nullptr, &gridRtv_))) {
+            release(gridRtv_);
+            release(gridTex_);
+            release(gridCb_);
+            release(gridPs_);
+        }
+        release(code);
+    }
+    D3D11_TEXTURE2D_DESC have = {};
+    if (gridTex_)
+        gridTex_->GetDesc(&have);
+    if (!gridPs_ || have.Width != gw || have.Height != gh)
+        return fail("its shader or texture couldn't be made (or the eye's size changed)");
+    ID3D11Resource* copy = nullptr;
+    if (boundRtv_)
+        static_cast<ID3D11View*>(boundRtv_)->GetResource(&copy);
+    ID3D11ShaderResourceView* flatSrv = nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    const bool viewOk = copy && SUCCEEDED(device_->CreateShaderResourceView(copy, &sd, &flatSrv));
+    release(copy);
+    if (!viewOk)
+        return fail("the pass's copy can't be read by a shader");
+    const float k[4] = {static_cast<float>(W) / gw, static_cast<float>(H) / gh,
+                        static_cast<float>(depthWide_.w) / static_cast<float>(depthWide_.askedW), static_cast<float>(W)};
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(gw), static_cast<float>(gh), 0, 1};
+    deferred_->UpdateSubresource(gridCb_, 0, nullptr, k, 0, 0);
+    deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_->VSSetShader(checkVs_, nullptr, 0);
+    deferred_->RSSetViewports(1, &vp);
+    deferred_->OMSetRenderTargets(1, &gridRtv_, nullptr);
+    deferred_->PSSetShader(gridPs_, nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = {checkSrv_, flatSrv};
+    deferred_->PSSetShaderResources(0, 2, views);
+    deferred_->PSSetConstantBuffers(0, 1, &gridCb_);
+    deferred_->Draw(3, 0);
+    ID3D11CommandList* list = nullptr;
+    const bool recorded = SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list;
+    release(flatSrv);
+    if (!recorded)
+        return fail("its command list couldn't be made");
+    context->ExecuteCommandList(list, TRUE);  // the game's state as it was
+    list->Release();
+    GridRead g;
+    D3D11_TEXTURE2D_DESC st = have;
+    st.Usage = D3D11_USAGE_STAGING;
+    st.BindFlags = 0;
+    st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device_->CreateTexture2D(&st, nullptr, &g.staging)) || !g.staging)
+        return fail("its read-back texture couldn't be made");
+    context->CopyResource(g.staging, gridTex_);
+    g.w = gw;
+    g.h = gh;
+    g.frame = current_;
+    g.check = forCheck;
+    g.checkNo = selfChecks_;
+    g.realW = depthWide_.w;
+    g.askedW = depthWide_.askedW;
+    g.sceneFrame = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
+    grids_.push_back(g);
+}
+
+void W0::read_grids(ID3D11DeviceContext* context) {
+    for (auto it = grids_.begin(); it != grids_.end();) {
+        GridRead& g = *it;
+        if (current_ < g.frame + 2) {
+            ++it;
+            continue;
+        }
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        const HRESULT hr = context->Map(g.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && current_ < g.frame + kReadGiveUp) {
+            ++it;
+            continue;
+        }
+        GridVerdict v;
+        const std::string who = g.check ? printf_string("self-check %u grid (scene frame %llu)", g.checkNo, g.sceneFrame)
+                                        : printf_string("ac_save grid (scene frame %llu)", g.sceneFrame);
+        if (hr == S_OK && m.pData) {
+            std::vector<GridPoint> points(static_cast<size_t>(g.w) * g.h);
+            for (uint32_t y = 0; y < g.h; ++y)
+                std::memcpy(points.data() + static_cast<size_t>(y) * g.w,
+                            static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                            static_cast<size_t>(g.w) * sizeof(GridPoint));
+            context->Unmap(g.staging, 0);
+            v = grid_verdict(points.data(), points.size(), g.realW, g.askedW);
+            log(printf_string("%s: the mid-scene depth copy (B) against the eye's depth (A), %ux%u points: %s", who.c_str(),
+                              g.w, g.h, grid_text(v).c_str()));
+        } else {
+            log(who + ": couldn't be read back");
+        }
+        if (g.check && midWaiting_ && midGrid_ == GridKind::Pending) {
+            midGrid_ = v.kind;
+            mid_resolve();
+        }
+        release(g.staging);
+        it = grids_.erase(it);
+    }
 }
 
 // ---- Eye 0's final, saved (ac_save) ----

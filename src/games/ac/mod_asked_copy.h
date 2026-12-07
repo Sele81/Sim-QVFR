@@ -40,6 +40,7 @@ struct ID3D11DepthStencilState;
 struct ID3D11VertexShader;
 struct ID3D11PixelShader;
 struct ID3D11Query;
+struct ID3D11Buffer;
 
 namespace acmod {
 
@@ -59,8 +60,15 @@ public:
     // asked size), made or refreshed now on `context` (the game's immediate context, its state restored exactly), its
     // shader-resource view (the game's view's description) returned with a reference: bind it in the game's slot for the
     // draw. Null when it can't (`why` says: a stencil-plane, integer or array view, a format D3D11 refuses...).
+    // `stretchW` x `stretchH` (0: none): the STRETCHED copy instead, for a reader the game feeds the texture's real size
+    // (ac_depth_copy_fix): a texture of that size (the widened texture's real one) holding the eye's part 0,0 askedW x
+    // askedH stretched over all of it, per sample, nearest: its pixel x reads the eye's floor((x + 0.5) * askedW /
+    // stretchW) (y alike). A reader that takes floor(u * stretchW) at u = (i + 0.5) / askedW (a full-screen pass over the
+    // eye) then reads the eye's pixel i exactly: (floor((i + 0.5) R) + 0.5) / R lies within (i + 0.5) +- 0.5 / R, inside
+    // (i, i + 1) for any R = stretchW / askedW >= 1.
     ID3D11ShaderResourceView* get(ID3D11DeviceContext* context, ID3D11ShaderResourceView* gameSrv, uint32_t askedW,
-                                  uint32_t askedH, Outcome& outcome, std::string& why);
+                                  uint32_t askedH, Outcome& outcome, std::string& why, uint32_t stretchW = 0,
+                                  uint32_t stretchH = 0);
     // A copy or a resolve of the game's own between a widened texture and one of the asked size (W0's copy handling:
     // D3D11 drops a CopyResource / ResolveSubresource between textures of different sizes). copy_part: the part 0,0
     // `w` x `h` of the multisampled `src`, every sample, drawn into the same part of `dst` (the same sample count; `dst`
@@ -101,6 +109,8 @@ private:
         uint64_t stamp = 0;            // the mod's stamp on the source (private data)
         uint32_t viewFormat = 0;       // the game's view's DXGI_FORMAT
         uint32_t width = 0, height = 0, samples = 0;
+        uint32_t askedW = 0, askedH = 0;  // the eye's part (a stretched copy's source part)
+        bool stretched = false;
         bool depth = false;
         bool dirty = true;
         ID3D11Texture2D* texture = nullptr;
@@ -115,7 +125,7 @@ private:
         ID3D11Query* end = nullptr;
     };
     bool tools(std::string& why);
-    bool make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t askedW, uint32_t askedH,
+    bool make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t width, uint32_t height,
               std::string& why);
     bool draw(ID3D11DeviceContext* context, Copy& c, ID3D11ShaderResourceView* gameSrv);
     // One full-screen pass of `ps` reading `srv` into `rtv` or `dsv` over 0,0 w x h, executed restoring the game's state.
@@ -131,6 +141,9 @@ private:
     ID3D11PixelShader* colourPs_ = nullptr;
     ID3D11PixelShader* depthPs_ = nullptr;
     ID3D11PixelShader* averagePs_ = nullptr;  // resolve_part's
+    ID3D11PixelShader* stretchColourPs_ = nullptr;  // the stretched copies' (their scale in stretchCb_)
+    ID3D11PixelShader* stretchDepthPs_ = nullptr;
+    ID3D11Buffer* stretchCb_ = nullptr;
     ID3D11DepthStencilState* depthAlways_ = nullptr;
     std::vector<Copy> copies_;
     uint64_t nextStamp_ = 1;

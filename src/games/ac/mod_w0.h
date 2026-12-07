@@ -17,8 +17,20 @@
 // where the eyes' scene parts, side passes and posts are; the log says what was widened, that the eyes' viewports stayed
 // the game's, the twins' share of the scene draws, the unseen readers and their copies, cbCamera's screen size, and once
 // per session the verdict; self-checks compare the game's depth copies (the mid-scene one the soft particles read, the
-// post's) with the multisampled depth's eye part, with a negative control; ac_save saves eye 0's final at the
-// ac_probe_at frames.
+// post's) with the multisampled depth's eye part, with a negative control and, for the mid-scene one, a grid read back
+// (a minimum contrast before judging, and a squeeze detector: the copy against the eye's depth squeezed to asked/real of
+// its width); ac_save saves eye 0's final at the ac_probe_at frames.
+//
+// What the mid-scene depth copy's shader is fed (0.3.5): at its draw on the check and ac_save frames (and the post's
+// depth copy's), the bound pixel shader's marks and each bound constant buffer's first 64 bytes (a GPU copy read back
+// frames later), the real width, the asked one, their reciprocals and ratio flagged. Custom Shaders Patch's generic
+// region reader (its PS_14264: (TEXCOORD * gRegion.zw + gRegion.xy) * gSize, Load) takes the texture's size from its
+// constants, not from the texture: fed the real width, it reads the eye squeezed. ac_depth_copy_fix (default on): every
+// frame, a draw of the mid-scene copy's shape (a full-screen draw into an eye-size R32_FLOAT x1 target in an eye's scene
+// part) whose pixel shader the service saw (no MS-dims mark: not the twin's case; not unseen) reading a widened
+// multisampled texture has its constants read once (per shader); when they hold the REAL width, the draw reads a
+// STRETCHED copy of the eye's part (mod_asked_copy.h: the eye's part over the whole real width, per sample, nearest), so
+// "TEXCOORD * real width" lands on the right eye texel; the asked width: nothing needed; neither: nothing done.
 //
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
@@ -145,7 +157,7 @@ private:
     std::string pass_kind() const;
     // The self-checks: the pass's eye-size R32F copy just drawn (B) against the widened multisampled depth `msDepth`'s
     // sample 0 at the eye (A), each as grey in a texture of the mod's own, compared under `tag`.
-    void check_before(ID3D11ShaderResourceView* midDepth);
+    void check_before(ID3D11DeviceContext* context, ID3D11ShaderResourceView* midDepth);
     // The mid-scene depth copy, known by what it writes: eye 0's first side pass in its scene part drawing a full-screen
     // draw into an eye-size single-sampled R32_FLOAT target (on a check frame or an ac_save dust frame). `fallback`: a
     // multisampled depth view the pass reads, for A when W0's own view of the eye's depth can't be made.
@@ -154,6 +166,21 @@ private:
     ID3D11ShaderResourceView* own_depth_view();
     // The ac_save dust frames: the eye's depth (A) and the mid-scene copy (B) as grey, saved.
     void save_mid(ID3D11DeviceContext* context);
+    // A draw of the mid-scene depth copy's shape (any eye): a plain full-screen draw into an eye-size single-sampled
+    // R32_FLOAT target, viewport 0,0 WxH, in the eye's scene part (a side pass).
+    bool mid_copy_shape(int32_t entry, uint32_t count, uint32_t instances) const;
+    // ac_depth_copy_fix: such a draw whose seen, unmarked pixel shader reads a widened multisampled texture: its
+    // constants read once; fed the real width: the stretched copy bound for the draw (put back in on_draw_after).
+    void depth_copy_fix(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    // The bound pixel shader's marks, the viewport and scissor, and each bound PS constant buffer's first 64 bytes (a GPU
+    // copy, read back by read_dumps frames later), under `label`. `ps` the game's pixel shader (the fix's verdict is
+    // kept for it when `forFix`).
+    void cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix);
+    void read_dumps(ID3D11DeviceContext* context);
+    // The mid-scene check's grid (A, A squeezed, B at each point), right after the checked draw; read by read_grids.
+    void grid_read(ID3D11DeviceContext* context);
+    void read_grids(ID3D11DeviceContext* context);
+    void mid_resolve();
     CopySide side_of(void* resource) const;
     std::string side_text(const CopySide& s) const;
     std::string place_text() const;
@@ -274,6 +301,41 @@ private:
     bool cameraWanted_ = false;
     uint32_t selfChecks_ = 0;
     std::vector<CameraRead> cameraReads_;
+    // The constant buffer dumps in flight: per bound slot a staging copy of the whole buffer and the range bound.
+    struct CbDump {
+        ID3D11Buffer* staging[14] = {};
+        uint32_t bytes[14] = {}, first[14] = {}, count[14] = {};
+        uint64_t frame = 0;
+        const void* ps = nullptr;  // compared only
+        bool forFix = false;
+        uint32_t realW = 0, askedW = 0;
+        std::string head;
+    };
+    std::vector<CbDump> dumps_;
+    // What each seen, unmarked pixel shader of the mid-scene copy's shape is fed (by address; cleared each session).
+    std::unordered_map<const void*, SizeHint> sizeHint_;
+    std::vector<const void*> fixSaid_;
+    bool stretchDraw_ = false;  // the draw in flight reads W0's stretched copy (ac_depth_copy_fix)
+    uint64_t stretchDraws_ = 0, stretchCopies_ = 0;
+    // The grids in flight (the mid-scene check's and the ac_save frames').
+    struct GridRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint32_t w = 0, h = 0;
+        uint64_t frame = 0;
+        bool check = false;  // the self-check's (its outcome waits for it)
+        uint32_t checkNo = 0, realW = 0, askedW = 0;
+        unsigned long long sceneFrame = 0;
+    };
+    std::vector<GridRead> grids_;
+    ID3D11PixelShader* gridPs_ = nullptr;
+    ID3D11Buffer* gridCb_ = nullptr;
+    ID3D11Texture2D* gridTex_ = nullptr;
+    ID3D11RenderTargetView* gridRtv_ = nullptr;
+    bool gridTried_ = false;
+    // The mid-scene check's outcome waits for both its compare and its grid.
+    int midCompare_ = -1;
+    GridKind midGrid_ = GridKind::Unknown;
+    bool midWaiting_ = false;
 
     // Counts: since the session's start (the verdict) and since the last summary.
     struct Counts {

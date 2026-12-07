@@ -58,6 +58,14 @@
       "enable_if": { "key": "ac_widen", "equals": true }
     },
     {
+      "key": "ac_depth_copy_fix",
+      "type": "toggle",
+      "label": "Fix the depth copy fed the widened size",
+      "help": "A depth copy whose shader the game feeds the widened buffer's size (Custom Shaders Patch's region reader) reads the eye's part stretched over the whole widened width, so it lands on the right texels. Off: only logged, for comparison.",
+      "default": true,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",

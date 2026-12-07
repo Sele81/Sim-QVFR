@@ -58,6 +58,13 @@ float Reader(V v) : SV_Target {
     depthMs.GetDimensions(w, h, s);
     return depthMs.Load(int2(float2(w, h) * v.uv), 0);
 }
+// Custom Shaders Patch's region reader (its PS_14264): the size from its constants (the game feeds it), the samples
+// averaged.
+cbuffer cbData : register(b10) { float4 gRegion; float2 gSize; };
+float RegionReader(V v) : SV_Target {
+    int2 p = int2((v.uv * gRegion.zw + gRegion.xy) * gSize);
+    return (depthMs.Load(p, 0) + depthMs.Load(p, 1) + depthMs.Load(p, 2) + depthMs.Load(p, 3)) * 0.25;
+}
 )";
 
 ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
@@ -75,8 +82,8 @@ struct Gpu {
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> c;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> colour, depth, dump, reader;
-    ComPtr<ID3D11Buffer> pick;
+    ComPtr<ID3D11PixelShader> colour, depth, dump, reader, region;
+    ComPtr<ID3D11Buffer> pick, regionCb;
     ComPtr<ID3D11DepthStencilState> always;
 
     bool make() {
@@ -84,10 +91,11 @@ struct Gpu {
                                      &c)))
             return false;
         auto v = compile("VS", "vs_4_1"), pc = compile("PatternColour", "ps_4_1"), pd = compile("PatternDepth", "ps_4_1"),
-             du = compile("Dump", "ps_4_1"), re = compile("Reader", "ps_4_1");
-        if (!v || !pc || !pd || !du || !re)
+             du = compile("Dump", "ps_4_1"), re = compile("Reader", "ps_4_1"), rr = compile("RegionReader", "ps_4_1");
+        if (!v || !pc || !pd || !du || !re || !rr)
             return false;
         D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_BUFFER_DESC rb = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_DEPTH_STENCIL_DESC dd = {};
         dd.DepthEnable = TRUE;
         dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -97,7 +105,9 @@ struct Gpu {
                SUCCEEDED(d->CreatePixelShader(pd->GetBufferPointer(), pd->GetBufferSize(), nullptr, &depth)) &&
                SUCCEEDED(d->CreatePixelShader(du->GetBufferPointer(), du->GetBufferSize(), nullptr, &dump)) &&
                SUCCEEDED(d->CreatePixelShader(re->GetBufferPointer(), re->GetBufferSize(), nullptr, &reader)) &&
-               SUCCEEDED(d->CreateBuffer(&bd, nullptr, &pick)) && SUCCEEDED(d->CreateDepthStencilState(&dd, &always));
+               SUCCEEDED(d->CreatePixelShader(rr->GetBufferPointer(), rr->GetBufferSize(), nullptr, &region)) &&
+               SUCCEEDED(d->CreateBuffer(&bd, nullptr, &pick)) && SUCCEEDED(d->CreateBuffer(&rb, nullptr, &regionCb)) &&
+               SUCCEEDED(d->CreateDepthStencilState(&dd, &always));
     }
     void set_pick(uint32_t sample, uint32_t salt) {
         const uint32_t v[4] = {sample, salt, 0, 0};
@@ -214,6 +224,28 @@ struct Gpu {
         ID3D11RenderTargetView* r = rtv.Get();
         c->OMSetRenderTargets(1, &r, nullptr);
         c->PSSetShader(reader.Get(), nullptr, 0);
+        c->PSSetShaderResources(0, 1, &depthSrv);
+        full_screen(w, h);
+        ID3D11ShaderResourceView* none = nullptr;
+        c->PSSetShaderResources(0, 1, &none);
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        return read(t.Get(), 4);
+    }
+    // CSP's region reader over the eye (`w` x `h`), fed the size `sizeW` x `sizeH`: `depthSrv` read into an R32F.
+    std::vector<float> region_pass(ID3D11ShaderResourceView* depthSrv, UINT w, UINT h, UINT sizeW, UINT sizeH) {
+        D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET,
+                                   0, 0};
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(d->CreateTexture2D(&td, nullptr, &t)) || FAILED(d->CreateRenderTargetView(t.Get(), nullptr, &rtv)))
+            return {};
+        const float k[8] = {0, 0, 1, 1, static_cast<float>(sizeW), static_cast<float>(sizeH), 0, 0};
+        c->UpdateSubresource(regionCb.Get(), 0, nullptr, k, 0, 0);
+        ID3D11Buffer* cb = regionCb.Get();
+        c->PSSetConstantBuffers(10, 1, &cb);
+        ID3D11RenderTargetView* r = rtv.Get();
+        c->OMSetRenderTargets(1, &r, nullptr);
+        c->PSSetShader(region.Get(), nullptr, 0);
         c->PSSetShaderResources(0, 1, &depthSrv);
         full_screen(w, h);
         ID3D11ShaderResourceView* none = nullptr;
@@ -510,6 +542,60 @@ int SIM_QVFR_TEST_MAIN() {
         check(!withCopy.empty() && withCopy.size() == stock.size() &&
                   std::memcmp(withCopy.data(), stock.data(), stock.size() * 4) == 0,
               what);
+    }
+
+    // ---- The stretched copy (ac_depth_copy_fix): a reader the game feeds the REAL width reads the eye exactly ----
+    {
+        // Two real widths: this test's (168 = 1.75 x 96) and the headset's ratio (4435 / 2595 = 1.709) at 96 wide.
+        for (const UINT realW : {W + extra, 164u}) {
+            Gpu::Ms w2 = g.make_ms(realW, H, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, true);
+            if (!w2.t) {
+                check(false, "a widened depth for the stretch");
+                continue;
+            }
+            g.fill(w2, realW, H, 1);
+            const std::vector<float> asked = g.region_pass(plain.srv.Get(), W, H, W, H);  // the unwidened run, fed W
+            const std::vector<float> fedReal = g.region_pass(w2.srv.Get(), W, H, realW, H);
+            AskedCopies::Outcome o = AskedCopies::Outcome::Skipped;
+            std::string why;
+            ComPtr<ID3D11ShaderResourceView> stretched;
+            stretched.Attach(copies.get(g.c.Get(), w2.srv.Get(), W, H, o, why, realW, H));
+            ComPtr<ID3D11Resource> sr;
+            D3D11_TEXTURE2D_DESC sd = {};
+            if (stretched) {
+                stretched->GetResource(&sr);
+                ComPtr<ID3D11Texture2D> st;
+                sr.As(&st);
+                st->GetDesc(&sd);
+            }
+            const std::vector<float> fixed = stretched ? g.region_pass(stretched.Get(), W, H, realW, H) : std::vector<float>();
+            size_t squeezedDiffer = 0;
+            for (size_t i = 0; i < asked.size() && i < fedReal.size(); ++i)
+                squeezedDiffer += std::memcmp(&asked[i], &fedReal[i], 4) != 0;
+            std::snprintf(what, sizeof(what), "real width %u (x%.3f): the region reader fed the real width reads the widened "
+                                              "depth squeezed (%zu of %zu texels differ); through W0's stretched copy (%ux%u "
+                                              "x%u) its output is %s the asked-size run's, every sample averaged",
+                          realW, static_cast<double>(realW) / W, squeezedDiffer, asked.size(), sd.Width, sd.Height,
+                          sd.SampleDesc.Count,
+                          !fixed.empty() && fixed.size() == asked.size() &&
+                                  std::memcmp(fixed.data(), asked.data(), asked.size() * 4) == 0
+                              ? "byte-identical to"
+                              : "NOT");
+            check(!asked.empty() && squeezedDiffer > asked.size() / 4 && stretched && o == AskedCopies::Outcome::Copied &&
+                      sd.Width == realW && sd.Height == H && sd.SampleDesc.Count == 4 && fixed.size() == asked.size() &&
+                      std::memcmp(fixed.data(), asked.data(), asked.size() * 4) == 0,
+                  what);
+            // The plain copy of the same view is another copy (the stretched one doesn't stand in for it).
+            ComPtr<ID3D11ShaderResourceView> plainCopy;
+            plainCopy.Attach(copies.get(g.c.Get(), w2.srv.Get(), W, H, o, why));
+            check(plainCopy && plainCopy.Get() != stretched.Get() && o == AskedCopies::Outcome::Copied,
+                  "the asked-size copy of the same view: another copy");
+        }
+        AskedCopies::Outcome o = AskedCopies::Outcome::Skipped;
+        std::string why;
+        ComPtr<ID3D11ShaderResourceView> smaller;
+        smaller.Attach(copies.get(g.c.Get(), wide.srv.Get(), W, H, o, why, W - 1, H));
+        check(!smaller && !why.empty(), ("a stretch to less than the eye's part: refused (" + why + ")").c_str());
     }
 
     // ---- Freshness: reused until written ----

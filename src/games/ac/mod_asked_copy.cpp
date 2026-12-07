@@ -34,6 +34,14 @@ float4 VS(uint id : SV_VertexID) : SV_Position {
 Texture2DMS<float4> source : register(t0);
 float4 Colour(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target { return source.Load(int2(p.xy), s); }
 float Depth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth { return source.Load(int2(p.xy), s).x; }
+// The stretched copy: the pixel's source pixel floor((x + 0.5) * asked / stretched) (p.xy is the pixel's centre).
+cbuffer Stretch : register(b0) { float4 scale; };
+float4 StretchColour(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target {
+    return source.Load(int2(floor(p.xy * scale.xy)), s);
+}
+float StretchDepth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth {
+    return source.Load(int2(floor(p.xy * scale.xy)), s).x;
+}
 // ResolveSubresource's work: the pixel's samples averaged (the sample count asked of the texture).
 float4 Average(float4 p : SV_Position) : SV_Target {
     uint w, h, n;
@@ -157,7 +165,9 @@ bool AskedCopies::tools(std::string& why) {
         return toolsOk_;
     }
     toolsTried_ = true;
-    ID3DBlob *vs = nullptr, *colour = nullptr, *depth = nullptr, *average = nullptr;
+    ID3DBlob *vs = nullptr, *colour = nullptr, *depth = nullptr, *average = nullptr, *stretchColour = nullptr,
+             *stretchDepth = nullptr;
+    const D3D11_BUFFER_DESC cbd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     D3D11_DEPTH_STENCIL_DESC dd = {};
     dd.DepthEnable = TRUE;
     dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -171,12 +181,20 @@ bool AskedCopies::tools(std::string& why) {
                                                     &depthPs_)) &&
                SUCCEEDED(device_->CreatePixelShader(average->GetBufferPointer(), average->GetBufferSize(), nullptr,
                                                     &averagePs_)) &&
+               compile("StretchColour", "ps_4_1", &stretchColour) && compile("StretchDepth", "ps_4_1", &stretchDepth) &&
+               SUCCEEDED(device_->CreatePixelShader(stretchColour->GetBufferPointer(), stretchColour->GetBufferSize(),
+                                                    nullptr, &stretchColourPs_)) &&
+               SUCCEEDED(device_->CreatePixelShader(stretchDepth->GetBufferPointer(), stretchDepth->GetBufferSize(),
+                                                    nullptr, &stretchDepthPs_)) &&
+               SUCCEEDED(device_->CreateBuffer(&cbd, nullptr, &stretchCb_)) &&
                SUCCEEDED(device_->CreateDepthStencilState(&dd, &depthAlways_)) &&
                SUCCEEDED(device_->CreateDeferredContext(0, &deferred_));
     let_go(vs);
     let_go(colour);
     let_go(depth);
     let_go(average);
+    let_go(stretchColour);
+    let_go(stretchDepth);
     if (!toolsOk_)
         toolsWhy_ = "the copy's shaders, state or deferred context couldn't be made";
     why = toolsWhy_;
@@ -190,8 +208,8 @@ void AskedCopies::free(Copy& c) {
     let_go(c.texture);
 }
 
-bool AskedCopies::make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t askedW,
-                       uint32_t askedH, std::string& why) {
+bool AskedCopies::make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t width,
+                       uint32_t height, std::string& why) {
     ID3D11Texture2D* texture = nullptr;
     if (FAILED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture))) || !texture) {
         why = "not a 2D texture";
@@ -216,8 +234,8 @@ bool AskedCopies::make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView
         }
     }
     D3D11_TEXTURE2D_DESC cd = {};
-    cd.Width = askedW;
-    cd.Height = askedH;
+    cd.Width = width;
+    cd.Height = height;
     cd.MipLevels = 1;
     cd.ArraySize = 1;
     cd.Format = td.Format;
@@ -249,8 +267,8 @@ bool AskedCopies::make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView
             return false;
         }
     }
-    c.width = askedW;
-    c.height = askedH;
+    c.width = width;
+    c.height = height;
     c.samples = td.SampleDesc.Count;
     c.depth = depth;
     c.viewFormat = sd.Format;
@@ -262,7 +280,15 @@ bool AskedCopies::draw(ID3D11DeviceContext* context, Copy& c, ID3D11ShaderResour
     const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(c.width), static_cast<float>(c.height), 0, 1};
     deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     deferred_->VSSetShader(vs_, nullptr, 0);
-    deferred_->PSSetShader(c.depth ? depthPs_ : colourPs_, nullptr, 0);
+    if (c.stretched) {
+        const float scale[4] = {static_cast<float>(c.askedW) / static_cast<float>(c.width),
+                                static_cast<float>(c.askedH) / static_cast<float>(c.height), 0, 0};
+        deferred_->UpdateSubresource(stretchCb_, 0, nullptr, scale, 0, 0);
+        deferred_->PSSetConstantBuffers(0, 1, &stretchCb_);
+        deferred_->PSSetShader(c.depth ? stretchDepthPs_ : stretchColourPs_, nullptr, 0);
+    } else {
+        deferred_->PSSetShader(c.depth ? depthPs_ : colourPs_, nullptr, 0);
+    }
     deferred_->PSSetShaderResources(0, 1, &gameSrv);
     deferred_->RSSetViewports(1, &vp);
     if (c.depth) {
@@ -465,13 +491,20 @@ bool AskedCopies::resolve_part(ID3D11DeviceContext* context, ID3D11Resource* dst
 }
 
 ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11ShaderResourceView* gameSrv,
-                                           uint32_t askedW, uint32_t askedH, Outcome& outcome, std::string& why) {
+                                           uint32_t askedW, uint32_t askedH, Outcome& outcome, std::string& why,
+                                           uint32_t stretchW, uint32_t stretchH) {
     outcome = Outcome::Skipped;
     why.clear();
     if (!device_ || !context || !gameSrv || !askedW || !askedH) {
         why = "nothing to copy";
         return nullptr;
     }
+    const bool stretched = stretchW && stretchH;
+    if (stretched && (stretchW < askedW || stretchH < askedH)) {
+        why = "a stretch to a size smaller than the eye's part";
+        return nullptr;
+    }
+    const uint32_t width = stretched ? stretchW : askedW, height = stretched ? stretchH : askedH;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
     gameSrv->GetDesc(&sd);
     if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMS) {
@@ -498,9 +531,10 @@ ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11S
     if (FAILED(source->GetPrivateData(kCopyStamp, &size, &stamp)) || size != sizeof(stamp))
         stamp = 0;
     auto it = std::find_if(copies_.begin(), copies_.end(), [&](const Copy& c) {
-        return c.source == source && c.viewFormat == static_cast<uint32_t>(sd.Format);
+        return c.source == source && c.viewFormat == static_cast<uint32_t>(sd.Format) && c.stretched == stretched;
     });
-    if (it != copies_.end() && (it->stamp != stamp || !stamp || it->width != askedW || it->height != askedH)) {
+    if (it != copies_.end() && (it->stamp != stamp || !stamp || it->width != width || it->height != height ||
+                                it->askedW != askedW || it->askedH != askedH)) {
         free(*it);  // another texture at the same address (or the asked size changed): made again
         copies_.erase(it);
         it = copies_.end();
@@ -511,7 +545,7 @@ ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11S
             copies_.erase(copies_.begin());
         }
         Copy c;
-        if (!make(c, source, gameSrv, askedW, askedH, why)) {
+        if (!make(c, source, gameSrv, width, height, why)) {
             source->Release();
             return nullptr;
         }
@@ -521,6 +555,9 @@ ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11S
         }
         c.source = source;
         c.stamp = stamp;
+        c.askedW = askedW;
+        c.askedH = askedH;
+        c.stretched = stretched;
         copies_.push_back(c);
         it = copies_.end() - 1;
     }
@@ -593,6 +630,9 @@ void AskedCopies::release() {
     let_go(colourPs_);
     let_go(depthPs_);
     let_go(averagePs_);
+    let_go(stretchColourPs_);
+    let_go(stretchDepthPs_);
+    let_go(stretchCb_);
     let_go(depthAlways_);
     toolsTried_ = toolsOk_ = false;
     toolsWhy_.clear();
