@@ -239,6 +239,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     XrResult r = next.CreateSession(instance, info, session);
     logf("xrCreateSession result=%d bindingType=%d", r, binding ? binding->type : 0);
     if (XR_SUCCEEDED(r))
+        profile_events_session_created(*session);  // before the game can poll an event for it
+    if (XR_SUCCEEDED(r))
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
@@ -459,6 +461,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         gaze.attached = false;
         gaze.appSyncs = 0;
     }
+    profile_events_session_destroyed(session);  // a change still queued for it is not the next session's
     log_line("xrDestroySession");
     return next.DestroySession(session);
 }

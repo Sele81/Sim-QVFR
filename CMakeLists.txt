@@ -940,6 +940,11 @@ sim_qvfr_test(layer_hooks_test tests/layer_hooks_test.cpp)
 target_include_directories(layer_hooks_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(layer_hooks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(layer_hooks_test PRIVATE sim_qvfr_layer)
+# The layer's xrPollEvent: interaction profile changes the game could not act on held back (tests/profile_event_test.cpp).
+sim_qvfr_test(profile_event_test tests/profile_event_test.cpp)
+target_include_directories(profile_event_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(profile_event_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(profile_event_test PRIVATE sim_qvfr_layer)
 
 # Offline check of turbo mode's frame loop (layer/turbo.h) against fake runtimes, alone and through the layer's
 # xrWaitFrame and xrBeginFrame (tests/turbo_test.cpp).
