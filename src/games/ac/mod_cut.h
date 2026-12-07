@@ -1,6 +1,7 @@
 // Assetto Corsa's mod: S1 of its QVFR, "room and cut". The layer offers the game a wider image (the room beside each eye
 // that a focus view will take); the game sizes its eye targets from it, and this draws each eye's scene into the eye's
-// corner of them (SqvfrHost::view_rect_in_image): in an eye's scene part (mod_cut_logic.h's tracker) every viewport and
+// corner of them (SqvfrHost::view_rect_in_image): in an eye's scene part (mod_cut_logic.h's tracker, v2: the shape from
+// the frames before, continuously) every viewport and
 // scissor that is exactly the whole image becomes the eye's rect, and with ac_cut_mips the mid-scene downsample chain's
 // full-level viewports their level of it; the post runs as the game wrote it, over the whole image, so the eye's final
 // 8-bit target holds the eye in its corner, which the core submits (qvfr_eye_extent). No focus view yet.
@@ -16,7 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <set>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,13 @@ public:
     // cut frame, the whole image after an uncut one). False: the whole image (nothing cut yet, or off).
     bool eye_extent(uint32_t (&width)[2], uint32_t (&height)[2]) const;
     void fault(const char* where);
+
+    // The probe's view (render thread, between the observers): the frame the cut is in (its first call of a new frame
+    // finishes the one before), what the tracker decided for the pass bound now, and the last finished frame's eyes.
+    void sync(void* context);
+    uint64_t frame() const { return current_; }
+    std::string pass_note() const;
+    std::string frame_note(uint64_t frame) const;
 
     // The observers' work (render thread).
     void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
@@ -96,6 +104,8 @@ private:
     void camera_copy(ID3D11DeviceContext* context);
     void read_cameras(ID3D11DeviceContext* context);
     void twin_census(ID3D11DeviceContext* context);
+    void census_lines();
+    void outcome_lines(const FrameResult& r);
     void release_copies();
     void go_off(const std::string& why);
 
@@ -121,13 +131,13 @@ private:
     Tracker tracker_;
     Rect eye_[2];          // each eye's rect in the image (view_rect_in_image)
     bool rects_ = false;
-    uint64_t applied_ = 0;         // frames since the structure was learned
+    uint64_t applied_ = 0;         // frames cutting was allowed in (the A/B's count)
     bool cutFrame_ = false;        // this frame is being cut (until it stops matching)
     bool uncutFrame_ = false;      // this frame is the A/B's uncut one
     bool beforeUncut_ = false;     // this frame's eye 0 is copied for the next one's compare
     bool eyeCut_[2] = {};          // anything of that eye's scene part cut this frame
     bool roomCleared_ = false;     // this eye's room cleared
-    uint32_t mismatchRun_ = 0;     // frames in a row that didn't match
+    BindKind boundKind_ = BindKind::None;
     // The bound targets.
     uint32_t boundW_ = 0, boundH_ = 0;
     void* boundRtv_ = nullptr;
@@ -140,6 +150,7 @@ private:
     int32_t gameSc_[16 * 4] = {};
     uint32_t gameScCount_ = 0;
     bool vpCut_ = false, scCut_ = false;  // what's applied differs from the game's
+    float appliedVp_[4] = {};             // x, y, w, h applied when vpCut_
     // The post's start in eye 0: its resolve pass, then the final target.
     int postStartPending_ = -1;  // the eye whose post's first pass is bound (its draws not done yet)
     void* resolveResource_ = nullptr;
@@ -155,21 +166,43 @@ private:
     struct Counts {
         uint64_t vpFull = 0, vpMip = 0, scFull = 0, scMip = 0;
         uint64_t mipLevels[16] = {};
-        uint64_t framesCut = 0, framesUncut = 0, framesMismatch = 0, framesNoEyes = 0, framesLearning = 0;
+        uint64_t framesCut = 0, framesUncut = 0, framesNoEyes = 0, framesSettling = 0;
+        // Each eye's outcome (mod_cut_logic.h) in frames with spans; frames wrong as a whole and the rule's own.
+        uint64_t eyesExact = 0, eyesEarly = 0, eyesLate = 0, eyesUnknown = 0, resumes = 0;
+        uint64_t framesWrong = 0, framesRuleWrong = 0, framesBroken = 0, framesOtherEyes = 0, postStartChanged = 0;
         uint64_t roomClears = 0;
     } counts_;
     SizeCounts keptVp_, keptSc_;
-    std::string lastMismatch_;
+    std::string lastWrong_;
     uint64_t summaryFrame_ = 0;
     std::chrono::steady_clock::time_point summaryTime_{};
-    bool onceSaid_ = false, learnSaid_ = false;
+    bool onceSaid_ = false;
+    // The shape lines: once, then on each change, at most one a second (the changes between counted).
+    uint64_t shapeChangesSaid_ = 0;
+    std::chrono::steady_clock::time_point shapeSaidAt_{};
+    bool shapeSaid_ = false;
+    uint32_t outcomeLines_[4] = {};  // per outcome kind (early, late, broken/other eyes, post start changed): first few
+    bool abVoidSaid_ = false;
+    uint64_t sceneFrames_ = 0;  // frames with eye spans, the process's
+    uint64_t lastFinished_ = UINT64_MAX;  // the frame last finished, and whether it was cut / the A/B's uncut one
+    bool lastWasCut_ = false, lastWasUncut_ = false;
     // Which span is which eye (cbCamera's off-axis term, read back from a GPU copy at each eye's first scene draw).
     std::vector<CameraRead> cameraReads_;
     float offAxis_[2] = {};
     bool offAxisRead_[2] = {}, cameraSaid_ = false;
     bool firstSceneDraw_ = false;
-    // The vertex shaders seen in the eyes' scenes, with a multi-view twin or not (sampled frames).
-    std::set<const void*> withTwin_, withoutTwin_;
+    // The vertex shaders seen in the eyes' scene groups (sampled frames): their twins (the backend's GUID and the
+    // other), the input layout bound with them (the service marks every layout it saw made: one without the mark was
+    // made before it hooked the device), and their draws.
+    struct VsInfo {
+        bool nvTwin = false, instTwin = false;
+        int layout = -1;  // -1 none bound, 0 bound without the service's mark (made before its hook), 1 marked
+        uint64_t draws = 0;
+        uint64_t firstFrame = 0;
+    };
+    std::map<const void*, VsInfo> shaders_;
+    uint64_t censusDraws_ = 0, censusDrawsTwin_ = 0, censusFrames_ = 0, censusLastFrame_ = UINT64_MAX;
+    bool censusSaid_ = false;
     bool faultSaid_ = false;
 };
 

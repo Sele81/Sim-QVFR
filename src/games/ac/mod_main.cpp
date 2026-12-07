@@ -4,7 +4,8 @@
 // (separate views with the multi-view layout), draws each eye's scene into the eye's corner, and the core submits that
 // corner; every ac_cut_every-th frame is drawn uncut and compared with the cut one before it. No focus view yet. The
 // multi-view shader service is installed (its twins at slots 8 and 9, counted, not yet used). The log-only probe
-// (mod_probe.h) stays as a diagnostic, off by default. [mod_ac] keys: settings.json.
+// (mod_probe.h) stays as a diagnostic: its first frames off by default (ac_probe), two driving frames described by
+// default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for none). [mod_ac] keys: settings.json.
 #include <cmath>
 #include <cstring>
 
@@ -18,7 +19,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.2.0";
+constexpr const char* kVersion = "0.2.1";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
@@ -62,11 +63,17 @@ public:
         safely(host_, "instance_created", [&] {
             configure();
             install_multi_view(ini);
-            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): S1, the room and the cut (%s); the core's mode %ls; probe %s",
+            std::string at;
+            for (uint64_t n : probe_.at_pending())
+                at += acmod::printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
+            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): S1, the room and the cut (%s; the tracker's shape from the "
+                                     "frames before, continuously); the core's mode %ls; probe %s, scene frames described "
+                                     "(ac_probe_at) %s",
                                      kVersion, SQVFR_ABI_VERSION,
                                      core_has_s1(host_) ? "each eye in its image's corner"
                                                         : "off: this core lacks entries it needs",
-                                     mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off"));
+                                     mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off",
+                                     at.empty() ? "none" : at.c_str()));
         });
     }
     bool qvfr_start(const SqvfrQvfrStart&) override {
@@ -117,6 +124,7 @@ public:
             if (cutOn)
                 cut_.attach(d, context_);
             cutAttached_ = cutOn;
+            probe_.set_cut(cutOn ? &cut_ : nullptr);
             probeAttached_ = probe_.attach(d, context_);
             if (!cutAttached_ && !probeAttached_) {
                 end_session();
@@ -161,8 +169,12 @@ private:
     // The settings: at xrCreateInstance and again at each session's start, from the launch's ini (the run's settings
     // copy doesn't change while the game runs: a change in the launcher reaches the next launch).
     void configure() {
-        probe_.configure(acmod::probe_settings(toggle("ac_probe"), sqvfr::setting_int(host_, "ac_probe_frames", -1),
-                                               sqvfr::setting_int(host_, "ac_probe_every", -1)));
+        acmod::ProbeSettings p = acmod::probe_settings(toggle("ac_probe"), sqvfr::setting_int(host_, "ac_probe_frames", -1),
+                                                       sqvfr::setting_int(host_, "ac_probe_every", -1));
+        std::string at;
+        if (sqvfr::setting(host_, "ac_probe_at", at))
+            p.at = acmod::probe_at(at);
+        probe_.configure(p);
         cut_.configure(acmod::cut_settings(toggle("ac_cut"), toggle("ac_cut_mips"),
                                            sqvfr::setting_int(host_, "ac_cut_every", -1),
                                            sqvfr::setting_int(host_, "ac_cut_samples", -1)));
@@ -193,6 +205,7 @@ private:
         if (cutAttached_)
             cut_.detach();
         probeAttached_ = cutAttached_ = false;
+        probe_.set_cut(nullptr);
         if (context_) {
             context_->Release();
             context_ = nullptr;

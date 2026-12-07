@@ -1,6 +1,8 @@
 // Assetto Corsa's mod: the log-only D3D11 probe (ac_probe, off by default: a diagnostic), observing the game through the
 // SDK's D3D11 hooks, which the mod installs once for it and the cut (mod_hooks.h). It changes nothing the game draws.
-// mod_probe_logic.h has the rules.
+// mod_probe_logic.h has the rules. Besides ac_probe's first frames, it describes the scene frames ac_probe_at names
+// (600 and 1500 unless set: driving frames), whatever ac_probe says, each pass marked with what the cut's tracker decided
+// there (the cut runs first on every call, so its frame and its decisions are the probe's).
 //
 // Threads: settings, offered(), attach() and detach() come on the threads the OpenXR calls come on, attach before the
 // hooks go in and detach after they are out; frame_end() on xrEndFrame's; the observers on the game's render thread (its
@@ -23,6 +25,8 @@ struct ID3D11Buffer;
 
 namespace acmod {
 
+class Cut;
+
 class Probe {
 public:
     explicit Probe(const SqvfrHost* host) : host_(host) {}
@@ -31,6 +35,10 @@ public:
 
     void configure(const ProbeSettings& settings);
     bool on() const { return settings_.on; }
+    // The scene frames still to describe (ac_probe_at), as the launch's first configure set them.
+    const std::vector<uint64_t>& at_pending() const { return atPending_; }
+    // The cut whose decisions the described passes are marked with (null: none this session). Before attach.
+    void set_cut(const Cut* cut) { cut_ = cut; }
     const ProbeSettings& settings() const { return settings_; }
     void offered(uint32_t width, uint32_t height);
     // The session's device and context (kept until detach). False: nothing to observe (off, or finished).
@@ -51,7 +59,7 @@ public:
     void on_clear(void* context, void* view, bool depth);
 
 private:
-    enum class Mode { Idle, Describe, Sample };
+    enum class Mode { Idle, Describe, Sample, DescribeAt };
     static constexpr int kSlots = 14;  // constant-buffer slots 0-13 looked at
     struct Writes {
         uint32_t map = 0, update = 0;
@@ -84,10 +92,11 @@ private:
     void tick(void* context);
     void begin_frame(uint64_t frame);
     void finish_frame();
-    void describe_finished_frame();
+    void describe_finished_frame(bool at);
     void summarize_finished_frame();
     Target describe_view(void* view, bool depth);
     void scene_draw(ID3D11DeviceContext* context, Pass& pass);
+    void pass_reads(ID3D11DeviceContext* context, Pass& pass);
     void eye_start(ID3D11DeviceContext* context, const Pass& pass, bool describe);
     void try_read_copies(ID3D11DeviceContext* context);
     void log_cameras();
@@ -126,6 +135,12 @@ private:
     std::chrono::steady_clock::time_point summaryTime_{};
 
     // Across sessions (the process).
+    const Cut* cut_ = nullptr;
+    std::vector<uint64_t> atPending_;  // ac_probe_at's frames not described yet
+    bool atConfigured_ = false;
+    uint64_t sceneFrames_ = 0;      // frames with an eye-size MSAA depth clear (counted while ac_probe_at has frames left)
+    bool eyeClearThisFrame_ = false;
+    bool sampleToo_ = false;        // a described frame that is also ac_probe's summary frame
     uint32_t described_ = 0;
     uint16_t vsEver_ = 0, psEver_ = 0;  // constant-buffer slots bound at the described frames' eye scene draws
     bool noEyeSaid_ = false;

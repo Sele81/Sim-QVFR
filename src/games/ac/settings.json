@@ -51,6 +51,10 @@
       "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."
     },
     {
+      "type": "text",
+      "text": "Two driving frames (the 600th and 1500th with the eyes drawn) are described to the log whatever the probe's switch says. The ini's [mod_ac] ac_probe_at=600,1500 names them; none for none."
+    },
+    {
       "key": "ac_probe",
       "type": "toggle",
       "label": "Frame probe",

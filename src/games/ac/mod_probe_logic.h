@@ -112,6 +112,10 @@ struct Pass {
     uint32_t gsDraws = 0, soDraws = 0, slot13Draws = 0;
     uint16_t vsSlots = 0, psSlots = 0;  // constant-buffer slots 0-13 bound at any of its draws
     std::vector<const void*> vertexShaders;  // distinct
+    // Filled by the D3D11 side at its first draw in described frames (any pass): the eye-size textures its pixel shader
+    // reads ("t0 R16G16B16A16_FLOAT x4"), and what the cut's tracker decided there (Cut::pass_note).
+    std::string reads;
+    std::string note;
     uint32_t total() const {
         uint32_t n = 0;
         for (uint32_t d : draws)
@@ -512,10 +516,14 @@ inline std::string describe_pass(uint64_t frame, const Pass& p) {
                                      static_cast<unsigned long long>(frame), p.index, p.total(), p.draws[kIndexed],
                                      p.draws[kPlain], p.draws[kInstanced], p.draws[kIndirect], p.draws[kAuto],
                                      colour.c_str(), depth.c_str(), viewport.c_str());
+    if (!p.reads.empty())
+        line += ", reads " + p.reads;
     if (p.scene)
         line += p.eye >= 0 ? printf_string(" [eye %s scene]", eye_name(p.eye)) : std::string(" [scene, no eye]");
     else if (p.eyeFinal)
         line += " [eye-size 8-bit]";
+    if (!p.note.empty())
+        line += " " + p.note;
     return line;
 }
 
@@ -644,9 +652,45 @@ struct ProbeSettings {
     bool on = false;          // ac_probe (a diagnostic, off by default since S1)
     uint32_t frames = 3;      // ac_probe_frames: scene frames described in full
     uint32_t every = 600;     // ac_probe_every: one summary line every N frames after them (0: none)
+    // ac_probe_at: the scene frames (frames with an eye-size MSAA depth clear, counted from the launch's first, 1 on)
+    // described in full whatever ac_probe says, each pass marked with the cut's decision there. Sorted, distinct.
+    std::vector<uint64_t> at = {600, 1500};
     static constexpr uint32_t kMaxFrames = 8;
     static constexpr uint32_t kMaxEvery = 1000000;
+    static constexpr size_t kMaxAt = 8;
 };
+
+// ac_probe_at's text: a comma list of scene-frame numbers ("600,1500"); "none", "off", "0" or "-" for none (an empty
+// value in the ini reads as unset: the default). Anything else in the list is skipped; at most kMaxAt kept.
+inline std::vector<uint64_t> probe_at(const std::string& text) {
+    std::vector<uint64_t> at;
+    std::string t;
+    for (char c : text)
+        if (c != ' ' && c != '	')
+            t += c;
+    if (t == "none" || t == "off" || t == "0" || t == "-")
+        return at;
+    size_t i = 0;
+    while (i <= t.size()) {
+        const size_t comma = t.find(',', i);
+        const std::string item = t.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+        bool digits = !item.empty() && item.size() <= 12;
+        for (char c : item)
+            digits = digits && c >= '0' && c <= '9';
+        if (digits) {
+            const uint64_t n = std::stoull(item);
+            if (n > 0 && std::find(at.begin(), at.end(), n) == at.end())
+                at.push_back(n);
+        }
+        if (comma == std::string::npos)
+            break;
+        i = comma + 1;
+    }
+    std::sort(at.begin(), at.end());
+    if (at.size() > ProbeSettings::kMaxAt)
+        at.resize(ProbeSettings::kMaxAt);
+    return at;
+}
 
 // The settings as given (each -1 when unset), clamped to what the probe does.
 inline ProbeSettings probe_settings(int on, long long frames, long long every) {

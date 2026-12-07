@@ -329,6 +329,26 @@ void settings_and_kinds() {
               format_name(999) == "format 999",
           "format names");
     check(slot_list(0) == "none" && slot_list(0x2003) == "0 1 13", "slot lists");
+    // ac_probe_at: the driving frames described.
+    check(s.at == std::vector<uint64_t>{600, 1500}, "ac_probe_at unset: scene frames 600 and 1500");
+    check(probe_at("1500, 600,600,x,0,-3") == std::vector<uint64_t>{600, 1500} && probe_at("none").empty() &&
+              probe_at("0").empty() && probe_at("-").empty() && probe_at("1,2,3,4,5,6,7,8,9,10").size() == ProbeSettings::kMaxAt,
+          "ac_probe_at: a sorted distinct list, the rest skipped; none/0/- for none; at most 8");
+    Pass p;
+    p.index = 84;
+    p.draws[kPlain] = 1;
+    p.hasColor = true;
+    p.colorCount = 1;
+    p.color.width = 5200;
+    p.color.height = 4176;
+    p.color.format = 10;
+    p.color.samples = 1;
+    p.reads = "t0 R16G16B16A16_FLOAT x4";
+    p.note = "[post eye 0] [kept]";
+    const std::string line = describe_pass(600, p);
+    check(line.find(", reads t0 R16G16B16A16_FLOAT x4") != std::string::npos &&
+              line.size() > p.note.size() && line.compare(line.size() - p.note.size(), p.note.size(), p.note) == 0,
+          "a described pass line: what it reads, then the cut's decision last");
 }
 
 }  // namespace

@@ -1,29 +1,45 @@
 // Assetto Corsa's mod: the cut's pure parts, no Direct3D (the tests run them alone). Built with the SDK alone.
 //
-// The live eye tracker. Each frame the game draws two eye spans (mod_probe_logic.h has the shape the probe found): an
+// The live eye tracker (v2). Each frame the game draws two eye spans (mod_probe_logic.h has the shape the probe found): an
 // eye starts at a clear of the eye-size MSAA depth; its scene part is its scene groups (draws into the eye-size MSAA
-// colour and depth) with side passes between them (a depth-only pass, eye-size non-MSAA R11G11B10F and R32F passes, a
-// downsample chain to 2x2), and returns to the scene after each; then its post chain, ~85 single-draw passes ending in an
-// eye-size 8-bit target. At any call the tracker knows: no eye / eye N's scene part / eye N's post.
+// colour and depth) with side passes between them (a depth-only pass, eye-size non-MSAA R11G11B10F / R32F /
+// R16G16B16A16F passes, a downsample chain), and returns to the scene after each; then its post chain, ~85 single-draw
+// passes ending in an eye-size 8-bit target. At any call the tracker knows: no eye / eye N's scene part / eye N's post.
 //
-// Where the post starts can't be told from one pass without looking ahead (the side passes are full-size non-MSAA too,
-// and the scene resumes after them), so the tracker learns the frame's side passes first:
-//   learning: frames are left uncut; for each eye, every full-size non-MSAA pass (with draws) between its first and
-//     last scene groups is a side pass, and the first full-size non-MSAA pass after its last scene group is where its
-//     post started. A pass is known by its signature: the colour target's format, how many colour targets, a depth
-//     target or not. Learned after kLearnFrames frames of two eyes that agree: one post-start signature for every eye,
-//     not among the side passes' (in the live log: R16G16B16A16_FLOAT x1, the game's own resolve of the scene; the side
-//     passes R11G11B10_FLOAT and R32_FLOAT).
-//   applying: in an eye's scene part, a bind of a full-size non-MSAA colour target with the post's signature starts the
-//     post (decided at the bind, before the pass's viewport is set). Anything else that breaks the learned shape (a
-//     third eye span, an eye restarted before its post, the scene target again after the post, two viewports at once in
-//     a scene part, a frame ending with other than two eyes each with its post) marks the frame as not matching: it
-//     is cut no further, and is counted.
+// Where the post starts can't be told from one pass: the game's mid-scene full-size R16G16B16A16_FLOAT x1 pass (a copy
+// of the scene, after which the scene comes back) looks exactly like the post's first pass. So the shape comes from the
+// frames before, continuously:
+//   - a scene group is a run of drawn passes into the scene target (MSAA colour and depth at the eye's size); any other
+//     drawn pass between two of them ends the first (so an MRT split of one run is still one group);
+//   - each eye index has G, its scene groups as the recent frames showed them: the smallest count over the last
+//     kWindow frames of two eyes (the smallest, so a frame with more groups declares the post early, which costs only
+//     the uncut passes in between, never late: see below);
+//   - this frame, eye e's post is declared at the first bind of a colour target that isn't the scene's (not the MSAA
+//     colour, not with the MSAA depth) once its G-th group has drawn; the post's first pass's viewport is then the
+//     game's own;
+//   - the scene target (or the eye's MSAA depth) bound again after the declared post: the scene came back (the frame
+//     has more groups than G): cutting resumes at that bind, and the post is declared again at the next such colour
+//     bind. The passes between were drawn uncut: per-pixel side passes are then right over the whole image (only
+//     slower), so this direction costs time, not picture;
+//   - fewer groups than G (the frame lost a group): the post's own passes would be cut as side passes. The hard stop: a
+//     bind of an eye-size 8-bit non-MSAA target (the eye's final, never part of the scene in any described frame)
+//     always declares the post; at the latest the next eye's clear or the frame's end ends the eye. This direction is
+//     visible (the post's passes before the final cut into the corner, one frame), which is why G is the window's
+//     smallest count;
+//   - at each eye's end (the next eye's clear, the frame's end) its outcome: exact (declared once, after its real last
+//     group), early (the scene came back after the declaration), late (declared at the hard stop with fewer groups
+//     than G, or never: the eye ended in its scene part), unknown (no G yet). Its real count goes into the window.
+// Start-up: no cutting until two consecutive frames of two eyes agree on each eye's count (and again after a frame of
+// another number of eyes, or a frame broken by two viewports at once in a scene part). A frame that goes wrong counts
+// toward the off switch only when its shape (eyes, groups per eye) is the previous frame's and G was its real count:
+// the rule itself is wrong, not the game changing its shape; a frame of another shape resets the run. One span per
+// frame (single-pass stereo), or two viewports at once, keeps the same shape every frame, so it runs into the switch.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,59 +59,49 @@ struct Signature {
 };
 
 inline std::string signature_text(const Signature& s) {
+    if (!s.colours)
+        return s.depth ? "depth only" : "nothing";
     return printf_string("%s x%u%s", format_name(s.format).c_str(), s.colours, s.depth ? " with depth" : "");
 }
 
 // What a bind is to the tracker.
 enum class BindKind {
-    None,       // nothing it follows (another size, no colour...)
+    None,       // nothing it follows (no colour, no eye-size MSAA depth)
     Scene,      // a scene group: MSAA colour and MSAA depth at the full size
-    FullFlat,   // a full-size non-MSAA colour target (a side pass, or the post)
+    SceneLike,  // the eye's MSAA depth without the scene colour (a depth-only pass), or an eye-size MSAA colour alone
+    Final8,     // an eye-size 8-bit non-MSAA colour target (the eye's final: the hard stop)
+    FullFlat,   // another eye-size non-MSAA colour target (a side pass, or the post)
+    Other,      // a colour target of another size
 };
+
+inline const char* bind_kind_name(BindKind k) {
+    switch (k) {
+        case BindKind::Scene: return "scene";
+        case BindKind::SceneLike: return "scene-like";
+        case BindKind::Final8: return "eye-size 8-bit";
+        case BindKind::FullFlat: return "eye-size";
+        case BindKind::Other: return "other size";
+        default: return "none";
+    }
+}
 
 inline BindKind bind_kind(bool hasColour, const Target& colour, bool hasDepth, const Target& depth, uint32_t w,
                           uint32_t h) {
-    if (hasColour && hasDepth && colour.samples > 1 && depth.samples > 1 && is_eye_size(colour, w, h))
+    const bool eyeDepth = hasDepth && depth.samples > 1 && is_eye_size(depth, w, h);
+    const bool msaaColour = hasColour && colour.samples > 1 && is_eye_size(colour, w, h);
+    if (msaaColour && eyeDepth)
         return BindKind::Scene;
+    if (eyeDepth || msaaColour)
+        return BindKind::SceneLike;
     if (hasColour && colour.samples <= 1 && is_eye_size(colour, w, h))
-        return BindKind::FullFlat;
+        return is_8bit_colour(colour.format) ? BindKind::Final8 : BindKind::FullFlat;
+    if (hasColour)
+        return BindKind::Other;
     return BindKind::None;
 }
 
-// ---- Learning ----
-
-struct LearnedShape {
-    bool done = false;
-    Signature post;                  // the pass that starts each eye's post
-    std::vector<Signature> sides;    // full-size non-MSAA side passes inside the scene parts
-    uint32_t sceneFormat = 0;        // the scene target's colour format (the post's start resolves it when they match)
-    bool resolves() const { return done && post.format == sceneFormat && post.colours == 1 && !post.depth; }
-    bool is_side(const Signature& s) const { return std::find(sides.begin(), sides.end(), s) != sides.end(); }
-};
-
-// One eye span as learning saw it.
-struct LearnEye {
-    bool sceneSeen = false;
-    std::vector<Signature> sides;  // full-size non-MSAA passes after the first scene group, up to the last
-    std::vector<Signature> since;  // those since the last scene group (side passes if the scene comes back)
-    bool hasPost = false;
-    Signature post;                // the first of `since` at the span's end
-};
-
-inline void learn_scene(LearnEye& e) {
-    e.sceneSeen = true;
-    e.sides.insert(e.sides.end(), e.since.begin(), e.since.end());
-    e.since.clear();
-}
-inline void learn_flat(LearnEye& e, const Signature& s) {
-    if (e.sceneSeen)
-        e.since.push_back(s);
-}
-inline void learn_close(LearnEye& e) {
-    e.hasPost = e.sceneSeen && !e.since.empty();
-    if (e.hasPost)
-        e.post = e.since.front();
-}
+// A bind that can start the post: a colour target that isn't the scene's.
+inline bool post_capable(BindKind k) { return k == BindKind::Final8 || k == BindKind::FullFlat || k == BindKind::Other; }
 
 // ---- The tracker ----
 
@@ -103,20 +109,73 @@ enum class Phase { None, Scene, Post };
 
 inline const char* phase_name(Phase p) { return p == Phase::Scene ? "scene" : p == Phase::Post ? "post" : "none"; }
 
+enum class BindEvent { None, Post, Resume };
+
+enum class Outcome { Unknown, Exact, Early, Late };
+
+inline const char* outcome_name(Outcome o) {
+    switch (o) {
+        case Outcome::Exact: return "exact";
+        case Outcome::Early: return "early";
+        case Outcome::Late: return "late";
+        default: return "unknown";
+    }
+}
+
+// One eye span as the tracker saw it this frame.
+struct EyeRun {
+    uint32_t groups = 0;        // scene groups drawn
+    uint32_t expected = 0;      // G for this eye this frame (0: none known)
+    uint32_t declared = 0;      // times the post was declared
+    uint32_t declaredAfter = 0; // the groups drawn at the first declaration
+    uint32_t resumes = 0;       // the scene came back (and drew) after a declaration
+    bool hardStop = false;      // declared at an eye-size 8-bit bind with fewer groups than G (or none known)
+    bool late = false;          // the hard stop with fewer groups than G
+    bool endedInScene = false;  // the eye ended in its scene part (no post declared after its last group)
+    bool hasPostSig = false;    // the first declaration's bind
+    Signature postSig;
+    bool hasAfterLast = false;  // the first post-capable bind after its last group: the post's real first pass
+    Signature afterLast;
+    bool afterLastChanged = false;  // differs from the previous frame's (the same eye index)
+    Outcome outcome = Outcome::Unknown;
+};
+
+// A finished frame.
+struct FrameResult {
+    static constexpr uint32_t kEyes = 4;  // eye spans kept per frame
+    uint64_t index = 0;          // frames ended so far (this one included)
+    bool hadSpan = false;
+    uint32_t eyes = 0;
+    EyeRun run[kEyes];
+    bool ready = false;          // cutting was allowed in it (decided at its start)
+    bool broken = false;         // two viewports at once in a scene part
+    std::string brokenWhy;
+    bool sameShape = false;      // eyes and groups per eye as the previous frame with spans
+    bool wrong = false;          // an eye early or late, another number of eyes than two, or broken
+    bool ruleWrong = false;      // wrong although the shape held and G was right: counts toward the off switch
+    bool shapeChanged = false;   // the shape differs from the last one said (shape_text)
+    uint32_t kept() const { return std::min(eyes, kEyes); }
+};
+
 class Tracker {
 public:
-    static constexpr uint32_t kLearnFrames = 3;     // frames of two eyes that agree
-    static constexpr uint32_t kLearnGiveUp = 600;   // frames with eye spans after which learning gives up
+    static constexpr uint32_t kWindow = 90;         // frames of two eyes G is the smallest count over
+    static constexpr uint32_t kOffAfter = 30;       // frames in a row the rule is wrong in: off
+    static constexpr uint32_t kSettleGiveUp = 600;  // frames with spans without two that agree: off
 
     void set_size(uint32_t w, uint32_t h) {
         if (w == w_ && h == h_)
             return;
         w_ = w;
         h_ = h;
-        learned_ = {};
-        learnGood_ = learnTried_ = 0;
-        learnFailed_ = false;
-        learnNote_.clear();
+        for (auto& h2 : history_)
+            h2.clear();
+        ready_ = false;
+        hasPrev_ = false;
+        prevEyes_ = 0;
+        wrongRun_ = 0;
+        unsettled_ = 0;
+        shapeKnown_ = false;
     }
     uint32_t width() const { return w_; }
     uint32_t height() const { return h_; }
@@ -127,23 +186,75 @@ public:
         phase_ = Phase::None;
         eye_ = -1;
         eyes_ = 0;
-        mismatch_.clear();
-        posts_ = 0;
-        learnEyes_.clear();
-        sceneTarget_ = nullptr;
+        runs_.clear();
         anySpan_ = false;
+        broken_ = false;
+        brokenWhy_.clear();
+        frameReady_ = ready_;
+        lastDrawnScene_ = false;
+        pendingResume_ = false;
+        afterLastTaken_ = false;
+        current_ = BindKind::None;
     }
-    // The frame's end: learning takes it in; applying checks it had two eyes, each with its post.
+
+    // The frame's end: the last eye closed, its result (last()), the window, the start-up and the off switch's run.
     void end_frame() {
-        if (!learned_.done) {
-            if (!learnEyes_.empty())
-                learn_close(learnEyes_.back());
-            learn_frame();
+        if (eye_ >= 0)
+            close_eye();
+        FrameResult& r = last_;
+        r = FrameResult();
+        r.index = ++framesEnded_;
+        r.hadSpan = anySpan_;
+        r.ready = frameReady_;
+        if (!anySpan_)
             return;
+        r.eyes = eyes_;
+        for (uint32_t e = 0; e < r.kept() && e < runs_.size(); ++e)
+            r.run[e] = runs_[e];
+        r.broken = broken_;
+        r.brokenWhy = brokenWhy_;
+        r.sameShape = hasPrev_ && prevEyes_ == eyes_;
+        for (uint32_t e = 0; r.sameShape && e < r.kept(); ++e)
+            r.sameShape = prevGroups_[e] == r.run[e].groups;
+        bool expectedRight = true;
+        r.wrong = broken_ || eyes_ != 2;
+        for (uint32_t e = 0; e < r.kept(); ++e) {
+            const EyeRun& x = r.run[e];
+            r.wrong = r.wrong || x.outcome == Outcome::Early || x.outcome == Outcome::Late;
+            expectedRight = expectedRight && x.expected == x.groups;
         }
-        if (anySpan_ && mismatch_.empty() && (eyes_ != 2 || posts_ != 2))
-            mismatch_ = printf_string("%u eye span%s, %u with its post (two expected, each with its post)", eyes_,
-                                      eyes_ == 1 ? "" : "s", posts_);
+        r.ruleWrong = r.wrong && r.sameShape && (eyes_ != 2 || broken_ || expectedRight);
+        wrongRun_ = r.ruleWrong ? wrongRun_ + 1 : 0;
+        // The window: frames of two eyes, unbroken.
+        if (eyes_ == 2 && !broken_)
+            for (uint32_t e = 0; e < 2; ++e) {
+                history_[e].push_back(r.run[e].groups);
+                while (history_[e].size() > kWindow)
+                    history_[e].pop_front();
+                if (r.run[e].hasAfterLast)
+                    prevAfterLast_[e] = r.run[e].afterLast, hasPrevAfterLast_[e] = true;
+            }
+        // Start-up: two frames of two eyes that agree.
+        if (eyes_ != 2 || broken_)
+            ready_ = false;
+        else if (r.sameShape)
+            ready_ = true;
+        unsettled_ = ready_ ? 0 : unsettled_ + 1;
+        // The shape as said.
+        const bool same = shapeKnown_ && shapeEyes_ == eyes_ &&
+                          std::equal(shapeGroups_, shapeGroups_ + FrameResult::kEyes, groups_of(r).begin());
+        if (!same) {
+            r.shapeChanged = shapeKnown_;
+            shapeKnown_ = true;
+            shapeEyes_ = eyes_;
+            const auto g = groups_of(r);
+            std::copy(g.begin(), g.end(), shapeGroups_);
+            ++shapeChanges_;
+        }
+        hasPrev_ = true;
+        prevEyes_ = eyes_;
+        for (uint32_t e = 0; e < FrameResult::kEyes; ++e)
+            prevGroups_[e] = e < r.kept() ? r.run[e].groups : 0;
     }
 
     // A clear of a depth target (D3D11_CLEAR_DEPTH): an eye-size MSAA one starts an eye.
@@ -151,137 +262,181 @@ public:
         if (t.samples <= 1 || !is_eye_size(t, w_, h_))
             return false;
         anySpan_ = true;
-        if (!learned_.done) {
-            if (!learnEyes_.empty())
-                learn_close(learnEyes_.back());
-            learnEyes_.emplace_back();
-        } else if (mismatch_.empty()) {
-            if (phase_ == Phase::Scene)
-                mismatch_ = printf_string("eye %d restarted before its post", eye_);
-            else if (eyes_ >= 2)
-                mismatch_ = "a third eye span";
-        }
+        if (eye_ >= 0)
+            close_eye();
         ++eyes_;
         eye_ = static_cast<int>(eyes_) - 1;
+        EyeRun r;
+        r.expected = eye_ < 2 ? expected_for(eye_) : 0;
+        runs_.push_back(r);
         phase_ = Phase::Scene;
+        lastDrawnScene_ = false;
+        pendingResume_ = false;
+        afterLastTaken_ = false;
         return true;
     }
 
-    // A target bind. Applying: a scene part's bind of the post's signature starts the post (returned true: the post of
-    // eye `eye()` starts here).
-    bool bind(BindKind kind, const Signature& s, const void* colourResource) {
+    // A target bind. Post: the post of eye `eye()` is declared here (before the pass's viewport is set). Resume: the
+    // scene came back after a declared post (cutting resumes).
+    BindEvent bind(BindKind kind, const Signature& s) {
         current_ = kind;
-        currentSig_ = s;
-        if (kind == BindKind::Scene && phase_ != Phase::None && !learned_.done)
-            pendingSceneFormat_ = s.format;
-        if (phase_ == Phase::None || !learned_.done)
-            return false;
-        if (kind == BindKind::Scene) {
-            if (!sceneTarget_)
-                sceneTarget_ = colourResource;
-            if (phase_ == Phase::Post && mismatch_.empty())
-                mismatch_ = printf_string("eye %d's scene target again after its post started", eye_);
-            return false;
+        if (eye_ < 0)
+            return BindEvent::None;
+        EyeRun& r = runs_.back();
+        const bool sceneish = kind == BindKind::Scene || kind == BindKind::SceneLike;
+        if (phase_ == Phase::Post) {
+            if (!sceneish)
+                return BindEvent::None;
+            phase_ = Phase::Scene;
+            pendingResume_ = true;
+            return BindEvent::Resume;
         }
-        if (kind == BindKind::FullFlat && phase_ == Phase::Scene && s == learned_.post && !learned_.is_side(s)) {
-            phase_ = Phase::Post;
-            ++posts_;
-            return true;
+        if (phase_ != Phase::Scene || !post_capable(kind))
+            return BindEvent::None;
+        if (r.groups > 0 && !afterLastTaken_) {
+            afterLastTaken_ = true;
+            r.afterLast = s;
+            r.hasAfterLast = true;
         }
-        if (kind == BindKind::FullFlat && phase_ == Phase::Scene && !learned_.is_side(s))
-            ++unlearnedSides_;
-        return false;
+        if (r.expected > 0 && r.groups >= r.expected)
+            return declare(r, s);
+        if (kind == BindKind::Final8) {
+            r.hardStop = true;
+            r.late = r.late || (r.expected > 0 && r.groups < r.expected);
+            return declare(r, s);
+        }
+        return BindEvent::None;
     }
 
-    // The first draw into the pass bound last (learning records passes that drew).
+    // The first draw into the pass bound last: scene groups counted, a resumed scene counted.
     void pass_drawn() {
-        if (learned_.done || learnEyes_.empty() || phase_ != Phase::Scene)
+        if (eye_ < 0)
             return;
-        LearnEye& e = learnEyes_.back();
-        if (current_ == BindKind::Scene)
-            learn_scene(e);
-        else if (current_ == BindKind::FullFlat)
-            learn_flat(e, currentSig_);
+        EyeRun& r = runs_.back();
+        if (phase_ == Phase::Scene && pendingResume_) {
+            pendingResume_ = false;
+            if (current_ == BindKind::Scene || current_ == BindKind::SceneLike)
+                ++r.resumes;
+        }
+        if (phase_ == Phase::Scene && current_ == BindKind::Scene) {
+            if (!lastDrawnScene_) {
+                ++r.groups;
+                afterLastTaken_ = false;
+            }
+            lastDrawnScene_ = true;
+        } else if (current_ != BindKind::None) {
+            lastDrawnScene_ = false;
+        }
     }
-    // (While learning, the post can't be told yet: an eye's span is its scene part until the next eye, uncut.)
 
-    // Several viewports at once in a scene part (two-viewport stereo): the frame doesn't match.
+    // Several viewports at once in a scene part (two-viewport stereo): the frame is broken.
     void viewports_set(uint32_t count) {
-        if (learned_.done && phase_ == Phase::Scene && count > 1 && mismatch_.empty())
-            mismatch_ = printf_string("%u viewports at once in eye %d's scene part", count, eye_);
+        if (phase_ == Phase::Scene && count > 1 && !broken_) {
+            broken_ = true;
+            brokenWhy_ = printf_string("%u viewports at once in eye %d's scene part", count, eye_);
+        }
     }
 
     Phase phase() const { return phase_; }
     int eye() const { return eye_; }
     uint32_t eyes() const { return eyes_; }
-    bool matches() const { return mismatch_.empty(); }
-    const std::string& mismatch() const { return mismatch_; }
-    bool learned() const { return learned_.done; }
-    bool learn_failed() const { return learnFailed_; }
-    const LearnedShape& shape() const { return learned_; }
-    const std::string& learn_note() const { return learnNote_; }
-    uint32_t learn_good() const { return learnGood_; }
-    uint64_t unlearned_sides() const { return unlearnedSides_; }
+    bool broken() const { return broken_; }
+    const std::string& broken_why() const { return brokenWhy_; }
+    bool ready() const { return frameReady_; }       // cutting allowed this frame
     bool had_span() const { return anySpan_; }
-    const void* scene_target() const { return sceneTarget_; }
+    // The current eye's scene groups so far, and whether its last drawn pass was one (in a group).
+    uint32_t group() const { return eye_ >= 0 ? runs_.back().groups : 0; }
+    bool in_group() const { return lastDrawnScene_; }
+    // G for eye `e` this frame (0: none known).
+    uint32_t expected(int e) const {
+        return e >= 0 && static_cast<size_t>(e) < runs_.size() ? runs_[static_cast<size_t>(e)].expected : expected_for(e);
+    }
+    const EyeRun* run(int e) const {
+        return e >= 0 && static_cast<size_t>(e) < runs_.size() ? &runs_[static_cast<size_t>(e)] : nullptr;
+    }
+    const FrameResult& last() const { return last_; }
+    uint32_t wrong_run() const { return wrongRun_; }
+    uint32_t unsettled() const { return unsettled_; }
+    uint64_t shape_changes() const { return shapeChanges_; }
+    // "eyes 2, scene groups 3/5, post after group 3/5": the last frame's shape and the G the next frame uses.
+    std::string shape_text() const {
+        const FrameResult& r = last_;
+        std::string groups, after;
+        for (uint32_t e = 0; e < r.kept(); ++e) {
+            groups += printf_string("%s%u", e ? "/" : "", r.run[e].groups);
+            const uint32_t g = e < 2 ? expected_for(static_cast<int>(e)) : 0;
+            after += e ? "/" : "";
+            after += g ? printf_string("%u", g) : std::string("-");
+        }
+        if (r.eyes > r.kept())
+            groups += "/...";
+        return printf_string("eyes %u, scene groups %s, post after group %s", r.eyes, groups.empty() ? "-" : groups.c_str(),
+                             after.empty() ? "-" : after.c_str());
+    }
 
 private:
-    void learn_frame() {
-        if (learnEyes_.empty() || learnFailed_)
-            return;
-        ++learnTried_;
-        bool good = learnEyes_.size() == 2;
-        for (const LearnEye& e : learnEyes_)
-            good = good && e.sceneSeen && e.hasPost;
-        if (good && learnEyes_[0].post != learnEyes_[1].post)
-            good = false;
-        if (good) {
-            const Signature post = learnEyes_[0].post;
-            if (learnGood_ && post != candidate_.post) {
-                learnGood_ = 0;  // a frame that disagrees: start again from it
-                candidate_ = {};
-            }
-            candidate_.post = post;
-            for (const LearnEye& e : learnEyes_)
-                for (const Signature& s : e.sides)
-                    if (!candidate_.is_side(s))
-                        candidate_.sides.push_back(s);
-            candidate_.sceneFormat = pendingSceneFormat_;
-            ++learnGood_;
-            if (candidate_.is_side(candidate_.post)) {
-                learnNote_ = "the post's first pass (" + signature_text(candidate_.post) +
-                             ") is also a side pass inside the scene: where the post starts can't be told";
-                learnGood_ = 0;
-                candidate_ = {};
-            } else if (learnGood_ >= kLearnFrames) {
-                learned_ = candidate_;
-                learned_.done = true;
-            }
-        } else {
-            learnNote_ = printf_string("a frame of %zu eye span%s, %s", learnEyes_.size(), learnEyes_.size() == 1 ? "" : "s",
-                                       learnEyes_.size() == 2 ? "the posts' first passes differ or one is missing"
-                                                              : "not two (single-pass stereo, or another shape)");
+    BindEvent declare(EyeRun& r, const Signature& s) {
+        phase_ = Phase::Post;
+        if (!r.declared++) {
+            r.declaredAfter = r.groups;
+            r.postSig = s;
+            r.hasPostSig = true;
         }
-        if (!learned_.done && learnTried_ >= kLearnGiveUp)
-            learnFailed_ = true;
+        return BindEvent::Post;
+    }
+
+    void close_eye() {
+        EyeRun& r = runs_.back();
+        r.endedInScene = phase_ == Phase::Scene;
+        if (r.expected == 0)
+            r.outcome = Outcome::Unknown;
+        else if (r.endedInScene || r.late)
+            r.outcome = Outcome::Late;
+        else if (r.resumes > 0)
+            r.outcome = Outcome::Early;
+        else
+            r.outcome = Outcome::Exact;
+        const size_t e = runs_.size() - 1;
+        if (e < 2 && r.hasAfterLast && hasPrevAfterLast_[e])
+            r.afterLastChanged = r.afterLast != prevAfterLast_[e];
+        phase_ = Phase::None;
+        eye_ = -1;
+    }
+
+    uint32_t expected_for(int e) const {
+        if (e < 0 || e > 1 || history_[e].empty())
+            return 0;
+        return *std::min_element(history_[e].begin(), history_[e].end());
+    }
+
+    static std::vector<uint32_t> groups_of(const FrameResult& r) {
+        std::vector<uint32_t> g(FrameResult::kEyes, 0);
+        for (uint32_t e = 0; e < r.kept(); ++e)
+            g[e] = r.run[e].groups;
+        return g;
     }
 
     uint32_t w_ = 0, h_ = 0;
+    // The frame.
     Phase phase_ = Phase::None;
     int eye_ = -1;
-    uint32_t eyes_ = 0, posts_ = 0;
-    std::string mismatch_;
-    bool anySpan_ = false;
+    uint32_t eyes_ = 0;
+    std::vector<EyeRun> runs_;
+    bool anySpan_ = false, broken_ = false, frameReady_ = false;
+    std::string brokenWhy_;
     BindKind current_ = BindKind::None;
-    Signature currentSig_;
-    const void* sceneTarget_ = nullptr;
-    uint64_t unlearnedSides_ = 0;
-    // Learning.
-    LearnedShape learned_, candidate_;
-    std::vector<LearnEye> learnEyes_;
-    uint32_t learnGood_ = 0, learnTried_ = 0, pendingSceneFormat_ = 0;
-    bool learnFailed_ = false;
-    std::string learnNote_;
+    bool lastDrawnScene_ = false, pendingResume_ = false, afterLastTaken_ = false;
+    // Across frames.
+    std::deque<uint32_t> history_[2];
+    Signature prevAfterLast_[2];
+    bool hasPrevAfterLast_[2] = {};
+    bool ready_ = false, hasPrev_ = false;
+    uint32_t prevEyes_ = 0, prevGroups_[FrameResult::kEyes] = {};
+    uint32_t wrongRun_ = 0, unsettled_ = 0;
+    FrameResult last_;
+    uint64_t framesEnded_ = 0, shapeChanges_ = 0;
+    bool shapeKnown_ = false;
+    uint32_t shapeEyes_ = 0, shapeGroups_[FrameResult::kEyes] = {};
 };
 
 // ---- The cut ----

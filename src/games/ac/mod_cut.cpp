@@ -16,8 +16,10 @@ namespace acmod {
 namespace {
 
 constexpr uint64_t kSummaryEvery = 600;
-constexpr uint32_t kOffAfterMismatches = 30;  // frames in a row that don't match: QVFR off for the launch
 constexpr uint64_t kCameraGiveUp = 300;
+constexpr uint32_t kOutcomeLines = 8;      // per kind (early, late, broken / other eyes, the post's first pass changed)
+constexpr size_t kNoTwinLines = 30;        // vertex shaders without a twin named, once per session
+constexpr uint32_t kCensusFrames = 3;      // the first frames cutting is allowed in are sampled, then one per summary
 constexpr size_t kCameraReadsMax = 8;
 
 template <class T> void release(T*& p) {
@@ -54,8 +56,8 @@ void Cut::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     context_ = context;
     context_->AddRef();
     context_->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&context1_));
-    // The render thread's frame state, fresh (no observer runs until the hooks go in). What was learned stays: the
-    // game's renderer is the same across OpenComposite's sessions (it's learned again if the image's size changes).
+    // The render thread's frame state, fresh (no observer runs until the hooks go in). The tracker's window stays: the
+    // game's renderer is the same across OpenComposite's sessions (it starts again if the image's size changes).
     current_ = UINT64_MAX;
     rects_ = false;
     cutFrame_ = uncutFrame_ = beforeUncut_ = false;
@@ -68,8 +70,11 @@ void Cut::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     sceneCopy_.frame = finalCopy_.frame = UINT64_MAX;
     onceSaid_ = cameraSaid_ = false;
     offAxisRead_[0] = offAxisRead_[1] = false;
-    withTwin_.clear();
-    withoutTwin_.clear();
+    shaders_.clear();
+    censusDraws_ = censusDrawsTwin_ = censusFrames_ = 0;
+    censusLastFrame_ = UINT64_MAX;
+    censusSaid_ = false;
+    boundKind_ = BindKind::None;
     summaryFrame_ = 0;
     summaryTime_ = std::chrono::steady_clock::now();
     extentKnown_.store(false);
@@ -132,8 +137,8 @@ void Cut::go_off(const std::string& why) {
 
 bool Cut::cutting() const {
     const int e = tracker_.eye();
-    return cutFrame_ && !off_.load(std::memory_order_relaxed) && tracker_.matches() && tracker_.phase() == Phase::Scene &&
-           rects_ && e >= 0 && e < 2;
+    return cutFrame_ && !off_.load(std::memory_order_relaxed) && !tracker_.broken() && tracker_.phase() == Phase::Scene &&
+           rects_ && e >= 0 && e < 2 && tracker_.expected(e) > 0;
 }
 
 Target Cut::describe(void* view, bool depth, uint32_t* colours) const {
@@ -177,6 +182,8 @@ Target Cut::describe(void* view, bool depth, uint32_t* colours) const {
     return t;
 }
 
+void Cut::sync(void* context) { tick(static_cast<ID3D11DeviceContext*>(context)); }
+
 void Cut::tick(ID3D11DeviceContext* context) {
     const uint64_t frame = frame_.load(std::memory_order_acquire);
     if (frame == current_)
@@ -201,9 +208,8 @@ void Cut::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
             go_off(printf_string("the core gave no eye rect in the %ux%u image (no room beside the eyes)", W, H));
     }
     tracker_.begin_frame();
-    const bool learned = tracker_.learned();
     cutFrame_ = uncutFrame_ = beforeUncut_ = false;
-    if (learned && !off_.load()) {
+    if (tracker_.ready() && !off_.load()) {
         const uint64_t n = applied_++;
         uncutFrame_ = uncut_frame(n, settings_.every);
         beforeUncut_ = settings_.cut && before_uncut(n, settings_.every);
@@ -222,31 +228,12 @@ void Cut::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
 }
 
 void Cut::finish_frame(ID3D11DeviceContext*) {
-    const bool wasLearned = tracker_.learned();
     tracker_.end_frame();
-    if (!wasLearned) {
-        if (tracker_.had_span())
-            ++counts_.framesLearning;
-        if (tracker_.learned() && !learnSaid_) {
-            learnSaid_ = true;
-            const LearnedShape& s = tracker_.shape();
-            std::string sides;
-            for (const Signature& g : s.sides)
-                sides += (sides.empty() ? "" : ", ") + signature_text(g);
-            log(printf_string("learned the frame's shape over %u frames of two eyes (uncut): each eye's post starts at its "
-                              "first %s pass after its last scene group%s; full-size side passes inside the scene: %s; "
-                              "cutting from the next frame",
-                              tracker_.learn_good(), signature_text(s.post).c_str(),
-                              s.resolves() ? " (the scene's own resolve)" : " (not the scene's format: no resolve of its own)",
-                              sides.empty() ? "none" : sides.c_str()));
-        } else if (tracker_.learn_failed()) {
-            go_off("the frame's shape wasn't learned (" + tracker_.learn_note() + ")");
-        }
-        if (!tracker_.had_span())
-            ++counts_.framesNoEyes;
-        return;
-    }
-    if (!tracker_.had_span()) {
+    lastFinished_ = current_;
+    lastWasCut_ = cutFrame_;
+    lastWasUncut_ = uncutFrame_;
+    const FrameResult& r = tracker_.last();
+    if (!r.hadSpan) {
         ++counts_.framesNoEyes;
         // Nothing drawn per eye this frame (a menu, a load): the images go out whole.
         const uint32_t W = offeredW_.load(), H = offeredH_.load();
@@ -256,23 +243,105 @@ void Cut::finish_frame(ID3D11DeviceContext*) {
         }
         return;
     }
-    if (!tracker_.matches()) {
-        ++counts_.framesMismatch;
-        lastMismatch_ = tracker_.mismatch();
-        if (counts_.framesMismatch <= 5)
-            log(printf_string("frame %llu doesn't match the learned shape (%s): cut no further, counted",
-                              static_cast<unsigned long long>(current_), lastMismatch_.c_str()));
-        if (++mismatchRun_ >= kOffAfterMismatches && !off_.load())
-            go_off(printf_string("%u frames in a row don't match the learned shape (the last: %s; single-pass stereo "
-                                 "draws both eyes in one span)",
-                                 mismatchRun_, lastMismatch_.c_str()));
-        return;
+    ++sceneFrames_;
+    if (!r.ready)
+        ++counts_.framesSettling;
+    // The shape: once, then when it changes, at most a line a second (the changes between counted).
+    const uint64_t changes = tracker_.shape_changes();
+    const auto now = std::chrono::steady_clock::now();
+    if (changes != shapeChangesSaid_ && (!shapeSaid_ || now - shapeSaidAt_ >= std::chrono::seconds(1))) {
+        const uint64_t n = changes - shapeChangesSaid_;
+        log(printf_string("shape: %s (frame %llu%s)", tracker_.shape_text().c_str(), static_cast<unsigned long long>(current_),
+                          shapeSaid_ ? printf_string("; %llu change%s since the last shape line", static_cast<unsigned long long>(n),
+                                                     n == 1 ? "" : "s")
+                                           .c_str()
+                                     : "; the first"));
+        shapeSaid_ = true;
+        shapeSaidAt_ = now;
+        shapeChangesSaid_ = changes;
     }
-    mismatchRun_ = 0;
+    for (uint32_t e = 0; e < r.kept(); ++e) {
+        const EyeRun& x = r.run[e];
+        counts_.resumes += x.resumes;
+        counts_.postStartChanged += x.afterLastChanged ? 1 : 0;
+        switch (x.outcome) {
+            case Outcome::Exact: ++counts_.eyesExact; break;
+            case Outcome::Early: ++counts_.eyesEarly; break;
+            case Outcome::Late: ++counts_.eyesLate; break;
+            default: ++counts_.eyesUnknown; break;
+        }
+    }
+    counts_.framesBroken += r.broken ? 1 : 0;
+    counts_.framesOtherEyes += r.eyes != 2 ? 1 : 0;
+    outcome_lines(r);
+    if (r.wrong) {
+        ++counts_.framesWrong;
+        lastWrong_ = r.broken ? r.brokenWhy
+                              : r.eyes != 2 ? printf_string("%u eye span%s", r.eyes, r.eyes == 1 ? "" : "s")
+                                            : printf_string("eyes %s/%s", outcome_name(r.run[0].outcome),
+                                                            outcome_name(r.run[1].outcome));
+    }
+    counts_.framesRuleWrong += r.ruleWrong ? 1 : 0;
+    if (tracker_.wrong_run() >= Tracker::kOffAfter && !off_.load())
+        go_off(printf_string("%u frames in a row of the same shape (%s) went wrong although the scene groups were as "
+                             "expected (the last: %s; one span a frame is single-pass stereo)",
+                             tracker_.wrong_run(), tracker_.shape_text().c_str(), lastWrong_.c_str()));
+    else if (tracker_.unsettled() >= Tracker::kSettleGiveUp && !off_.load())
+        go_off(printf_string("the frame's shape didn't settle in %u frames with eye spans (no two frames in a row of two "
+                             "eyes with the same scene groups; the last: %s)",
+                             tracker_.unsettled(), tracker_.shape_text().c_str()));
     if (uncutFrame_)
         ++counts_.framesUncut;
     else if (cutFrame_)
         ++counts_.framesCut;
+}
+
+namespace {
+
+// Whether a frame that went wrong counts toward the off switch, in words.
+std::string why_counted(const FrameResult& r) {
+    if (r.ruleWrong)
+        return "the shape held and G was its count: counted toward the off switch";
+    if (!r.sameShape)
+        return "a shape change: not counted";
+    return "the shape held but G (the window's smallest) wasn't its count: not counted";
+}
+
+}  // namespace
+
+// The eyes that went otherwise than expected, the first few of each kind (the summaries count them all).
+void Cut::outcome_lines(const FrameResult& r) {
+    const unsigned long long f = current_;
+    if (r.broken || r.eyes != 2) {
+        if (outcomeLines_[2]++ < kOutcomeLines)
+            log(printf_string("frame %llu: %s (%s; ready %d): %s", f,
+                              r.broken ? r.brokenWhy.c_str() : printf_string("%u eye spans", r.eyes).c_str(),
+                              tracker_.shape_text().c_str(), r.ready ? 1 : 0, why_counted(r).c_str()));
+        return;
+    }
+    for (uint32_t e = 0; e < r.kept(); ++e) {
+        const EyeRun& x = r.run[e];
+        if (x.outcome == Outcome::Early && outcomeLines_[0]++ < kOutcomeLines)
+            log(printf_string("frame %llu eye %u: early: %u scene groups, %u expected: the post declared after group %u (at "
+                              "a %s bind), the scene came back %u time%s and was cut again (the passes between drawn "
+                              "uncut); %s",
+                              f, e, x.groups, x.expected, x.declaredAfter,
+                              x.hasPostSig ? signature_text(x.postSig).c_str() : "?", x.resumes, x.resumes == 1 ? "" : "s",
+                              why_counted(r).c_str()));
+        if (x.outcome == Outcome::Late && outcomeLines_[1]++ < kOutcomeLines)
+            log(printf_string("frame %llu eye %u: late: %u scene groups, %u expected: %s; %s", f, e, x.groups, x.expected,
+                              x.endedInScene ? "the eye ended in its scene part (no post declared after its last group)"
+                                             : printf_string("the post declared at the eye-size 8-bit bind (%s) after "
+                                                             "group %u, the post's passes before it cut as side passes",
+                                                             x.hasPostSig ? signature_text(x.postSig).c_str() : "?",
+                                                             x.declaredAfter)
+                                                   .c_str(),
+                              why_counted(r).c_str()));
+        if (x.afterLastChanged && outcomeLines_[3]++ < kOutcomeLines)
+            log(printf_string("frame %llu eye %u: the pass after its last scene group is %s, not the frame before's (a "
+                              "cross-check only)",
+                              f, e, signature_text(x.afterLast).c_str()));
+    }
 }
 
 void Cut::summary(bool once) {
@@ -299,28 +368,43 @@ void Cut::summary(bool once) {
                                     host_->multi_view_shaders_backend
                                 ? host_->multi_view_shaders_backend()
                                 : SQVFR_MVS_BACKEND_NONE;
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     log(printf_string("summary frame %llu (session %u): %.1f fps over %llu frames; frames cut %llu, uncut for the A/B %llu, "
-                      "not matching %llu%s%s%s, without eye spans %llu, learning %llu; viewports cut %llu (whole image) + "
-                      "%llu (mip levels %s), scissors cut %llu + %llu; left as they were in the eyes' scene parts: "
-                      "viewports %s; scissors %s; rooms cleared %llu; full-size passes unlike the learned side passes %llu",
-                      static_cast<unsigned long long>(current_), sessions_, seconds > 0 ? frames / seconds : 0.0,
-                      static_cast<unsigned long long>(frames), static_cast<unsigned long long>(counts_.framesCut),
-                      static_cast<unsigned long long>(counts_.framesUncut),
-                      static_cast<unsigned long long>(counts_.framesMismatch), lastMismatch_.empty() ? "" : " (last: ",
-                      lastMismatch_.c_str(), lastMismatch_.empty() ? "" : ")",
-                      static_cast<unsigned long long>(counts_.framesNoEyes),
-                      static_cast<unsigned long long>(counts_.framesLearning), static_cast<unsigned long long>(counts_.vpFull),
-                      static_cast<unsigned long long>(counts_.vpMip), levels.empty() ? "none" : levels.c_str(),
-                      static_cast<unsigned long long>(counts_.scFull), static_cast<unsigned long long>(counts_.scMip),
-                      keptVp_.text().c_str(), keptSc_.text().c_str(), static_cast<unsigned long long>(counts_.roomClears),
-                      static_cast<unsigned long long>(tracker_.unlearned_sides())));
-    log(printf_string("summary frame %llu: vertex shaders seen in the eyes' scenes (sampled frames): %zu with a multi-view "
-                      "twin at slot 8, %zu without (the service's own log says why); backend %s; off-axis (+72) span 0 %s, "
-                      "span 1 %s; A/B pairs compared %u (their line after %u); QVFR %s",
-                      static_cast<unsigned long long>(current_), withTwin_.size(), withoutTwin_.size(), backend_name(backend),
-                      offAxisRead_[0] ? printf_string("%+.5f", offAxis_[0]).c_str() : "not read",
+                      "settling (not yet two agreeing frames) %llu, without eye spans %llu; shape %s",
+                      u(current_), sessions_, seconds > 0 ? frames / seconds : 0.0, u(frames), u(counts_.framesCut),
+                      u(counts_.framesUncut), u(counts_.framesSettling), u(counts_.framesNoEyes),
+                      tracker_.shape_text().c_str()));
+    log(printf_string("summary frame %llu: eyes exact %llu, early %llu (the scene came back %llu times), late %llu, unknown "
+                      "%llu; frames wrong %llu%s%s%s (of other eye counts %llu, broken %llu), of those with the rule wrong "
+                      "(the shape held, G right) %llu, the run now %u of %u; the post's first pass unlike the frame "
+                      "before's %llu; shape changes %llu",
+                      u(current_), u(counts_.eyesExact), u(counts_.eyesEarly), u(counts_.resumes), u(counts_.eyesLate),
+                      u(counts_.eyesUnknown), u(counts_.framesWrong), lastWrong_.empty() ? "" : " (last: ",
+                      lastWrong_.c_str(), lastWrong_.empty() ? "" : ")", u(counts_.framesOtherEyes),
+                      u(counts_.framesBroken), u(counts_.framesRuleWrong), tracker_.wrong_run(), Tracker::kOffAfter,
+                      u(counts_.postStartChanged), u(tracker_.shape_changes())));
+    log(printf_string("summary frame %llu: viewports cut %llu (whole image) + %llu (mip levels %s), scissors cut %llu + "
+                      "%llu; left as they were in the eyes' scene parts: viewports %s; scissors %s; rooms cleared %llu",
+                      u(current_), u(counts_.vpFull), u(counts_.vpMip), levels.empty() ? "none" : levels.c_str(),
+                      u(counts_.scFull), u(counts_.scMip), keptVp_.text().c_str(), keptSc_.text().c_str(),
+                      u(counts_.roomClears)));
+    size_t without = 0;
+    for (const auto& [vs, info] : shaders_) {
+        without += (backend == SQVFR_MVS_BACKEND_INSTANCED ? info.instTwin : info.nvTwin) ? 0 : 1;
+    }
+    log(printf_string("summary frame %llu: vertex shaders seen in the eyes' scene groups (%llu sampled frames): %zu, %zu "
+                      "with the %s twin (kMultiView%sTwin) at slot 8, %zu without; their scene draws %llu, %llu (%.1f%%) "
+                      "with it; backend %s; off-axis (+72) span 0 %s, span 1 %s; A/B pairs compared %u (their line after "
+                      "%u); QVFR %s",
+                      u(current_), u(censusFrames_), shaders_.size(), shaders_.size() - without,
+                      backend == SQVFR_MVS_BACKEND_INSTANCED ? "instancing" : "NVIDIA",
+                      backend == SQVFR_MVS_BACKEND_INSTANCED ? "Instanced" : "", without, u(censusDraws_),
+                      u(censusDrawsTwin_), censusDraws_ ? 100.0 * censusDrawsTwin_ / censusDraws_ : 0.0,
+                      backend_name(backend), offAxisRead_[0] ? printf_string("%+.5f", offAxis_[0]).c_str() : "not read",
                       offAxisRead_[1] ? printf_string("%+.5f", offAxis_[1]).c_str() : "not read", pairs_, settings_.samples,
                       off_.load() ? "off" : "on"));
+    if (!censusSaid_ && censusFrames_ >= kCensusFrames)
+        census_lines();
     summaryTime_ = now;
     summaryFrame_ = current_;
 }
@@ -345,26 +429,27 @@ void Cut::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     boundH_ = rtv0 ? colour.height : depth.height;
     drawnSinceBind_ = false;
     const BindKind kind = bind_kind(rtv0 != nullptr, colour, dsv != nullptr, depth, tracker_.width(), tracker_.height());
+    boundKind_ = kind;
     const Signature sig = {colour.format, colours, dsv != nullptr};
-    const bool post = tracker_.bind(kind, sig, colour.resource);
+    const BindEvent event = tracker_.bind(kind, sig);
     if (kind == BindKind::Scene && tracker_.phase() == Phase::Scene) {
         sceneResource_ = boundResource_;
         sceneFormat_ = colour.format;
         if (cutting() && !roomCleared_)
             clear_room(context, rtv0);
         roomCleared_ = true;
-        if (!onceSaid_ && tracker_.learned()) {
+        if (!onceSaid_ && tracker_.ready()) {
             onceSaid_ = true;
             summary(true);
         }
     }
-    if (post)
+    if (event == BindEvent::Post)
         post_started(context);
-    if (tracker_.phase() == Phase::Post && tracker_.eye() == 0 && kind == BindKind::FullFlat && is_8bit_colour(colour.format)) {
+    if (tracker_.phase() == Phase::Post && tracker_.eye() == 0 && kind == BindKind::Final8) {
         finalResource_ = boundResource_;
         finalFormat_ = colour.format;
     }
-    if (!tracker_.matches())
+    if (tracker_.broken())
         cutFrame_ = false;
     reapply(context);
 }
@@ -378,10 +463,26 @@ void Cut::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     const Phase phaseBefore = tracker_.phase();
     if (!tracker_.depth_clear(describe(dsv, true)))
         return;
-    if (before == 0 && phaseBefore == Phase::Post && tracker_.eye() == 1)
-        eye0_final_done(context);
+    // Eye 0 has just ended (its outcome known): its final copied or compared when it was exact; otherwise this frame
+    // takes no part in the A/B (its scene copy dropped; an uncut frame's scene compare, made at its post's start, void).
+    if (before == 0 && tracker_.eye() == 1) {
+        const EyeRun* r0 = tracker_.run(0);
+        if (r0 && r0->outcome == Outcome::Exact && phaseBefore == Phase::Post) {
+            eye0_final_done(context);
+        } else {
+            if (sceneCopy_.frame == current_)
+                sceneCopy_.frame = UINT64_MAX;
+            if (uncutFrame_ && !abVoidSaid_) {
+                abVoidSaid_ = true;
+                log(printf_string("frame %llu: eye 0 was %s (%u scene groups, %u expected): this uncut frame's \"compare ac "
+                                  "S1 scene\" line, if any, is void; no final compare (said once)",
+                                  static_cast<unsigned long long>(current_), r0 ? outcome_name(r0->outcome) : "?",
+                                  r0 ? r0->groups : 0, r0 ? r0->expected : 0));
+            }
+        }
+    }
     eye_started(context);
-    if (!tracker_.matches())
+    if (tracker_.broken())
         cutFrame_ = false;
     reapply(context);
 }
@@ -404,8 +505,9 @@ void Cut::on_draw(void* c) {
         firstSceneDraw_ = false;
         camera_copy(context);
     }
-    // A few frames' vertex shaders, then one frame every summary.
-    if (tracker_.learned() && (applied_ <= 3 || current_ % kSummaryEvery == kSummaryEvery - 2))
+    // The scene groups' vertex shaders: the first frames cutting is allowed in, then one frame every summary.
+    if (boundKind_ == BindKind::Scene &&
+        ((tracker_.ready() && applied_ <= kCensusFrames) || current_ % kSummaryEvery == kSummaryEvery - 2))
         twin_census(context);
 }
 
@@ -437,6 +539,10 @@ bool Cut::filter_viewports(uint32_t count, const void* in, void* out, bool count
     o->TopLeftY = static_cast<float>(r.y);
     o->Width = static_cast<float>(r.w);
     o->Height = static_cast<float>(r.h);
+    appliedVp_[0] = o->TopLeftX;
+    appliedVp_[1] = o->TopLeftY;
+    appliedVp_[2] = o->Width;
+    appliedVp_[3] = o->Height;
     eyeCut_[e] = true;
     if (countThem) {
         if (result == CutResult::Full) {
@@ -479,7 +585,7 @@ bool Cut::filter_scissors(uint32_t count, const void* in, void* out, bool countT
 bool Cut::on_viewports(void* c, uint32_t count, const void* in, void* out) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     tracker_.viewports_set(count);
-    if (!tracker_.matches())
+    if (tracker_.broken())
         cutFrame_ = false;
     gameVpCount_ = std::min(count, 16u);
     if (in && gameVpCount_)
@@ -547,6 +653,9 @@ void Cut::post_started(ID3D11DeviceContext*) {
     const int e = tracker_.eye();
     if (e < 0 || e > 1)
         return;
+    const EyeRun* run = tracker_.run(e);
+    if (run && run->declared > 1)
+        return;  // declared again after the scene came back: the first declaration's pass is the A/B's
     const uint32_t W = tracker_.width(), H = tracker_.height();
     extentW_[e].store(eyeCut_[e] ? static_cast<uint32_t>(eye_[e].w) : W);
     extentH_[e].store(eyeCut_[e] ? static_cast<uint32_t>(eye_[e].h) : H);
@@ -559,9 +668,17 @@ void Cut::post_started(ID3D11DeviceContext*) {
 // Eye 0's post's first pass is done (the next bind): the scene as resolved, copied on the cut frame before an uncut one
 // and compared on the uncut one.
 void Cut::after_post_start_pass(ID3D11DeviceContext* context) {
-    if (postStartPending_ != 0 || !tracker_.matches())
+    if (postStartPending_ != 0 || tracker_.broken())
         return;
-    const bool identified = tracker_.shape().resolves() && resolveFormat_ == sceneFormat_ && resolveResource_;
+    // Only where this frame's eye 0 declared its post where the frame before ended its scene (an early declaration
+    // would copy or compare a mid-scene state).
+    const EyeRun* run = tracker_.run(0);
+    const FrameResult& before = tracker_.last();
+    if (!run || run->declared != 1 || run->hardStop || !before.hadSpan || before.eyes != 2 ||
+        before.run[0].groups != run->declaredAfter)
+        return;
+    const bool identified = run->hasPostSig && run->postSig.format == sceneFormat_ && run->postSig.colours == 1 &&
+                            !run->postSig.depth && resolveFormat_ == sceneFormat_ && resolveResource_;
     ID3D11Resource* source = static_cast<ID3D11Resource*>(identified ? resolveResource_ : sceneResource_);
     if (!source)
         return;
@@ -584,7 +701,7 @@ void Cut::after_post_start_pass(ID3D11DeviceContext* context) {
 // Eye 0's final 8-bit target is done (eye 1 starts): copied on the cut frame before an uncut one, compared on the uncut
 // one; one A/B pair.
 void Cut::eye0_final_done(ID3D11DeviceContext* context) {
-    if (!finalResource_ || !tracker_.matches())
+    if (!finalResource_ || tracker_.broken())
         return;
     ID3D11Texture2D* texture = nullptr;
     if (FAILED(static_cast<ID3D11Resource*>(finalResource_)->QueryInterface(__uuidof(ID3D11Texture2D),
@@ -715,26 +832,159 @@ void Cut::read_cameras(ID3D11DeviceContext* context) {
     }
 }
 
-// The vertex shaders bound in the eyes' scene parts, with their twin (the multi-view shader service, at the slots this
-// mod chose) or without.
+// The vertex shaders bound in the eyes' scene groups: their twins (the multi-view shader service, at the slots this mod
+// chose; on NVIDIA's backend each shader carries both), the input layout bound with them, and the draws.
 void Cut::twin_census(ID3D11DeviceContext* context) {
+    if (censusLastFrame_ != current_) {
+        censusLastFrame_ = current_;
+        ++censusFrames_;
+    }
     ID3D11VertexShader* vs = nullptr;
     context->VSGetShader(&vs, nullptr, nullptr);
     if (!vs)
         return;
-    if (!withTwin_.count(vs) && !withoutTwin_.count(vs) && withTwin_.size() + withoutTwin_.size() < 4096) {
-        bool twin = false;
-        for (const GUID& g : {sqvfr::kMultiViewTwin, sqvfr::kMultiViewInstancedTwin}) {
+    auto it = shaders_.find(vs);
+    if (it == shaders_.end() && shaders_.size() < 4096) {
+        VsInfo info;
+        info.firstFrame = current_;
+        for (int k = 0; k < 2; ++k) {
             IUnknown* t = nullptr;
             UINT size = sizeof(t);
-            if (SUCCEEDED(vs->GetPrivateData(g, &size, &t)) && t) {
-                twin = true;
+            if (SUCCEEDED(vs->GetPrivateData(k == 0 ? sqvfr::kMultiViewTwin : sqvfr::kMultiViewInstancedTwin, &size, &t)) &&
+                t) {
+                (k == 0 ? info.nvTwin : info.instTwin) = true;
                 t->Release();
             }
         }
-        (twin ? withTwin_ : withoutTwin_).insert(vs);
+        it = shaders_.emplace(vs, info).first;
+    }
+    if (it != shaders_.end()) {
+        VsInfo& info = it->second;
+        if (info.layout < 1) {  // the input layout's mark (a layout the service saw made), once one is
+            ID3D11InputLayout* layout = nullptr;
+            context->IAGetInputLayout(&layout);
+            if (layout) {
+                UINT kind = 0, size = sizeof(kind);
+                info.layout = SUCCEEDED(layout->GetPrivateData(sqvfr::kMultiViewLayoutKind, &size, &kind)) ? 1 : 0;
+                layout->Release();
+            }
+        }
+        ++info.draws;
+        const int32_t backend = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_backend) + sizeof(void*) &&
+                                        host_->multi_view_shaders_backend
+                                    ? host_->multi_view_shaders_backend()
+                                    : SQVFR_MVS_BACKEND_NONE;
+        ++censusDraws_;
+        censusDrawsTwin_ += (backend == SQVFR_MVS_BACKEND_INSTANCED ? info.instTwin : info.nvTwin) ? 1 : 0;
     }
     vs->Release();
+}
+
+// Once per session, after the census's first frames: each vertex shader without the backend's twin, and why it may have
+// none. The service gives a shader no twin when it never saw it made (made before it hooked the device: its bytecode
+// can't be had afterwards) or when it refused it (the remap's slot in use, the conversion failed). The SDK names neither
+// on the shader object; the input layout bound with it says which device time it is from (the service marks every
+// layout it saw made), so a shader without a twin whose layout is marked is most likely a refusal.
+void Cut::census_lines() {
+    censusSaid_ = true;
+    const int32_t backend = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_backend) + sizeof(void*) &&
+                                    host_->multi_view_shaders_backend
+                                ? host_->multi_view_shaders_backend()
+                                : SQVFR_MVS_BACKEND_NONE;
+    const bool countable = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_count) + sizeof(void*) &&
+                           host_->multi_view_shaders_count;
+    const uint64_t late = countable ? host_->multi_view_shaders_count(SQVFR_MVS_COUNT_LAYOUTS_TO_CHECK) : 0;
+    std::vector<std::pair<const void*, VsInfo>> without;
+    uint64_t draws = 0, drawsBefore = 0, drawsMarked = 0, drawsNoLayout = 0;
+    size_t before = 0, marked = 0, noLayout = 0;
+    for (const auto& [vs, info] : shaders_) {
+        if (backend == SQVFR_MVS_BACKEND_INSTANCED ? info.instTwin : info.nvTwin)
+            continue;
+        without.emplace_back(vs, info);
+        draws += info.draws;
+        if (info.layout == 1) {
+            ++marked;
+            drawsMarked += info.draws;
+        } else if (info.layout == 0) {
+            ++before;
+            drawsBefore += info.draws;
+        } else {
+            ++noLayout;
+            drawsNoLayout += info.draws;
+        }
+    }
+    std::sort(without.begin(), without.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    log(printf_string("twins (session %u, %llu sampled frames): %zu of %zu vertex shaders in the eyes' scene groups have no "
+                      "%s twin, %llu of their %llu draws; by the input layout bound with them: made before the service "
+                      "hooked the device %zu (%llu draws), seen made %zu (%llu draws: most likely refused, e.g. \"the "
+                      "remap's constant buffer slot is in use\"), none bound %zu (%llu draws); the service says layouts "
+                      "made before its hook on this device: %s",
+                      sessions_, u(censusFrames_), without.size(), shaders_.size(),
+                      backend == SQVFR_MVS_BACKEND_INSTANCED ? "instancing" : "NVIDIA", u(draws), u(censusDraws_), before,
+                      u(drawsBefore), marked, u(drawsMarked), noLayout, u(drawsNoLayout),
+                      !countable ? "not asked (an older core)" : late ? "yes (it was hooked late)" : "no"));
+    for (size_t i = 0; i < without.size() && i < kNoTwinLines; ++i) {
+        const VsInfo& info = without[i].second;
+        log(printf_string("twins: no twin: vertex shader %p: %llu draws in the sampled frames (first seen frame %llu), its "
+                          "input layout %s%s",
+                          without[i].first, u(info.draws), u(info.firstFrame),
+                          info.layout == 1 ? "seen made by the service (the shader most likely refused)"
+                          : info.layout == 0 ? "made before the service hooked the device (so most likely the shader too)"
+                                             : "none (vertex-id draws)",
+                          info.instTwin != info.nvTwin ? printf_string(" (the %s twin it has)",
+                                                                       info.instTwin ? "instanced" : "NVIDIA")
+                                                             .c_str()
+                                                       : ""));
+    }
+    if (without.size() > kNoTwinLines)
+        log(printf_string("twins: %zu more without a twin not named", without.size() - kNoTwinLines));
+    log("twins: the shaders the service refused (its \"the remap's constant buffer slot is in use\" lines, named by its "
+        "own hash) can't be matched to these objects through the SDK: that needs the service to mark each vertex shader "
+        "it saw made (a private-data entry with its hash and its refusal, kMultiViewTwin's neighbour)");
+}
+
+// ---- The probe's view ----
+
+std::string Cut::pass_note() const {
+    const int e = tracker_.eye();
+    std::string note;
+    if (e < 0)
+        note = "[no eye]";
+    else if (tracker_.phase() == Phase::Post)
+        note = printf_string("[post eye %d]", e);
+    else if (boundKind_ == BindKind::Scene)
+        note = printf_string("[scene eye %d group %u]", e, tracker_.group());
+    else
+        note = printf_string("[side eye %d after group %u]", e, tracker_.group());
+    if (vpCut_)
+        note += printf_string(" [cut %.0f,%.0f %.0fx%.0f]", appliedVp_[0], appliedVp_[1], appliedVp_[2], appliedVp_[3]);
+    else
+        note += cutting() ? " [kept]" : cutFrame_ ? " [kept: not cutting here]" : " [kept: frame not cut]";
+    return note;
+}
+
+std::string Cut::frame_note(uint64_t frame) const {
+    if (frame != lastFinished_)
+        return printf_string("the cut's tracker: frame %llu not finished by it (its last: %llu)",
+                             static_cast<unsigned long long>(frame), static_cast<unsigned long long>(lastFinished_));
+    const FrameResult& r = tracker_.last();
+    if (!r.hadSpan)
+        return "the cut's tracker saw no eye span";
+    std::string eyes;
+    for (uint32_t e = 0; e < r.kept(); ++e) {
+        const EyeRun& x = r.run[e];
+        eyes += printf_string("%seye %u %s: %u scene groups, %u expected, post declared %u time%s (first after group %u, "
+                              "at %s), the scene came back %u time%s%s; the pass after its last group %s",
+                              e ? "; " : "", e, outcome_name(x.outcome), x.groups, x.expected, x.declared,
+                              x.declared == 1 ? "" : "s", x.declaredAfter,
+                              x.hasPostSig ? signature_text(x.postSig).c_str() : "-", x.resumes, x.resumes == 1 ? "" : "s",
+                              x.hardStop ? ", by the hard stop (the eye-size 8-bit bind)" : "",
+                              x.hasAfterLast ? signature_text(x.afterLast).c_str() : "none");
+    }
+    return printf_string("the cut's tracker: %s; the frame %s; %s", tracker_.shape_text().c_str(),
+                         lastWasCut_ ? "cut" : lastWasUncut_ ? "uncut (the A/B's)" : r.ready ? "not cut" : "settling (not cut)",
+                         eyes.c_str());
 }
 
 }  // namespace acmod

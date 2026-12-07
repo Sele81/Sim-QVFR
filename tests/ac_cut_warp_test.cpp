@@ -1,13 +1,16 @@
 // Assetto Corsa's mod (sim-qvfr-ac.dll, built with the SDK alone) on a WARP device through the core's real hooks: a
-// synthetic frame of the game's shape (per eye: the eye-size MSAA depth clear, a scene group, a depth-only pass, a full-size
-// R11G11B10F side pass, a downsample chain, an R32F side pass, the scene again, then the post: the resolve, an R32F pass,
-// the final 8-bit target) drawn into the wider image the layer offers. Checked: OpenComposite's session restarts (three,
-// no double install, the multi-view service once); the shape learned from the first frames, uncut; cut frames draw the
+// synthetic frame of the game's shape when driving (per eye: the eye-size MSAA depth clear, a scene group, a depth-only
+// pass, a full-size R11G11B10F side pass, a downsample chain, an R32F side pass, the scene again, then three times a
+// mid-scene full-size R16G16B16A16F x1 copy of the scene into the post's own resolve target and the scene again: 5 groups;
+// then the post: the resolve, an R32F pass, the final 8-bit target) drawn into the wider image the layer offers, and a
+// shape switch to 3 groups and back. Checked: OpenComposite's session restarts (three, no double install, the multi-view
+// service once); the shape from the first two frames, uncut; cut frames draw the
 // scene pattern into the eye's corner at its scale (and the downsample chain's levels into their share of it), the room
 // black; every 4th frame uncut, the whole image; qvfr_eye_extent following the frame in the final, and the layer's
 // separate-views submit (views4_submit) taking exactly that part of each eye's image; the compare lines of the A/B
 // (brightness 1 on identical content, 1.25 when the cut frames' scene is drawn at 0.8), and its pairs' line; which span is
-// which eye from cbCamera; the vertex shaders' twins at slot 8 counted.
+// which eye from cbCamera; the vertex shaders' twins at slot 8 counted; the switch 5 -> 3 (late: the hard stop at the final)
+// and 3 -> 5 (early: the scene back after the mid-scene copy, cut again) still drawing each eye in its corner, QVFR on.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -129,8 +132,8 @@ struct Game {
         c->PSSetShader(ps, nullptr, 0);
         c->Draw(3, 0);
     }
-    // One frame of the game's shape: two eyes, `brightness` the scene's.
-    void frame(float brightness) {
+    // One frame of the game's shape: two eyes of `groups` scene groups (2 or more), `brightness` the scene's.
+    void frame(float brightness, int groups = 5) {
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->VSSetShader(vs.Get(), nullptr, 0);
         ID3D11Buffer* b[] = {look.Get()};
@@ -166,13 +169,26 @@ struct Game {
             bind(sceneRtv.Get(), dsv.Get());
             viewport(W, H);
             draw(scenePs.Get());
+            ID3D11ShaderResourceView* none[2] = {};
+            for (int g = 3; g <= groups; ++g) {
+                // The mid-scene copy: the scene resolved into the post's own resolve target (the post's first pass's
+                // signature), then the scene again.
+                bind(resolveRtv.Get(), nullptr);
+                viewport(W, H);
+                ID3D11ShaderResourceView* m[] = {sceneSrv.Get()};
+                c->PSSetShaderResources(0, 1, m);
+                draw(resolvePs.Get());
+                c->PSSetShaderResources(0, 2, none);
+                bind(sceneRtv.Get(), dsv.Get());
+                viewport(W, H);
+                draw(scenePs.Get());
+            }
             // The post.
             bind(resolveRtv.Get(), nullptr);
             viewport(W, H);
             ID3D11ShaderResourceView* s[] = {sceneSrv.Get()};
             c->PSSetShaderResources(0, 1, s);
             draw(resolvePs.Get());
-            ID3D11ShaderResourceView* none[2] = {};
             c->PSSetShaderResources(0, 2, none);
             bind(r32Rtv.Get(), nullptr);
             draw(flatPs.Get());
@@ -282,6 +298,7 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_cut_every", L"4", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_cut_samples", L"2", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a driving frame described, mid-cut
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
 
@@ -349,7 +366,7 @@ int SIM_QVFR_TEST_MAIN() {
         a->frame_end();
         uint32_t ew[2] = {}, eh[2] = {};
         const bool extent = a->qvfr_eye_extent(ew, eh);
-        if (learnedAt < 0 && log_text().find("ac mvr: learned the frame's shape", logStart) != std::string::npos)
+        if (learnedAt < 0 && log_text().find("ac mvr: shape: eyes 2, scene groups 5/5", logStart) != std::string::npos)
             learnedAt = f;
         if (!extent)
             continue;
@@ -378,9 +395,10 @@ int SIM_QVFR_TEST_MAIN() {
             wholeOk = wholeOk && red_at(px, fw, rw + 20, 10) > 0 && red_at(px, fw, W - 2, H - 2) > 0;
         }
     }
-    std::snprintf(what, sizeof(what), "learned after the first frames, uncut (frame %d); then %d cut frames, %d uncut",
+    std::snprintf(what, sizeof(what), "the shape said after the first frame, cut from the third (frame %d); then %d cut "
+                                      "frames, %d uncut",
                   learnedAt, cutSeen, uncutSeen);
-    check(learnedAt >= 2 && learnedAt <= 4 && cutSeen >= 18 && uncutSeen >= 5, what);
+    check(learnedAt >= 1 && learnedAt <= 2 && cutSeen >= 20 && uncutSeen >= 5, what);
     check(extentOk, "qvfr_eye_extent: the eye's rect after a cut frame, the whole image after an uncut one");
     check(submitOk, "the layer's separate-views submit hands the runtime exactly that part of each eye's image");
     check(cornerOk && roomOk, "cut frames: the scene in the eye's corner, the room black (cleared at each eye's start)");
@@ -397,6 +415,32 @@ int SIM_QVFR_TEST_MAIN() {
         g.frame(1.0f);
         a->frame_end();
     }
+    // Phase 3: the shape switches to 3 groups (as right after loading) and back to 5, a second after the first shape line
+    // (shape lines: at most one a second). Each frame still each eye in its corner (or the whole image, uncut), QVFR on.
+    Sleep(1100);
+    bool switchOk = true;
+    int switchCut = 0;
+    for (int f = 0; f < 14; ++f) {
+        g.frame(1.0f, f < 6 ? 3 : 5);
+        a->frame_end();
+        uint32_t ew[2] = {}, eh[2] = {};
+        if (!a->qvfr_eye_extent(ew, eh)) {
+            switchOk = false;
+            continue;
+        }
+        const bool cut = ew[0] == rw && eh[0] == rh && ew[1] == rw && eh[1] == rh;
+        switchOk = switchOk && (cut || (ew[0] == W && eh[0] == H));
+        if (cut) {
+            ++switchCut;
+            const std::vector<uint8_t> px = g.read(g.finalTex[0].Get(), fw, fh);
+            // (The 5 -> 3 frame, f 0, is late: its post's resolve was cut too, so its final's room holds what that
+            // target held before; its corner is right.)
+            switchOk = switchOk && red_at(px, fw, rw / 2, rh / 2) > 60 &&
+                       (f == 0 || (red_at(px, fw, rw + 20, 10) == 0 && red_at(px, fw, 10, rh + 20) == 0));
+        }
+    }
+    std::snprintf(what, sizeof(what), "the switch 5 -> 3 -> 5: %d cut frames, each eye in its corner, the room black", switchCut);
+    check(switchOk && switchCut >= 9, what);
     a->session_destroyed();
     check(host.d3d11_hooks_installed() == 0, "the session's end: the hooks out");
 
@@ -427,8 +471,26 @@ int SIM_QVFR_TEST_MAIN() {
     check(has("ac mvr: multi-view shader service installed (twins at vertex slot 8, pixel slot 9)") &&
               log.find("multi-view shader service installed") == log.rfind("multi-view shader service installed"),
           "the multi-view shader service installed once, its twins at slots 8 and 9");
-    check(has("with a multi-view twin at slot 8") && !has(" 0 with a multi-view twin"),
-          "the eyes' vertex shaders counted with their twins");
+    check(has("vertex shaders seen in the eyes' scene groups") && has(": 1, 1 with the ") && has("at slot 8, 0 without") &&
+              has("twins (session 3, ") && has(": 0 of 1 vertex shaders in the eyes' scene groups have no"),
+          "the eyes' vertex shaders counted with their twins (the census line, none without)");
+    // The probe's described frame (ac_probe_at=20) alongside the cut, its passes marked with the cut's decisions.
+    const size_t described = log.find("described (scene frame 20, ac_probe_at)");
+    const std::string d = described == std::string::npos ? std::string() : log.substr(described, 40000);
+    check(described != std::string::npos && d.find("[eye A scene] [scene eye 0 group 1] [cut 0,0 199x159]") != std::string::npos &&
+              d.find("[scene eye 0 group 5] [cut 0,0 199x159]") != std::string::npos &&
+              d.find("[side eye 0 after group 3] [cut 0,0 199x159]") != std::string::npos &&
+              d.find("[post eye 0] [kept: not cutting here]") != std::string::npos &&
+              d.find(", reads t0 R16G16B16A16_FLOAT x4") != std::string::npos &&
+              d.find("the cut's tracker: eyes 2, scene groups 5/5, post after group 5/5; the frame cut; eye 0 exact") !=
+                  std::string::npos,
+          "ac_probe_at: the driving frame described beside the cut (each pass: what it reads, the cut's decision), the "
+          "cut's eyes for it");
+    check(has("ac mvr: shape: eyes 2, scene groups 3/3, post after group 3/3") &&
+              has("eye 0: late: 3 scene groups, 5 expected: the post declared at the eye-size 8-bit bind") &&
+              has("eye 0: early: 5 scene groups, 3 expected: the post declared after group 3") &&
+              !has("off for the rest of the launch"),
+          "the switch: its shape line, 5 -> 3 late (the hard stop), 3 -> 5 early (the scene back, cut again), QVFR on");
     check(has("which span is which eye: cbCamera's off-axis term (+72) is +0.25000 in span 0 and -0.25000 in span 1"),
           "which span is which eye, from cbCamera's off-axis term");
     check(has("ac: session 1: observing") && has("ac: session 3: observing") && has("session 3 ended: the cut's objects let go") &&

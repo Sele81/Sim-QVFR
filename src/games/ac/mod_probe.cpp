@@ -7,6 +7,7 @@
 
 #include <d3d11.h>
 
+#include "mod_cut.h"
 #include "mod_multi_view.hpp"
 
 #include <algorithm>
@@ -49,7 +50,13 @@ void Probe::log(const std::string& line) const {
         host_->log(SQVFR_LOG_INFO, ("ac probe: " + line).c_str());
 }
 
-void Probe::configure(const ProbeSettings& settings) { settings_ = settings; }
+void Probe::configure(const ProbeSettings& settings) {
+    settings_ = settings;
+    if (!atConfigured_) {  // the launch's list, once: scene frames are counted across sessions
+        atConfigured_ = true;
+        atPending_ = settings.at;
+    }
+}
 
 void Probe::offered(uint32_t width, uint32_t height) {
     const uint32_t oldW = offeredW_.exchange(width), oldH = offeredH_.exchange(height);
@@ -59,7 +66,7 @@ void Probe::offered(uint32_t width, uint32_t height) {
 
 bool Probe::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     ++sessions_;
-    if (!settings_.on)
+    if (!settings_.on && atPending_.empty())
         return false;
     if (done_.load()) {
         log(printf_string("session %u: nothing left to observe (the probe has finished)", sessions_));
@@ -80,10 +87,20 @@ bool Probe::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     vsSlot13_ = nullptr;
     camera_ = nullptr;
     summaryTime_ = {};
-    const uint32_t left = settings_.frames - std::min(described_, settings_.frames);
-    log(printf_string("session %u: observing the game's immediate context (offered %ux%u; %u frame%s to describe, then a "
-                      "summary every %u frames)",
-                      sessions_, offeredW_.load(), offeredH_.load(), left, left == 1 ? "" : "s", settings_.every));
+    const uint32_t left = settings_.on ? settings_.frames - std::min(described_, settings_.frames) : 0;
+    std::string at;
+    for (uint64_t n : atPending_)
+        at += printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
+    log(printf_string("session %u: observing the game's immediate context (offered %ux%u; %s; ac_probe_at: scene frame%s %s "
+                      "to describe, %llu scene frames so far)",
+                      sessions_, offeredW_.load(), offeredH_.load(),
+                      settings_.on ? printf_string("ac_probe on: %u first frame%s to describe, then a summary every %u "
+                                                   "frames",
+                                                   left, left == 1 ? "" : "s", settings_.every)
+                                         .c_str()
+                                   : "ac_probe off",
+                      atPending_.size() == 1 ? "" : "s", at.empty() ? "none" : at.c_str(),
+                      static_cast<unsigned long long>(sceneFrames_)));
     return true;
 }
 
@@ -147,12 +164,18 @@ void Probe::tick(void* context) {
 void Probe::begin_frame(uint64_t frame) {
     current_ = frame;
     mode_ = Mode::Idle;
+    eyeClearThisFrame_ = false;
     if (done_.load(std::memory_order_relaxed))
         return;
     const bool nth = settings_.every && frame % settings_.every == 0;
-    if (described_ < settings_.frames && (!quiet_ || nth))
+    sampleToo_ = false;
+    if (!atPending_.empty() && sceneFrames_ + 1 >= atPending_.front()) {
+        mode_ = Mode::DescribeAt;  // (kept until a frame with eyes is described; ac_probe's summary too when it's due)
+        sampleToo_ = settings_.on && described_ >= settings_.frames && nth;
+    }
+    else if (settings_.on && described_ < settings_.frames && (!quiet_ || nth))
         mode_ = Mode::Describe;
-    else if (described_ >= settings_.frames && nth)
+    else if (settings_.on && described_ >= settings_.frames && nth)
         mode_ = Mode::Sample;
     if (mode_ == Mode::Idle)
         return;
@@ -167,9 +190,25 @@ void Probe::begin_frame(uint64_t frame) {
 void Probe::finish_frame() {
     const Mode mode = mode_;
     mode_ = Mode::Idle;
-    if (mode == Mode::Idle)
+    if (eyeClearThisFrame_)
+        ++sceneFrames_;
+    eyeClearThisFrame_ = false;
+    if (mode == Mode::Idle) {
+        if (!settings_.on && atPending_.empty() && !copies_pending())
+            done_.store(true);
         return;
+    }
     outline_.finish();
+    if (mode == Mode::DescribeAt) {
+        if (sampleToo_)
+            summarize_finished_frame();
+        if (!outline_.eyes().empty()) {
+            describe_finished_frame(true);
+            while (!atPending_.empty() && atPending_.front() <= sceneFrames_)
+                atPending_.erase(atPending_.begin());
+        }
+        return;
+    }
     if (mode == Mode::Sample) {
         summarize_finished_frame();
     } else if (outline_.draw_count() != 0) {
@@ -194,7 +233,7 @@ void Probe::finish_frame() {
                                   static_cast<unsigned long long>(current_)));
             quiet_ = false;
             framesWithoutEye_ = 0;
-            describe_finished_frame();
+            describe_finished_frame(false);
             if (++described_ == settings_.frames) {
                 uint16_t vsNever = 0, psNever = 0;
                 for (int i = 0; i < kSlots; ++i) {
@@ -213,7 +252,7 @@ void Probe::finish_frame() {
             }
         }
     }
-    if (described_ >= settings_.frames && !settings_.every && !copies_pending())
+    if (described_ >= settings_.frames && !settings_.every && atPending_.empty() && !copies_pending())
         done_.store(true);
 }
 
@@ -245,13 +284,17 @@ void Probe::summarize_finished_frame() {
                       static_cast<unsigned long long>(slot13Binds_), rate.c_str()));
 }
 
-void Probe::describe_finished_frame() {
+void Probe::describe_finished_frame(bool at) {
     const unsigned long long f = current_;
     const std::vector<Eye>& eyes = outline_.eyes();
-    log(printf_string("frame %llu described (%u of %u): %u passes, %u draws, %zu eye%s by the %s (%s), offered %ux%u", f,
-                      described_ + 1, settings_.frames, outline_.pass_count(), outline_.draw_count(), eyes.size(),
-                      eyes.size() == 1 ? "" : "s", rule_name(outline_.rule()), outline_.rule_counts().c_str(),
-                      offeredW_.load(), offeredH_.load()));
+    log(printf_string("frame %llu described (%s): %u passes, %u draws, %zu eye%s by the %s (%s), offered %ux%u%s", f,
+                      at ? printf_string("scene frame %llu, ac_probe_at", static_cast<unsigned long long>(sceneFrames_)).c_str()
+                         : printf_string("%u of %u", described_ + 1, settings_.frames).c_str(),
+                      outline_.pass_count(), outline_.draw_count(), eyes.size(), eyes.size() == 1 ? "" : "s",
+                      rule_name(outline_.rule()), outline_.rule_counts().c_str(), offeredW_.load(), offeredH_.load(),
+                      at ? "; each pass: what its pixel shader reads at the eye's size, then the cut's decision ([scene eye "
+                           "N group k], [side eye N after group k], [post eye N], [no eye]; [cut x,y wxh] or [kept])"
+                         : ""));
     // The outline: the passes, with the eye-size MSAA clears between them where they came.
     const std::vector<Clear>& clears = outline_.clears();
     size_t c = 0;
@@ -321,6 +364,8 @@ void Probe::describe_finished_frame() {
                 : printf_string("frame %llu: no cbCamera recognised (no 320-byte constant buffer at VS slot 0 at an eye's "
                                 "first scene draw)",
                                 f));
+    if (at)
+        log(printf_string("frame %llu: ", f) + (cut_ ? cut_->frame_note(current_) : std::string("no cut this session")));
     if (eyes.size() >= 2) {
         FrameEyes fe;
         fe.frame = current_;
@@ -391,9 +436,16 @@ void Probe::on_targets(void* context, uint32_t count, void* const* rtvs, void* d
 
 void Probe::on_clear(void* context, void* view, bool depth) {
     tick(context);
-    if (mode_ == Mode::Idle || !view)
+    if (!view || done_.load(std::memory_order_relaxed))
         return;
-    outline_.clear(depth, describe_view(view, depth));
+    if (mode_ == Mode::Idle && !(depth && !atPending_.empty()))
+        return;
+    const Target t = describe_view(view, depth);
+    if (depth && t.samples > 1 && is_eye_size(t, offeredW_.load(std::memory_order_relaxed),
+                                                 offeredH_.load(std::memory_order_relaxed)))
+        eyeClearThisFrame_ = true;
+    if (mode_ != Mode::Idle)
+        outline_.clear(depth, t);
 }
 
 void Probe::on_draw(void* context, const SqvfrDrawCall* call) {
@@ -405,13 +457,17 @@ void Probe::on_draw(void* context, const SqvfrDrawCall* call) {
     if (!pass)
         return;
     auto* c = static_cast<ID3D11DeviceContext*>(context);
-    const bool describe = mode_ == Mode::Describe;
+    const bool describe = mode_ == Mode::Describe || mode_ == Mode::DescribeAt;
     if (describe && opened) {
         UINT n = 1;
         D3D11_VIEWPORT v = {};
         c->RSGetViewports(&n, &v);
         if (n >= 1)
             pass->viewport = {true, v.TopLeftX, v.TopLeftY, v.Width, v.Height};
+        if (mode_ == Mode::DescribeAt) {
+            pass_reads(c, *pass);
+            pass->note = cut_ ? cut_->pass_note() : std::string("[no cut]");
+        }
     }
     if (!pass->scene)
         return;
@@ -423,6 +479,48 @@ void Probe::on_draw(void* context, const SqvfrDrawCall* call) {
     }
     if (describe)
         scene_draw(c, *pass);
+}
+
+// The eye-size textures the pass's pixel shader has bound at its first draw (slots 0-15), "t0 R16G16B16A16_FLOAT x4":
+// whether the post's first pass and the mid-scene full-size passes read the MSAA scene colour or depth.
+void Probe::pass_reads(ID3D11DeviceContext* c, Pass& pass) {
+    const uint32_t W = offeredW_.load(std::memory_order_relaxed), H = offeredH_.load(std::memory_order_relaxed);
+    ID3D11ShaderResourceView* srvs[16] = {};
+    c->PSGetShaderResources(0, 16, srvs);
+    uint32_t others = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (!srvs[i])
+            continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC d = {};
+        srvs[i]->GetDesc(&d);
+        ID3D11Resource* resource = nullptr;
+        srvs[i]->GetResource(&resource);
+        ID3D11Texture2D* texture = nullptr;
+        bool eyeSize = false;
+        uint32_t samples = 0;
+        if (resource && SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture))) &&
+            texture) {
+            D3D11_TEXTURE2D_DESC td = {};
+            texture->GetDesc(&td);
+            eyeSize = td.Width == W && td.Height == H;
+            samples = td.SampleDesc.Count;
+            texture->Release();
+        }
+        if (resource)
+            resource->Release();
+        srvs[i]->Release();
+        if (!eyeSize) {
+            ++others;
+            continue;
+        }
+        if (pass.reads.size() < 300)
+            pass.reads += printf_string("%st%d %s x%u", pass.reads.empty() ? "" : " ", i, format_name(d.Format).c_str(),
+                                        samples);
+    }
+    if (others)
+        pass.reads += printf_string("%s(+%u of other sizes)", pass.reads.empty() ? "" : " ", others);
+    if (pass.reads.empty())
+        pass.reads = "nothing";
 }
 
 // A scene group's draw in a described frame: what's bound that the observers don't say.

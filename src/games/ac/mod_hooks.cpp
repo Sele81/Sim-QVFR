@@ -49,6 +49,11 @@ void t_draw(void* c, int32_t, uint32_t, uint32_t) {
 void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
     to_probe("draw", [&](Probe& p) { p.on_draw(c, call); });
 }
+// The probe reads the cut's decisions (its pass notes, its frame's eyes): the cut's frame moves on first, at any call.
+void cut_first(void* c) {
+    if (g_probe.load(std::memory_order_acquire))
+        to_cut("sync", [&](Cut& x) { x.sync(c); });
+}
 int32_t t_viewports(void* c, uint32_t count, const void* in, void* out) {
     bool changed = false;
     to_cut("viewports", [&](Cut& x) { changed = x.on_viewports(c, count, in, out); });
@@ -60,20 +65,26 @@ int32_t t_scissors(void* c, uint32_t count, const void* in, void* out) {
     return changed ? 1 : 0;
 }
 void t_unmap(void* c, void* resource, uint32_t) {
+    cut_first(c);
     to_probe("unmap", [&](Probe& p) { p.on_unmap(c, resource); });
 }
 void t_update(void* c, void* resource, uint32_t, const void*, const void*, uint32_t, uint32_t) {
+    cut_first(c);
     to_probe("update", [&](Probe& p) { p.on_update(c, resource); });
 }
 void t_resolve(void* c, void*, uint32_t, void* src, uint32_t, uint32_t) {
+    cut_first(c);
     to_probe("resolve", [&](Probe& p) { p.on_resolve(c, src); });
 }
 void t_bind(void* c, int32_t entry, uint32_t start, uint32_t count, void* const* items, const uint32_t*, const uint32_t*) {
     if (entry == SQVFR_D3D11_CLEAR_STATE)
         to_cut("bind", [&](Cut& x) { x.on_clear_state(c); });
+    else
+        cut_first(c);
     to_probe("bind", [&](Probe& p) { p.on_bind(c, entry, start, count, items); });
 }
 void t_clear_target(void* c, void* rtv, const float*) {
+    cut_first(c);
     to_probe("clear_target", [&](Probe& p) { p.on_clear(c, rtv, false); });
 }
 void t_clear_depth(void* c, void* dsv, uint32_t flags, float, uint32_t) {

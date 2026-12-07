@@ -1,10 +1,12 @@
-// Assetto Corsa's mod, the cut's pure parts (src/games/ac/mod_cut_logic.h): the live eye tracker learning the frame's side
-// passes and then telling each eye's scene part from its post on a frame shaped as the live game's (session-20261206-115644:
-// the depth-only pass, R11G11B10F and R32F side passes, the downsample chain, the scene's return, the resolve that starts
-// the post), the frames that don't match (the scene after the post, a third eye, single-span stereo), the cut's maths
+// Assetto Corsa's mod, the cut's pure parts (src/games/ac/mod_cut_logic.h): the live eye tracker v2 (the shape from the
+// frames before) on frames shaped as the live game's (session-20261206-115644: the depth-only pass, R11G11B10F and R32F
+// side passes, the downsample chain, the scene's returns; and as session-20261206-174013 showed, 5 groups when driving
+// with a mid-scene R16G16B16A16F x1 pass like the post's first): steady 3 and 5 groups, the switches 3 -> 5 and 5 -> 3,
+// an eye a group short, three spans, one span, two viewports, the off switch's run; the cut's maths
 // (whole-image and mip-level viewports, what is kept), the eyes' rects for a few image sizes as the layer lays them out,
 // the A/B schedule, which span is which eye, the settings. With AC_PROBE_LOG set to a probe log, its described frames are
 // replayed through the tracker and each eye's post start printed (a local check, not part of the suite's verdict).
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,28 +70,37 @@ struct Frame {
     }
 };
 
-// The live game's frame at the image size W x H: the frame's head (shadows, cube maps: other sizes), two eyes, the
-// mirror's tail. `secondScene`: frames 3-4's extra scene return after an R32F side pass.
-Frame live_frame(uint32_t W, uint32_t H, bool secondScene = true) {
+// The live game's frame at the image size W x H: the frame's head (shadows, cube maps: other sizes), two eyes with `ga`
+// and `gb` scene groups (3: as right after loading; 5: as when driving, the 4th after a mid-scene full-size
+// R16G16B16A16_FLOAT x1 pass, the same signature as the post's first), the mirror's tail. `final8`: the post has its
+// eye-size 8-bit passes (the hard stop).
+Frame live_frame(uint32_t W, uint32_t H, uint32_t ga = 3, uint32_t gb = 3, bool final8 = true) {
     Frame f;
     const Target scene = tex(W, H, kR16, 4, 1), depth = tex(W, H, kD32, 4, 2);
     f.pass(tex(3840, 2160, kRGBA8, 1, 3));
     f.depth_only(tex(4096, 4096, kD32, 1, 4));
     f.pass(tex(512, 512, kR16, 1, 5), &depth);  // (another size: not a scene group)
     for (int eye = 0; eye < 2; ++eye) {
+        const uint32_t groups = eye == 0 ? ga : gb;
         f.clear(depth);
-        f.pass(scene, &depth);
+        f.pass(scene, &depth);  // group 1
         f.depth_only(depth);
         f.pass(tex(W, H, kR11, 1, 10));
         for (uint32_t k = 1, w = W / 2, h = H / 2; w >= 1 && h >= 1 && k < 12; ++k, w /= 2, h /= 2)
             f.pass(tex(w, h, kR11, 1, 20 + static_cast<int>(k)));
-        if (secondScene) {
+        if (groups >= 2) {
             f.pass(tex(W, H, kR32, 1, 11));
-            f.pass(scene, &depth);
+            f.pass(scene, &depth);  // group 2
+        }
+        if (groups >= 3) {
             f.pass(tex(W * 7 / 10, H * 7 / 10, kR32, 1, 12));
             f.pass(tex(32, 32, kR16, 1, 13));
+            f.pass(scene, &depth);  // group 3
         }
-        f.pass(scene, &depth);
+        for (uint32_t g = 4; g <= groups; ++g) {
+            f.pass(tex(W, H, kR16, 1, 40));  // the mid-scene copy: the post's first pass's signature (and target)
+            f.pass(scene, &depth);           // group g
+        }
         // The post: the game's resolve, then ~a dozen passes at the full, half and smaller sizes, ending 8-bit.
         f.pass(tex(W, H, kR16, 1, 40));
         f.pass(tex(W, H, kR32, 1, 41));
@@ -97,23 +108,23 @@ Frame live_frame(uint32_t W, uint32_t H, bool secondScene = true) {
         f.pass(tex((W + 1) / 2, (H + 1) / 2, kR16, 1, 43));
         f.pass(tex((W + 1) / 2, (H + 1) / 2, kR11, 1, 44));
         f.pass(tex(128, 103, kRGBA8, 1, 45));
-        f.pass(tex(W, H, kRGBA8, 1, 46));
+        f.pass(tex(W, H, final8 ? kRGBA8 : kR11, 1, 46));
         f.pass(tex(W, H, kR16, 1, 47));
-        f.pass(tex(W, H, kRGBA8, 1, 48 + eye));
+        f.pass(tex(W, H, final8 ? kRGBA8 : kR16, 1, 48 + eye));
     }
     f.pass(tex(3840, 2160, kRGBA8, 1, 3));
     return f;
 }
 
-struct Outcome {
-    std::vector<int> postAt;  // the item index where each eye's post started
-    bool matches = true;
-    std::string mismatch;
-    uint32_t sceneItems = 0;  // items seen in a scene part
+struct Run {
+    std::vector<int> postAt;    // the item indices where a post was declared
+    std::vector<int> resumeAt;  // where the scene came back after one
+    std::vector<int> cutItems;  // items bound in a scene part (what the cut would cut)
+    FrameResult r;
 };
 
-Outcome run(Tracker& t, const Frame& f, uint32_t viewportsPerScenePass = 1) {
-    Outcome o;
+Run run(Tracker& t, const Frame& f, uint32_t viewportsPerScenePass = 1) {
+    Run o;
     t.begin_frame();
     for (size_t i = 0; i < f.items.size(); ++i) {
         const PassSpec& p = f.items[i].second;
@@ -123,18 +134,43 @@ Outcome run(Tracker& t, const Frame& f, uint32_t viewportsPerScenePass = 1) {
         }
         const BindKind kind = bind_kind(p.colour, p.c, p.depth, p.d, t.width(), t.height());
         const Signature s = {p.colour ? p.c.format : 0u, p.colour ? p.colours : 0u, p.depth};
-        if (t.bind(kind, s, p.c.resource))
+        const BindEvent e = t.bind(kind, s);
+        if (e == BindEvent::Post)
             o.postAt.push_back(static_cast<int>(i));
+        else if (e == BindEvent::Resume)
+            o.resumeAt.push_back(static_cast<int>(i));
         if (t.phase() == Phase::Scene) {
-            ++o.sceneItems;
+            o.cutItems.push_back(static_cast<int>(i));
             t.viewports_set(viewportsPerScenePass);
         }
         t.pass_drawn();
     }
     t.end_frame();
-    o.matches = t.matches();
-    o.mismatch = t.mismatch();
+    o.r = t.last();
     return o;
+}
+
+// The item index of each eye's last scene group (the eye's span: from its clear to the next).
+std::vector<int> last_groups(const Frame& f, uint32_t W, uint32_t H) {
+    std::vector<int> last;
+    for (size_t i = 0; i < f.items.size(); ++i) {
+        if (f.items[i].first) {
+            last.push_back(-1);
+            continue;
+        }
+        const PassSpec& p = f.items[i].second;
+        if (!last.empty() && bind_kind(p.colour, p.c, p.depth, p.d, W, H) == BindKind::Scene)
+            last.back() = static_cast<int>(i);
+    }
+    return last;
+}
+
+std::string outcomes(const FrameResult& r) {
+    std::string s;
+    for (uint32_t e = 0; e < r.kept(); ++e)
+        s += printf_string("%s%s (%u groups, %u expected, %u resumes)", e ? ", " : "", outcome_name(r.run[e].outcome),
+                           r.run[e].groups, r.run[e].expected, r.run[e].resumes);
+    return s;
 }
 
 // ---- The live log's replay (AC_PROBE_LOG) ----
@@ -211,23 +247,18 @@ void replay_log(const char* path) {
     }
     Tracker t;
     t.set_size(W, H);
-    for (const auto& [n, f] : frames)
-        run(t, f);
-    std::printf("note replay of %zu described frames at %ux%u: learned %s (post at %s; side passes:", frames.size(), W, H,
-                t.learned() ? "yes" : "no", t.learned() ? signature_text(t.shape().post).c_str() : "-");
-    for (const Signature& s : t.shape().sides)
-        std::printf(" %s;", signature_text(s).c_str());
-    std::printf(")\n");
-    for (const auto& [n, f] : frames) {
-        const Outcome o = run(t, f);
-        std::printf("note frame %u:", n);
-        for (size_t e = 0; e < o.postAt.size(); ++e) {
-            // The eye's scene part: its depth clear's pass to the pass before its post.
-            std::printf(" eye %zu's post starts at pass %u (its scene part ends at pass %u);", e,
-                        passNumbers[n][static_cast<size_t>(o.postAt[e])], passNumbers[n][static_cast<size_t>(o.postAt[e])] - 1);
+    for (int round = 0; round < 2; ++round)
+        for (const auto& [n, f] : frames) {
+            const Run o = run(t, f);
+            if (round == 0)
+                continue;
+            std::printf("note frame %u: %s; ready %d;", n, t.shape_text().c_str(), o.r.ready ? 1 : 0);
+            for (int at : o.postAt)
+                std::printf(" post declared at pass %u;", passNumbers[n][static_cast<size_t>(at)]);
+            for (int at : o.resumeAt)
+                std::printf(" the scene back at pass %u;", passNumbers[n][static_cast<size_t>(at)]);
+            std::printf(" eyes: %s\n", outcomes(o.r).c_str());
         }
-        std::printf(" %s\n", o.matches ? "matches" : ("does not match: " + o.mismatch).c_str());
-    }
 }
 
 }  // namespace
@@ -236,118 +267,269 @@ int SIM_QVFR_TEST_MAIN() {
     char what[400];
     const uint32_t W = 5200, H = 4176;
 
-    // ---- Learning, then applying ----
+    // ---- Start-up, then a steady shape of 3 groups ----
     {
         Tracker t;
         t.set_size(W, H);
-        for (int i = 0; i < 2; ++i)
-            run(t, live_frame(W, H, i == 1));
-        check(!t.learned(), "two frames: still learning (uncut, no post told)");
-        const Outcome third = run(t, live_frame(W, H));
-        check(t.learned() && third.postAt.empty(), "the third frame of two eyes that agree: learned at its end");
-        const LearnedShape& s = t.shape();
-        std::snprintf(what, sizeof(what), "learned: the post at %s, the scene's own resolve %d; %zu side passes",
-                      signature_text(s.post).c_str(), s.resolves(), s.sides.size());
-        check(s.post == Signature{kR16, 1, false} && s.resolves() && s.is_side(Signature{kR11, 1, false}) &&
-                  s.is_side(Signature{kR32, 1, false}) && !s.is_side(s.post),
-              what);
+        const Run first = run(t, live_frame(W, H));
+        check(!first.r.ready && first.postAt.size() == 2 && first.r.run[0].outcome == Outcome::Unknown &&
+                  first.r.run[0].hardStop && first.r.run[0].groups == 3 && first.r.run[1].groups == 3,
+              "the first frame: not cut, no G yet (the post declared at the hard stop only), 3 groups counted per eye");
+        const Run second = run(t, live_frame(W, H));
+        check(!second.r.ready && second.r.sameShape && t.shape_text() == "eyes 2, scene groups 3/3, post after group 3/3",
+              ("the second frame agrees: cutting from the next (" + t.shape_text() + ")").c_str());
         const Frame f = live_frame(W, H);
-        const Outcome o = run(t, f);
-        bool atResolve = o.postAt.size() == 2;
-        for (int at : o.postAt)
-            atResolve = atResolve && f.items[static_cast<size_t>(at)].second.c.format == kR16 &&
-                        f.items[static_cast<size_t>(at)].second.c.width == W &&
-                        !f.items[static_cast<size_t>(at - 1)].first &&
-                        f.items[static_cast<size_t>(at - 1)].second.c.samples == 4;  // right after the last scene group
-        check(atResolve && o.matches, "applied: each eye's post starts at its resolve, right after its last scene group");
-        const Outcome once = run(t, live_frame(W, H, false));
-        check(once.postAt.size() == 2 && once.matches, "a frame without the scene's second return: the same posts");
+        const Run o = run(t, f);
+        const std::vector<int> last = last_groups(f, W, H);
+        std::snprintf(what, sizeof(what), "steady 3: each eye's post declared at the bind right after its 3rd group, exact "
+                                          "(%s)",
+                      outcomes(o.r).c_str());
+        check(o.r.ready && o.postAt.size() == 2 && last.size() == 2 && o.postAt[0] == last[0] + 1 &&
+                  o.postAt[1] == last[1] + 1 && o.resumeAt.empty() && o.r.run[0].outcome == Outcome::Exact &&
+                  o.r.run[1].outcome == Outcome::Exact && !o.r.wrong && t.wrong_run() == 0,
+              what);
+        check(o.r.run[0].afterLast == Signature{kR16, 1, false} && !o.r.run[0].afterLastChanged,
+              "the post's first pass: R16G16B16A16_FLOAT x1, as the frame before's (the cross-check)");
         // The phases at the right moments.
         Tracker u = t;
         u.begin_frame();
         u.depth_clear(tex(W, H, kD32, 4, 2));
-        check(u.phase() == Phase::Scene && u.eye() == 0, "after the eye-size MSAA depth clear: eye 0's scene part");
-        check(!u.bind(BindKind::FullFlat, {kR11, 1, false}, nullptr) && u.phase() == Phase::Scene &&
-                  !u.bind(BindKind::FullFlat, {kR32, 1, false}, nullptr) && u.phase() == Phase::Scene,
-              "a learned side pass (R11G11B10F, R32F): still the scene part");
-        check(u.bind(BindKind::FullFlat, {kR16, 1, false}, nullptr) && u.phase() == Phase::Post,
-              "the resolve's bind: the post");
-        check(!u.depth_clear(tex(W, H, kD32, 1, 9)) && u.phase() == Phase::Post,
-              "a non-MSAA depth clear isn't an eye start");
+        check(u.phase() == Phase::Scene && u.eye() == 0 && u.expected(0) == 3, "after the eye-size MSAA depth clear: eye 0's "
+                                                                                 "scene part, G 3");
+        u.bind(BindKind::Scene, {kR16, 1, true});
+        u.pass_drawn();
+        check(u.bind(BindKind::FullFlat, {kR16, 1, false}) == BindEvent::None && u.phase() == Phase::Scene,
+              "an eye-size R16G16B16A16F x1 pass after group 1 of 3: still the scene part (a side pass)");
+        check(!u.depth_clear(tex(W, H, kD32, 1, 9)) && u.phase() == Phase::Scene, "a non-MSAA depth clear isn't an eye start");
+        check(u.bind(BindKind::Final8, {kRGBA8, 1, false}) == BindEvent::Post && u.phase() == Phase::Post,
+              "the eye-size 8-bit bind: the hard stop, the post whatever the count");
+        check(u.bind(BindKind::SceneLike, {0, 0, true}) == BindEvent::Resume && u.phase() == Phase::Scene,
+              "the eye's MSAA depth bound again after the post: the scene part again");
         u.depth_clear(tex(W, H, kD32, 4, 2));
-        check(u.phase() == Phase::Scene && u.eye() == 1 && u.matches(), "the second clear: eye 1's scene part");
+        check(u.phase() == Phase::Scene && u.eye() == 1 && u.run(0)->outcome == Outcome::Late && u.run(0)->endedInScene,
+              "the second clear: eye 1's scene part; eye 0 ended in its scene part: late");
     }
 
-    // ---- Frames that don't match ----
+    // ---- Steady 5 groups: the mid-scene R16G16B16A16F x1 pass isn't the post ----
+    {
+        Tracker t;
+        t.set_size(W, H);
+        run(t, live_frame(W, H, 5, 5));
+        run(t, live_frame(W, H, 5, 5));
+        const Frame f = live_frame(W, H, 5, 5);
+        const Run o = run(t, f);
+        const std::vector<int> last = last_groups(f, W, H);
+        bool midCut = o.postAt.size() == 2;  // every mid-scene R16 pass bound in the scene part (cut)
+        for (size_t i = 0; midCut && i < f.items.size(); ++i)
+            if (!f.items[i].first && f.items[i].second.c.resource == tex(W, H, kR16, 1, 40).resource &&
+                (last[0] > static_cast<int>(i) || (last[1] > static_cast<int>(i) && o.postAt[0] < static_cast<int>(i))))
+                midCut = midCut && std::find(o.cutItems.begin(), o.cutItems.end(), static_cast<int>(i)) != o.cutItems.end();
+        std::snprintf(what, sizeof(what), "steady 5: the post after the 5th group, the mid-scene copies cut with the scene, "
+                                          "no resume (%s; %s)",
+                      t.shape_text().c_str(), outcomes(o.r).c_str());
+        check(o.postAt.size() == 2 && o.postAt[0] == last[0] + 1 && o.postAt[1] == last[1] + 1 && o.resumeAt.empty() &&
+                  midCut && o.r.run[0].outcome == Outcome::Exact && o.r.run[1].outcome == Outcome::Exact &&
+                  t.shape_text() == "eyes 2, scene groups 5/5, post after group 5/5",
+              what);
+    }
+
+    // ---- 3 -> 5: early on the switch frame and until the 3s leave the window; never counted ----
     {
         Tracker t;
         t.set_size(W, H);
         for (int i = 0; i < 3; ++i)
             run(t, live_frame(W, H));
-        Frame back = live_frame(W, H);
-        // The scene target again after eye 1's resolve.
+        const Frame f = live_frame(W, H, 5, 5);
+        const Run o = run(t, f);
+        const std::vector<int> last = last_groups(f, W, H);
+        std::snprintf(what, sizeof(what), "the 3 -> 5 frame: the post declared after group 3 (at the mid-scene copy), the "
+                                          "scene back twice per eye, cut again, the post again after group 5: early, not "
+                                          "counted (%s; posts %zu, resumes %zu)",
+                      outcomes(o.r).c_str(), o.postAt.size(), o.resumeAt.size());
+        check(o.postAt.size() == 6 && o.resumeAt.size() == 4 && o.postAt[2] == last[0] + 1 && o.postAt[5] == last[1] + 1 &&
+                  o.r.run[0].outcome == Outcome::Early && o.r.run[0].resumes == 2 && o.r.run[0].declaredAfter == 3 &&
+                  o.r.run[0].groups == 5 && o.r.shapeChanged && !o.r.ruleWrong && t.wrong_run() == 0,
+              what);
+        // The scene groups after the early declaration are cut again (bound in the scene part).
+        check(std::find(o.cutItems.begin(), o.cutItems.end(), last[0]) != o.cutItems.end() &&
+                  std::find(o.cutItems.begin(), o.cutItems.end(), last[1]) != o.cutItems.end(),
+              "the 3 -> 5 frame: its 4th and 5th groups cut (the passes between them uncut)");
+        const Run next = run(t, live_frame(W, H, 5, 5));
+        check(next.r.run[0].outcome == Outcome::Early && next.r.run[0].expected == 3 && next.r.sameShape &&
+                  !next.r.ruleWrong && t.wrong_run() == 0,
+              "the frame after: G still 3 (the window's smallest): early again, the shape held but G wasn't its count: "
+              "not counted");
+        for (uint32_t i = 0; i < Tracker::kWindow; ++i)
+            run(t, live_frame(W, H, 5, 5));
+        const Run settled = run(t, live_frame(W, H, 5, 5));
+        check(settled.r.run[0].outcome == Outcome::Exact && settled.r.run[1].outcome == Outcome::Exact &&
+                  settled.r.run[0].expected == 5 && settled.resumeAt.empty() && t.wrong_run() == 0,
+              "once the 3s left the window: G 5, exact");
+    }
+
+    // ---- 5 -> 3: late on the switch frame (the hard stop), exact on the next ----
+    {
+        Tracker t;
+        t.set_size(W, H);
+        for (int i = 0; i < 3; ++i)
+            run(t, live_frame(W, H, 5, 5));
+        const Frame f = live_frame(W, H, 3, 3);
+        const Run o = run(t, f);
+        const std::vector<int> last = last_groups(f, W, H);
+        // The post's passes up to its first eye-size 8-bit pass (item 46's) stay in the scene part.
+        int hardStop = -1;
+        for (size_t i = static_cast<size_t>(last[0]); i < f.items.size(); ++i)
+            if (!f.items[i].first && f.items[i].second.c.format == kRGBA8 && f.items[i].second.c.width == W) {
+                hardStop = static_cast<int>(i);
+                break;
+            }
+        std::snprintf(what, sizeof(what), "the 5 -> 3 frame: the post declared at the hard stop (the first eye-size 8-bit "
+                                          "bind), late, not counted (%s)",
+                      outcomes(o.r).c_str());
+        check(o.postAt.size() == 2 && o.postAt[0] == hardStop && o.r.run[0].outcome == Outcome::Late &&
+                  o.r.run[0].hardStop && o.r.run[1].outcome == Outcome::Late && !o.r.ruleWrong && t.wrong_run() == 0,
+              what);
+        const Run next = run(t, live_frame(W, H, 3, 3));
+        check(next.postAt.size() == 2 && next.postAt[0] == last_groups(live_frame(W, H, 3, 3), W, H)[0] + 1 &&
+                  next.r.run[0].outcome == Outcome::Exact && next.r.run[0].expected == 3,
+              "the frame after: G 3 (the window's smallest), exact");
+    }
+
+    // ---- An eye with a group fewer than expected; a post without an 8-bit pass ----
+    {
+        Tracker t;
+        t.set_size(W, H);
+        for (int i = 0; i < 3; ++i)
+            run(t, live_frame(W, H, 5, 5));
+        const Run o = run(t, live_frame(W, H, 5, 4));
+        check(o.r.run[0].outcome == Outcome::Exact && o.r.run[1].outcome == Outcome::Late && o.r.run[1].hardStop &&
+                  o.r.run[1].groups == 4,
+              "eye 1 with 4 groups of 5: late (the hard stop), eye 0 exact");
+        Tracker u;
+        u.set_size(W, H);
+        for (int i = 0; i < 3; ++i)
+            run(u, live_frame(W, H, 5, 5));
+        const Frame f = live_frame(W, H, 4, 4, false);
+        const Run n = run(u, f);
+        // Eye 0's span ends at eye 1's clear: nothing after it is eye 0's scene part.
+        size_t clear1 = 0;
+        for (size_t i = 0, c = 0; i < f.items.size(); ++i)
+            if (f.items[i].first && ++c == 2)
+                clear1 = i;
+        std::snprintf(what, sizeof(what), "4 of 5 groups and no eye-size 8-bit pass: each eye ends in its scene part "
+                                          "(late), the next eye's clear and the frame's end close it (%s)",
+                      outcomes(n.r).c_str());
+        check(n.postAt.empty() && n.r.run[0].outcome == Outcome::Late && n.r.run[0].endedInScene &&
+                  n.r.run[1].outcome == Outcome::Late && clear1 > 0,
+              what);
+    }
+
+    // ---- Three spans, one span, two viewports: the shape's start-up again, and the off switch ----
+    {
+        Tracker t;
+        t.set_size(W, H);
+        for (int i = 0; i < 3; ++i)
+            run(t, live_frame(W, H));
         const Target scene = tex(W, H, kR16, 4, 1), depth = tex(W, H, kD32, 4, 2);
-        back.items.insert(back.items.end() - 2, {false, PassSpec{true, scene, true, depth, 1}});
-        const Outcome o = run(t, back);
-        std::snprintf(what, sizeof(what), "the scene after the post: doesn't match (%s)", o.mismatch.c_str());
-        check(!o.matches && o.mismatch.find("again after its post") != std::string::npos, what);
         Frame third = live_frame(W, H);
         third.clear(depth);
         third.pass(scene, &depth);
-        const Outcome o3 = run(t, third);
-        std::snprintf(what, sizeof(what), "a third eye span: doesn't match (%s)", o3.mismatch.c_str());
-        check(!o3.matches && o3.mismatch == "a third eye span", what);
-        // Single-pass stereo: one span, both eyes in it (two viewports at once).
+        const Run o3 = run(t, third);
+        check(o3.r.eyes == 3 && o3.r.wrong && !o3.r.ruleWrong && t.wrong_run() == 0,
+              "a third eye span: wrong, a shape change (not counted)");
+        const Run after = run(t, live_frame(W, H));
+        check(!after.r.ready, "the frame after three spans: not cut (the shape must agree twice again)");
+        const Run again = run(t, live_frame(W, H));
+        check(!again.r.ready && run(t, live_frame(W, H)).r.ready, "two agreeing frames: cut again from the next");
+
         Frame single;
         single.clear(depth);
         single.pass(scene, &depth);
         single.pass(tex(W, H, kR16, 1, 40));
         single.pass(tex(W, H, kRGBA8, 1, 48));
-        const Outcome os = run(t, single, 2);
-        std::snprintf(what, sizeof(what), "single-pass stereo (one span, two viewports): doesn't match (%s)",
-                      os.mismatch.c_str());
-        check(!os.matches && os.mismatch.find("2 viewports at once") != std::string::npos, what);
-        const Outcome o1 = run(t, single, 1);
-        std::snprintf(what, sizeof(what), "one span (instanced stereo, one viewport): doesn't match at the frame's end (%s)",
-                      o1.mismatch.c_str());
-        check(!o1.matches && o1.mismatch.find("1 eye span, 1 with its post") != std::string::npos, what);
-        const Outcome fine = run(t, live_frame(W, H));
-        check(fine.matches && fine.postAt.size() == 2, "the next frame of the usual shape matches again");
+        uint32_t frames = 0;
+        while (t.wrong_run() < Tracker::kOffAfter && frames < 100) {
+            run(t, single);
+            ++frames;
+        }
+        std::snprintf(what, sizeof(what), "one span a frame (single-pass stereo): the run reaches %u after %u frames (the "
+                                          "first a shape change)",
+                      Tracker::kOffAfter, frames);
+        check(frames == Tracker::kOffAfter + 1 && t.shape_text().find("eyes 1") == 0, what);
+        Tracker v;
+        v.set_size(W, H);
+        frames = 0;
+        while (v.wrong_run() < Tracker::kOffAfter && frames < 100) {
+            const Run o = run(v, live_frame(W, H), 2);
+            check(frames > 0 || (o.r.broken && o.r.brokenWhy.find("2 viewports at once") != std::string::npos),
+                  "two viewports at once in a scene part: the frame is broken");
+            ++frames;
+        }
+        check(frames == Tracker::kOffAfter + 1 && !run(v, live_frame(W, H)).r.ready,
+              "two viewports every frame: the run reaches the off switch; never ready");
         Frame none;
         none.pass(tex(3840, 2160, kRGBA8, 1, 3));
-        const Outcome menu = run(t, none);
-        check(menu.matches && !t.had_span(), "a frame without eye spans (a menu): nothing to match, no span");
+        for (int i = 0; i < 3; ++i)
+            run(v, live_frame(W, H), 2);
+        const uint32_t before = v.wrong_run();
+        const Run menu = run(v, none);
+        check(!menu.r.hadSpan && !menu.r.wrong && before >= 3 && v.wrong_run() == before,
+              "a frame without eye spans (a menu): nothing to judge, the run as it was");
     }
 
-    // ---- Learning that can't succeed ----
+    // ---- The streak: shape changes don't count, a stable wrong rule does ----
     {
         Tracker t;
         t.set_size(W, H);
-        Frame single;
-        const Target scene = tex(W, H, kR16, 4, 1), depth = tex(W, H, kD32, 4, 2);
-        single.clear(depth);
-        single.pass(scene, &depth);
-        single.pass(tex(W, H, kR16, 1, 40));
-        for (uint32_t i = 0; i < Tracker::kLearnGiveUp && !t.learn_failed(); ++i)
-            run(t, single);
-        std::snprintf(what, sizeof(what), "single-span frames only: never learned, given up (%s)", t.learn_note().c_str());
-        check(!t.learned() && t.learn_failed() && t.learn_note().find("not two") != std::string::npos, what);
-        Tracker a;
-        a.set_size(W, H);
-        Frame ambiguous = live_frame(W, H);
-        // The post's first pass (RGBA16F x1 full) also inside the scene, followed by the scene again.
-        Frame f;
-        for (auto& item : ambiguous.items) {
-            f.items.push_back(item);
-            if (!item.first && item.second.c.format == kR11 && item.second.c.width == W) {
-                f.pass(tex(W, H, kR16, 1, 60));
-                f.pass(scene, &depth);
-            }
+        for (int i = 0; i < 2; ++i)
+            run(t, live_frame(W, H));
+        uint32_t most = 0;
+        for (int i = 0; i < 200; ++i) {
+            run(t, live_frame(W, H, i % 2 ? 3 : 5, i % 2 ? 3 : 5));
+            most = std::max(most, t.wrong_run());
         }
-        for (int i = 0; i < 6; ++i)
-            run(a, f);
-        std::snprintf(what, sizeof(what), "the post's first pass also a side pass: not learned (%s)", a.learn_note().c_str());
-        check(!a.learned() && a.learn_note().find("also a side pass") != std::string::npos, what);
+        std::snprintf(what, sizeof(what), "3 and 5 groups alternating for 200 frames: the 5s early, never counted (the "
+                                          "longest run %u); still cutting (%d)",
+                      most, t.last().ready ? 1 : 0);
+        check(most == 0 && t.last().ready, what);
+        // A stable shape the rule gets wrong: the post binds the eye's MSAA depth again after its first pass (a resume
+        // with no new group), every frame.
+        Frame odd = live_frame(W, H);
+        const Target depth = tex(W, H, kD32, 4, 2);
+        for (size_t i = 0; i < odd.items.size(); ++i)
+            if (!odd.items[i].first && odd.items[i].second.c.resource == tex(W, H, kR32, 1, 41).resource) {
+                PassSpec p;
+                p.colour = false;
+                p.depth = true;
+                p.d = depth;
+                odd.items.insert(odd.items.begin() + static_cast<long>(i), {false, p});
+                ++i;
+            }
+        Tracker u;
+        u.set_size(W, H);
+        uint32_t frames = 0;
+        while (u.wrong_run() < Tracker::kOffAfter && frames < 100) {
+            run(u, odd);
+            ++frames;
+        }
+        std::snprintf(what, sizeof(what), "a stable shape the rule gets wrong (the scene back after every post, the count "
+                                          "right): the run reaches %u after %u frames (%s)",
+                      Tracker::kOffAfter, frames, outcomes(u.last()).c_str());
+        check(frames >= Tracker::kOffAfter && frames <= Tracker::kOffAfter + 2 && u.last().ruleWrong &&
+                  u.last().run[0].outcome == Outcome::Early,
+              what);
+        Tracker n;
+        n.set_size(W, H);
+        uint32_t k = 0;
+        Frame single;
+        single.clear(depth);
+        single.pass(tex(W, H, kR16, 4, 1), &depth);
+        while (n.unsettled() < Tracker::kSettleGiveUp && k < 2000) {
+            run(n, k % 2 ? single : live_frame(W, H));
+            ++k;
+        }
+        check(n.unsettled() >= Tracker::kSettleGiveUp && k == Tracker::kSettleGiveUp,
+              "a shape that never agrees twice: the give-up count reached after 600 frames with spans");
     }
 
     // ---- The cut's maths ----
