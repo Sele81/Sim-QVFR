@@ -334,8 +334,15 @@ std::string W0::device_note() const {
                       : kind == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION ? "hooked at creation"
                       : kind == SQVFR_MVS_DEVICE_HOOKED_LATE        ? "hooked late (at its session)"
                                                                     : nullptr;
+    const uint64_t adoption = count(host_, SQVFR_MVS_COUNT_ADOPTION);
+    const uint64_t patched = count(host_, SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES);
+    const std::string hooks = adoption == 1   ? printf_string("adoption hooks in%s", patched ? printf_string(
+                                                    " (%llu of d3d11's entries overwritten by another hooker: its own "
+                                                    "functions hooked)", u(patched)).c_str() : "")
+                              : adoption == 2 ? std::string("adoption REFUSED (the core's log says which function and module)")
+                                              : std::string("adoption not asked");
     if (!how)
-        return "device: not known to the multi-view service (an older core, or not hooked)";
+        return "device: not known to the multi-view service (an older core, or not hooked); " + hooks;
     std::string when;
     const int64_t at = static_cast<int64_t>(count(host_, SQVFR_MVS_COUNT_SESSION_DEVICE_QPC));
     LARGE_INTEGER freq;
@@ -343,12 +350,13 @@ std::string W0::device_note() const {
     if (at && sessionQpc_ && freq.QuadPart)
         when = printf_string(" %.3f s %s the session's start", std::abs(static_cast<double>(sessionQpc_ - at)) / freq.QuadPart,
                              at <= sessionQpc_ ? "before" : "after");
-    return printf_string("device: %s%s, seen since: VS %llu / PS %llu / layouts %llu, textures %llu%s", how, when.c_str(),
+    return printf_string("device: %s%s, seen since: VS %llu / PS %llu / layouts %llu, textures %llu%s; %s", how, when.c_str(),
                          u(count(host_, SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS)),
                          u(count(host_, SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS)),
                          u(count(host_, SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS)),
                          u(count(host_, SQVFR_MVS_COUNT_SESSION_TEXTURES)),
-                         kind == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION ? "" : " (those made before: not known)");
+                         kind == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION ? "" : " (those made before: not known)",
+                         hooks.c_str());
 }
 
 std::string W0::not_widened_note() const {
