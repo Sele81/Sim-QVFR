@@ -21,7 +21,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.3.1";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -189,9 +189,11 @@ private:
             return v == "1";
         return -1;
     }
-    // The multi-view shader service, once per process, before the game makes its device and shaders: device creation
-    // kept hooked past the first session (AC makes the device it renders with after OpenComposite's first session), the
-    // twins at slots 8 and 9, pixel-position twins and MS-dims twins on. W0 binds none of the scene twins.
+    // The multi-view shader service, once per process, before the game uses its device again: the game's device was
+    // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is
+    // adopted at the first call its own code makes on it (SQVFR_MVS_ADOPT_EXISTING_DEVICE); device creation kept hooked
+    // past the first session for any device it makes later; the twins at slots 8 and 9, pixel-position twins and
+    // MS-dims twins on. W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
         if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
             return;
@@ -199,13 +201,14 @@ private:
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
         if (host_->multi_view_shaders_option) {
             host_->multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
         }
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
-        log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; device "
-                                 "creation kept hooked past the first session; pixel-position and MS-dims twins on); the "
-                                 "scene twins not bound in W0",
+        log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
+                                 "game's existing device adopted at its first call; device creation kept hooked past the "
+                                 "first session; pixel-position and MS-dims twins on); the scene twins not bound in W0",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay"));
     }

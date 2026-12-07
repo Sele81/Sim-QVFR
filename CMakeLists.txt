@@ -1170,6 +1170,15 @@ add_dependencies(ac_w0_warp_test sim_qvfr_ac)
 target_include_directories(ac_w0_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w0_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w0_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# The same with the game's device made before the layer loads (as Assetto Corsa's is): adopted at its first call
+# (SQVFR_MVS_ADOPT_EXISTING_DEVICE), the eye targets widened, the verdict PASS.
+sim_qvfr_test(ac_w0_adopt_warp_test tests/ac_w0_warp_test.cpp)
+target_compile_definitions(ac_w0_adopt_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W0_ADOPT=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w0_adopt_warp_test sim_qvfr_ac)
+target_include_directories(ac_w0_adopt_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w0_adopt_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w0_adopt_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 
 # Offline check of rFactor 2's QVFR pieces: atlas rule, layout, focus mapping, GPU regulator, eye passes (tests/rf2_test.cpp).
 sim_qvfr_test(rf2_test tests/rf2_test.cpp)
@@ -1734,7 +1743,7 @@ set(SIM_QVFR_GPU_TESTS
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
-  texture_widen_test ms_dims_twin_test multi_view_adopt_test)
+  texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

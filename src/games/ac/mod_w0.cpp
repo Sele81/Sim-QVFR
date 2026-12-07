@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "mod.hpp"
@@ -112,6 +113,9 @@ std::string W0::offered(uint32_t width, uint32_t height) {
 
 void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     ++sessions_;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    sessionQpc_ = now.QuadPart;
     device_ = device;
     device_->AddRef();
     context_ = context;
@@ -323,6 +327,52 @@ W0Tally W0::tally() const {
     return t;
 }
 
+std::string W0::device_note() const {
+    const uint64_t kind = count(host_, SQVFR_MVS_COUNT_SESSION_DEVICE);
+    const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    const char* how = kind == SQVFR_MVS_DEVICE_ADOPTED            ? "adopted"
+                      : kind == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION ? "hooked at creation"
+                      : kind == SQVFR_MVS_DEVICE_HOOKED_LATE        ? "hooked late (at its session)"
+                                                                    : nullptr;
+    if (!how)
+        return "device: not known to the multi-view service (an older core, or not hooked)";
+    std::string when;
+    const int64_t at = static_cast<int64_t>(count(host_, SQVFR_MVS_COUNT_SESSION_DEVICE_QPC));
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    if (at && sessionQpc_ && freq.QuadPart)
+        when = printf_string(" %.3f s %s the session's start", std::abs(static_cast<double>(sessionQpc_ - at)) / freq.QuadPart,
+                             at <= sessionQpc_ ? "before" : "after");
+    return printf_string("device: %s%s, seen since: VS %llu / PS %llu / layouts %llu, textures %llu%s", how, when.c_str(),
+                         u(count(host_, SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS)),
+                         u(count(host_, SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS)),
+                         u(count(host_, SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS)),
+                         u(count(host_, SQVFR_MVS_COUNT_SESSION_TEXTURES)),
+                         kind == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION ? "" : " (those made before: not known)");
+}
+
+std::string W0::not_widened_note() const {
+    if (!settings_.widen || !armed_.load() || count(host_, SQVFR_MVS_COUNT_SESSION_DEVICE) != SQVFR_MVS_DEVICE_ADOPTED)
+        return "";
+    const int64_t adopted = static_cast<int64_t>(count(host_, SQVFR_MVS_COUNT_SESSION_DEVICE_QPC));
+    const int64_t match = static_cast<int64_t>(count(host_, SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC));
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const auto ago = [&](int64_t t) {
+        return printf_string("%.3f s before the session's start", static_cast<double>(sessionQpc_ - t) / freq.QuadPart);
+    };
+    if (!match)
+        return printf_string("; the device was adopted %s, and no eye-size multisampled creation (the rule's) was seen on "
+                             "it since: its eye targets were made before its adoption (before the first call of the "
+                             "game's own code the hooks saw), or before the rule was armed",
+                             ago(adopted).c_str());
+    return printf_string("; the device was adopted %s, the rule's first eye-size multisampled creation seen %s%s",
+                         ago(adopted).c_str(), ago(match).c_str(),
+                         match < adopted ? " (on another device, before the adoption)"
+                                         : ": these targets aren't the ones seen (made before the adoption, or again "
+                                           "since with another size)");
+}
+
 void W0::summary() {
     const auto now = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(now - summaryTime_).count();
@@ -353,10 +403,11 @@ void W0::summary() {
                                     host_->multi_view_shaders_backend
                                 ? host_->multi_view_shaders_backend()
                                 : SQVFR_MVS_BACKEND_NONE;
-    log(printf_string("summary frame %llu: scene draws in the sampled frames %llu: %.1f%% with the %s vertex twin, %.1f%% "
-                      "with a pixel-position twin (shaders reading SV_Position); MS-dims shaders made %llu, twinned %llu; "
-                      "cbCamera: %s",
-                      u(current_), u(s.sceneDraws), s.sceneDraws ? 100.0 * s.sceneDrawsVsTwin / s.sceneDraws : 0.0,
+    log(printf_string("summary frame %llu: %s; scene draws in the sampled frames %llu: %.1f%% with the %s vertex twin, "
+                      "%.1f%% with a pixel-position twin (shaders reading SV_Position); MS-dims shaders made %llu, twinned "
+                      "%llu; cbCamera: %s",
+                      u(current_), device_note().c_str(), u(s.sceneDraws),
+                      s.sceneDraws ? 100.0 * s.sceneDrawsVsTwin / s.sceneDraws : 0.0,
                       backend == SQVFR_MVS_BACKEND_INSTANCED ? "instanced" : "NVIDIA",
                       s.sceneDraws ? 100.0 * s.sceneDrawsPsTwin / s.sceneDraws : 0.0,
                       u(count(host_, SQVFR_MVS_COUNT_MS_DIMS_SHADERS)), u(count(host_, SQVFR_MVS_COUNT_MS_DIMS_TWINS)),
@@ -430,15 +481,17 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
         if (!sceneSaid_) {
             sceneSaid_ = true;
             if (sceneWide_.widened && depthWide_.widened)
-                log(printf_string("session %u: the eye's scene target and depth are widened (%ux%u -> %ux%u): W0 runs",
-                                  sessions_, sceneWide_.askedW, sceneWide_.askedH, sceneWide_.w, sceneWide_.h));
+                log(printf_string("session %u: the eye's scene target and depth are widened (%ux%u -> %ux%u): W0 runs; %s",
+                                  sessions_, sceneWide_.askedW, sceneWide_.askedH, sceneWide_.w, sceneWide_.h,
+                                  device_note().c_str()));
             else
                 log(printf_string("session %u: the eye's scene target %s and its depth %s: this session runs stock (the "
                                   "textures were made before the rule was armed, or on a device that isn't hooked; "
-                                  "ac_widen %d, the rule %s)",
+                                  "ac_widen %d, the rule %s); %s%s",
                                   sessions_, sceneWide_.widened ? "is widened" : "is NOT widened",
                                   depthWide_.widened ? "is widened" : "is NOT widened", settings_.widen ? 1 : 0,
-                                  armed_.load() ? "armed" : "not armed"));
+                                  armed_.load() ? "armed" : "not armed", device_note().c_str(),
+                                  not_widened_note().c_str()));
         }
     }
     // Eye 0's final: the eye-size 8-bit target its post's LAST 8-bit pass drew into (taken at that pass's first draw).

@@ -116,6 +116,11 @@ private:
     void eye0_final_done(ID3D11DeviceContext* context);
     void release_caches();
     W0Tally tally() const;
+    // How the core's multi-view service saw the session's device (adopted, hooked at its creation, hooked late) and
+    // what it saw made on it since (SQVFR_MVS_COUNT_SESSION_*).
+    std::string device_note() const;
+    // Why the eye targets aren't widened on an adopted device (adoption against the rule's first match).
+    std::string not_widened_note() const;
 
     const SqvfrHost* host_;
     W0Settings settings_;
@@ -131,6 +136,7 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     uint32_t sessions_ = 0;
+    int64_t sessionQpc_ = 0;  // the session's start (attach)
     std::atomic<uint64_t> frame_{0};
 
     // ---- The render thread's own ----

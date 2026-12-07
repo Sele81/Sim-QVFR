@@ -240,6 +240,18 @@ int SIM_QVFR_TEST_MAIN() {
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
 
+#if SQVFR_AC_W0_ADOPT
+    // ac_w0_adopt_warp_test: the game's device made BEFORE the layer loads (Assetto Corsa makes its device and swap chain,
+    // then starts VR), so no creation of it is ever seen: the service adopts it at the game's first call on it.
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                      nullptr, &context)),
+          "the game's WARP device, made before the layer loads");
+    if (!device)
+        return test_result();
+    void* const* const plainVtable = *reinterpret_cast<void* const* const*>(device.Get());
+#endif
     std::wstring path = SQVFR_AC_DLL;
     for (wchar_t& ch : path)
         if (ch == L'/')
@@ -266,6 +278,33 @@ int SIM_QVFR_TEST_MAIN() {
     a->views_offered(W, H);
     const SqvfrHost& host = simqvfr::mod_api::host_table();
 
+#if SQVFR_AC_W0_ADOPT
+    // OpenComposite's start: a short session on its own temporary device (hooked at its creation); the game loads the
+    // track on its own device meanwhile (its shaders and eye targets: the first call adopts it); then the session that
+    // runs, on the game's device.
+    {
+        ComPtr<ID3D11Device> temporary;
+        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &temporary, nullptr,
+                          nullptr);
+        check(temporary != nullptr, "OpenComposite's temporary device (hooked at its creation)");
+        a->d3d11_session(temporary.Get());
+        a->session_destroyed();
+    }
+    a->views_offered(W, H);
+    check(*reinterpret_cast<void* const* const*>(device.Get()) == plainVtable,
+          "the game's device not seen yet (d3d11's own vtable)");
+    Game g;
+    g.d = device.Get();
+    g.c = context.Get();
+    g.W = W;
+    g.H = H;
+    check(g.make(), "the game's shaders and targets, made on its device before its session (adopted at the first call)");
+    check(*reinterpret_cast<void* const* const*>(device.Get()) != plainVtable, "the game's device adopted (on a copy)");
+    a->d3d11_session(device.Get());
+    check(host.d3d11_hooks_installed() == 1, "the session's hooks in");
+    check(host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE) == SQVFR_MVS_DEVICE_ADOPTED,
+          "the session's device: adopted");
+#else
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
@@ -286,6 +325,7 @@ int SIM_QVFR_TEST_MAIN() {
     g.W = W;
     g.H = H;
     check(g.make(), "the game's shaders and targets (made after the rule was armed)");
+#endif
     SqvfrTextureWidened ws = {}, wm = {}, wd = {}, wc = {};
     check(widened(host, g.scene.Get(), ws) && ws.askedWidth == W && ws.width == W + 160 && ws.height == H &&
               widened(host, g.mask.Get(), wm) && widened(host, g.depth.Get(), wd) && wd.width == W + 160,
@@ -366,6 +406,16 @@ int SIM_QVFR_TEST_MAIN() {
 
     const std::string log = log_text().substr(logStart);
     const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
+#if SQVFR_AC_W0_ADOPT
+    check(has("adopted the game's existing D3D11 device at its first CreateVertexShader by ") &&
+              has("the session's device was adopted at ") &&
+              has("the eye's scene target and depth are widened (200x160 -> 360x160): W0 runs; device: adopted ") &&
+              has(": device: adopted "),
+          "the adoption, the session's line and the summary say the device was adopted");
+#else
+    check(has("the eye's scene target and depth are widened (200x160 -> 360x160): W0 runs; device: hooked at creation "),
+          "the session's line says the device was hooked at its creation");
+#endif
     check(has("ac mvr: the layer offered 200x160 per eye (the periphery's size") &&
               has("made 160 wider and 0 taller (360x160: ac_room_percent 70% of the eye, the focus view 140x112 at the "
                   "launch's layout needing 156 beside it with the margin), GetDesc answering the asked size: armed"),
