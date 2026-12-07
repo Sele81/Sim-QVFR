@@ -92,6 +92,42 @@ bool ObjectVtable::install(void* object, std::size_t minSlots, std::initializer_
 
 bool ObjectVtable::installed() const { return copy_ && object_ && *object_ == copy_; }
 
+bool ObjectVtable::add(std::initializer_list<VtableEntry> entries) {
+    if (!installed())
+        return false;
+    for (const VtableEntry& e : entries)
+        if (e.slot >= slots_ || !e.replacement || !e.original)
+            return false;
+    const std::size_t bytes = (slots_ + 1) * sizeof(void*);
+    auto** block = static_cast<void**>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!block)
+        return false;
+    std::memcpy(block, copy_ - 1, bytes);
+    void** copy = block + 1;
+    for (const VtableEntry& e : entries) {
+        *e.original = own_[e.slot];
+        copy[e.slot] = e.replacement;
+    }
+    DWORD was = 0;
+    VirtualProtect(block, bytes, PAGE_READONLY, &was);
+    if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(object_), copy, copy_) != copy_) {
+        VirtualFree(block, 0, MEM_RELEASE);
+        return false;
+    }
+    copy_ = copy;  // the old copy stays allocated
+    return true;
+}
+
+bool ObjectVtable::adopt(void* object) const {
+    if (!copy_ || !own_ || !object)
+        return false;
+    const auto at = reinterpret_cast<std::uintptr_t>(object);
+    if (at % sizeof(void*) || !region_of(object, kWritable).contains(at, sizeof(void*)))
+        return false;
+    auto vptr = static_cast<void** volatile*>(object);
+    return InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(vptr), copy_, own_) == own_;
+}
+
 void ObjectVtable::remove() {
     if (copy_ && object_)
         InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(object_), own_, copy_);

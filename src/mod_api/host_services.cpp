@@ -20,6 +20,7 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../engine/texture_widen.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -372,6 +373,8 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_SHADER_GENERATION: return mvs::mvr_shader_generation();
         case SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION: return mvs::mvr_pixel_shader_generation();
         case SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS: return mvs::mvr_probe_stats().pixelPositionTwins;
+        case SQVFR_MVS_COUNT_TEXTURES_WIDENED: return simqvfr::widen::textures_widened();
+        case SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES: return simqvfr::widen::extra_bytes();
         default: return 0;
     }
 }
@@ -792,6 +795,34 @@ static int32_t host_framegen_wanted() {
     return wanted ? 1 : 0;
 }
 
+// Texture widening (engine/texture_widen.h); nothing thrown crosses the table.
+int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
+    try {
+        if (!rule)
+            return b(simqvfr::widen::set_rule(nullptr));
+        const SqvfrTextureWidenRule r = sqvfr::read_sized(rule);
+        simqvfr::widen::Rule w;
+        w.minSamples = r.minSamples;
+        w.width = r.width;
+        w.height = r.height;
+        w.bindAny = r.bindAny;
+        w.extraWidth = r.extraWidth;
+        w.extraHeight = r.extraHeight;
+        w.reportAskedDesc = r.reportAskedDesc != 0;
+        return b(simqvfr::widen::set_rule(&w));
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t host_texture_widened(void* texture, SqvfrTextureWidened* out) {
+    simqvfr::widen::Widened w;
+    if (!out || !simqvfr::widen::widened(texture, w))
+        return 0;
+    sqvfr::write_sized(out, SqvfrTextureWidened{sizeof(SqvfrTextureWidened), w.askedWidth, w.askedHeight, w.width,
+                                                w.height, w.format, w.samples});
+    return 1;
+}
+
 // Two regions of the game's textures compared (compare_regions.h); nothing thrown crosses the table.
 int32_t host_compare_regions(void* context, void* textureA, const int32_t rectA[4], void* textureB, const int32_t rectB[4],
                              const char* tag) {
@@ -865,6 +896,8 @@ const SqvfrHost& host_table() {
         h.compare_regions = host_compare_regions;
         h.compare_result = host_compare_result;
         h.save_region = host_save_region;
+        h.texture_widen = host_texture_widen;
+        h.texture_widened = host_texture_widened;
         return h;
     }();
     return host;

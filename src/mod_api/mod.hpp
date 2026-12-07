@@ -158,6 +158,23 @@ inline bool save_region(const SqvfrHost* host, void* context, void* texture, con
     return host->save_region(context, texture, rect, tag) > 0;
 }
 
+// Texture widening (SqvfrHost::texture_widen): the game's textures matching `rule` made wider at their creation from
+// now on (null clears). False when refused (the log says why), or from a core without the entry.
+inline bool texture_widen(const SqvfrHost* host, const SqvfrTextureWidenRule* rule) {
+    if (!host || host->size < offsetof(SqvfrHost, texture_widen) + sizeof(host->texture_widen) || !host->texture_widen)
+        return false;
+    return host->texture_widen(rule) != 0;
+}
+// Whether a texture (any interface of it) was widened by the rule, its sizes in `out` (SqvfrHost::texture_widened).
+// False: not widened, or a core without the entry.
+inline bool texture_widened(const SqvfrHost* host, void* texture, SqvfrTextureWidened& out) {
+    out = sized<SqvfrTextureWidened>();
+    if (!host || host->size < offsetof(SqvfrHost, texture_widened) + sizeof(host->texture_widened) ||
+        !host->texture_widened || !texture)
+        return false;
+    return host->texture_widened(texture, &out) != 0;
+}
+
 // The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
 // multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
 // read slot 13, kMultiViewRemapSlot).

@@ -24,6 +24,7 @@
 #include "framegen_wanted.h"
 #include "nvapi_stereo.h"
 #include "object_vtable.h"
+#include "texture_widen.h"
 #include "../log.h"
 #include "../quad/car_lighting.h"
 #include "../games/lmu/dlss_flow_key.h"
@@ -68,6 +69,9 @@ using CreateInputLayoutFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D
 // ID3D11Device's vtable: IUnknown (3), the resources and views (3-10), CreateInputLayout, CreateVertexShader, the
 // geometry shaders (13-14), CreatePixelShader.
 constexpr int kCreateInputLayoutSlot = 11, kCreateVertexShaderSlot = 12, kCreatePixelShaderSlot = 15;
+// Texture widening (texture_widen.h): ID3D11Device::CreateTexture2D, and ID3D11Device3::CreateTexture2D1 (ID3D11Device
+// 43 entries, Device1 7 more, Device2 4, then Device3's first). Replaced only once a rule is first set.
+constexpr int kCreateTexture2DSlot = 5, kCreateTexture2D1Slot = 54;
 
 CreateDeviceFn originalCreateDevice = nullptr;
 CreateDeviceAndSwapChainFn originalCreateDeviceAndSwapChain = nullptr;
@@ -79,6 +83,10 @@ struct HookedDevice {
     CreateVertexShaderFn vertex = nullptr;
     CreatePixelShaderFn pixel = nullptr;
     bool late = false;  // hooked at xrCreateSession, not at its creation: the shaders made before not seen
+    // Texture widening's entries (added to the copy when a rule is first set; null until then).
+    std::atomic<simqvfr::widen::Create2DFn> texture2d{nullptr};
+    std::atomic<simqvfr::widen::Create2D1Fn> texture2d1{nullptr};
+    bool textureEntries = false;  // under hookMutex
 };
 constexpr int kMaxHookedDevices = 8;
 HookedDevice hookedDevices[kMaxHookedDevices];
@@ -1036,11 +1044,59 @@ HRESULT STDMETHODCALLTYPE pixel_shader_entry(ID3D11Device* device, const void* c
         o(true, code, size, *shader);
     return hr;
 }
+// Texture widening: the device's own entry, or the rule's (texture_widen.cpp) while one is set. The service's own
+// creations (its twins never make textures; kept symmetrical with the shaders') pass as asked.
+template <int I>
+HRESULT STDMETHODCALLTYPE texture2d_entry(ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc,
+                                          const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out) {
+    const simqvfr::widen::Create2DFn original = hookedDevices[I].texture2d.load(std::memory_order_acquire);
+    if (!simqvfr::widen::active() || inProbe)
+        return original(device, desc, init, out);
+    return simqvfr::widen::create_2d(device, desc, init, out, original, _ReturnAddress());
+}
+template <int I>
+HRESULT STDMETHODCALLTYPE texture2d1_entry(ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
+                                           const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out) {
+    const simqvfr::widen::Create2D1Fn original = hookedDevices[I].texture2d1.load(std::memory_order_acquire);
+    if (!simqvfr::widen::active() || inProbe)
+        return original(device, desc, init, out);
+    return simqvfr::widen::create_2d1(device, desc, init, out, original, _ReturnAddress());
+}
 #define SIM_QVFR_ENTRIES(fn)                                                                                                {reinterpret_cast<void*>(&fn<0>), reinterpret_cast<void*>(&fn<1>), reinterpret_cast<void*>(&fn<2>),                     reinterpret_cast<void*>(&fn<3>), reinterpret_cast<void*>(&fn<4>), reinterpret_cast<void*>(&fn<5>),                     reinterpret_cast<void*>(&fn<6>), reinterpret_cast<void*>(&fn<7>)}
 void* const kLayoutEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(input_layout_entry);
 void* const kVertexEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(vertex_shader_entry);
 void* const kPixelEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(pixel_shader_entry);
+void* const kTexture2DEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(texture2d_entry);
+void* const kTexture2D1Entries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(texture2d1_entry);
 #undef SIM_QVFR_ENTRIES
+
+std::atomic<bool> textureEntriesWanted{false};  // a widening rule was set: every hooked device gets the entries
+
+// Texture widening's entries added to hooked device `i`'s copy (under hookMutex). The originals land in the device's
+// slots before the new copy is published (ObjectVtable::add), so a call through it finds them.
+bool add_texture_entries(int i) {
+    HookedDevice& h = hookedDevices[i];
+    if (h.textureEntries || !h.vtable.installed())
+        return h.textureEntries;
+    void* original2d = nullptr;
+    void* original2d1 = nullptr;
+    // (the originals are written by add(); read through plain pointers, then published to the atomics before the copy
+    // can be reached: add() publishes the copy last, so the entries are stored first from the module's own vtable)
+    void* const* own = h.vtable.own();
+    h.texture2d.store(reinterpret_cast<simqvfr::widen::Create2DFn>(own[kCreateTexture2DSlot]), std::memory_order_release);
+    const bool has1 = h.vtable.slots() > kCreateTexture2D1Slot;
+    if (has1)
+        h.texture2d1.store(reinterpret_cast<simqvfr::widen::Create2D1Fn>(own[kCreateTexture2D1Slot]),
+                           std::memory_order_release);
+    const bool ok = has1 ? h.vtable.add({{kCreateTexture2DSlot, kTexture2DEntries[i], &original2d},
+                                         {kCreateTexture2D1Slot, kTexture2D1Entries[i], &original2d1}})
+                         : h.vtable.add({{kCreateTexture2DSlot, kTexture2DEntries[i], &original2d}});
+    h.textureEntries = ok;
+    simqvfr::logf("lmu mvr probe: texture creation %s on hooked device %d (texture widening; CreateTexture2D%s)",
+                  ok ? "hooked" : "NOT hooked (its vtable pointer was replaced since?)", i + 1,
+                  has1 ? " and CreateTexture2D1" : " only: no ID3D11Device3 entries");
+    return ok;
+}
 
 // `late`: at xrCreateSession, the session's device if none hooked at its creation (its earlier shaders not seen).
 HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = false) {
@@ -1067,6 +1123,8 @@ HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = f
     }
     if (ok && late)  // its layouts made before now aren't marked: doubled draws look at the bound one
         layoutsToCheck.store(true, std::memory_order_release);
+    if (ok && textureEntriesWanted.load(std::memory_order_acquire))
+        add_texture_entries(hookedCount - 1);
     simqvfr::logf("lmu mvr probe: input layout, vertex and pixel shader creation %s (%s, thread %lu; the device on a "
                   "vtable copy, %zu entries)",
                   ok ? (first ? "hooked" : "hooked on another device too") : "NOT hooked", when,
@@ -1198,6 +1256,15 @@ void mvr_probe_test_creator(bool given, void* module) {
     callerOverride.store(given, std::memory_order_release);
 }
 bool mvr_probe_creator_is_game(void* module, std::string* why) { return creator_is_game(static_cast<HMODULE>(module), why); }
+bool mvr_probe_installed() { return installed.load(std::memory_order_relaxed); }
+int mvr_probe_texture_entries() {
+    textureEntriesWanted.store(true, std::memory_order_release);
+    std::lock_guard guard(hookMutex);
+    int n = 0;
+    for (int i = 0; i < hookedCount; ++i)
+        n += add_texture_entries(i) ? 1 : 0;
+    return n;
+}
 uint64_t mvr_probe_nested_creations() { return nestedCreations.load(std::memory_order_relaxed); }
 __declspec(noinline) void* mvr_probe_test_judge(const void* caller) {
     return module_at(outer_caller(const_cast<void*>(caller)));  // (as a detour calls it: its caller's frame next)

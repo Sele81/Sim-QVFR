@@ -351,8 +351,35 @@ enum {
     SQVFR_MVS_COUNT_LAYOUT_GENERATION = 4,       /* mvr_probe_layout_generation */
     SQVFR_MVS_COUNT_SHADER_GENERATION = 5,       /* mvr_shader_generation */
     SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6, /* mvr_pixel_shader_generation */
-    SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS = 7     /* appended 2026-12-06: pixel shaders given a pixel-position twin */
+    SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS = 7,    /* appended 2026-12-06: pixel shaders given a pixel-position twin */
+    /* Appended 2026-12-06 (an older core answers 0): */
+    SQVFR_MVS_COUNT_TEXTURES_WIDENED = 8,        /* textures texture_widen's rule widened (the process's) */
+    SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES = 9      /* their extra memory, bytes (formats the core doesn't know count 0) */
 };
+
+/* SqvfrHost::texture_widen's rule (appended 2026-12-06; sized: a side reads only what `size` covers). A creation of a
+ * texture (ID3D11Device::CreateTexture2D / ID3D11Device3::CreateTexture2D1) on a device the multi-view shader service
+ * hooked matches when it has at least `minSamples` samples, is exactly `width` x `height` (0, 0: the eye size the core
+ * last offered the game, SqvfrMod::views_offered), one array layer and one mip level, and has any of `bindAny`'s
+ * D3D11_BIND_* bits; it is then made `extraWidth` wider and `extraHeight` taller (past 16384, or refused by D3D11: made as
+ * asked, logged). The core's own creations and the mod's pass as asked. */
+typedef struct SqvfrTextureWidenRule {
+    uint32_t size;
+    uint32_t minSamples;      /* 2: multisampled only */
+    uint32_t width, height;   /* the exact size asked that is widened; 0, 0: the size last offered (views_offered) */
+    uint32_t bindAny;         /* D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL */
+    uint32_t extraWidth, extraHeight; /* pixels added */
+    int32_t reportAskedDesc;  /* 1: GetDesc / GetDesc1 on a widened texture answer the size the game asked for */
+} SqvfrTextureWidenRule;
+
+/* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
+typedef struct SqvfrTextureWidened {
+    uint32_t size;
+    uint32_t askedWidth, askedHeight; /* what the game asked for */
+    uint32_t width, height;           /* what it got */
+    uint32_t format;                  /* DXGI_FORMAT */
+    uint32_t samples;
+} SqvfrTextureWidened;
 
 /* What the core settles at the session's start, for a mod that renders the focus views itself at the D3D12 level
  * (SqvfrFocusImages). `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents (both null in `early`).
@@ -727,6 +754,24 @@ typedef struct SqvfrHost {
      * saves); one line in the log names it. At most 4 saves wait at once and 64 files are written per process. 1 queued;
      * 0 not (as compare_regions refuses, or past those bounds: logged). sqvfr::save_region (mod.hpp) wraps it. */
     int32_t (*save_region)(void* context, void* texture, const int32_t rect[4], const char* tag);
+
+    /* ---- Appended to ABI 1 (2026-12-06): textures created wider than the game asks ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer false). */
+
+    /* For a mod that draws more into the game's own targets than the game does (a focus view beside each eye, in the
+     * same multisampled scene targets): the game's multisampled targets of one size are made wider at their creation,
+     * the game drawing and reading them at the size it asked for (its viewports; Load at integer pixels doesn't move).
+     * Needs the multi-view shader service installed with SQVFR_MVS_KEEP_DEVICE_HOOKS (the textures are seen at their
+     * creation on the devices it hooked). `rule` (sized; null clears it: creations from then on as asked) takes effect
+     * for creations from now on, any thread. 1 taken; 0 not (the log says why: no service, the option off, a rule that
+     * widens nothing). A widened texture's GetDimensions in a shader answers its real size: a reader that scales by it
+     * needs its MS-dims twin (SQVFR_MVS_MS_DIMS_TWINS). sqvfr::texture_widen (mod.hpp) wraps it. */
+    int32_t (*texture_widen)(const SqvfrTextureWidenRule* rule);
+    /* Whether `texture` (an ID3D11Texture2D* or any interface of it, e.g. a view's GetResource) was widened by the rule:
+     * 1 with its sizes in `out` (an out struct: its `size` set by the mod), else 0 (`out` untouched). Any thread.
+     * sqvfr::texture_widened (mod.hpp) wraps it. */
+    int32_t (*texture_widened)(void* texture, SqvfrTextureWidened* out);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

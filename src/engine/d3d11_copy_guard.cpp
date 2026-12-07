@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include "log.h"
+#include "engine/texture_widen_record.h"
 
 namespace simqvfr {
 
@@ -41,7 +42,7 @@ bool copy_extent(ID3D11Resource* resource, UINT sub, CopyExtent& out) {
         if (FAILED(r.As(&t)))
             return false;
         D3D11_TEXTURE2D_DESC d{};
-        t->GetDesc(&d);
+        simqvfr::widen::real_texture_desc(t.Get(), d);  // a widened texture's real size (texture_widen.h)
         const UINT mip = d.MipLevels ? sub % d.MipLevels : 0;
         out = {std::max(1u, d.Width >> mip), std::max(1u, d.Height >> mip), 1};
         return true;

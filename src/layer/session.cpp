@@ -11,6 +11,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/texture_widen.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -170,8 +171,11 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         quad.reportedW = views[0].recommendedImageRectWidth;
         quad.reportedH = views[0].recommendedImageRectHeight;
     }
-    if (stereo)
+    if (stereo) {
+        // The size a mod's texture widening rule of 0, 0 means (engine/texture_widen.h): noted before the game hears it.
+        widen::note_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
         game->views_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
+    }
     if (XR_SUCCEEDED(r) && views && countOutput)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
             logf("xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u", type, i,

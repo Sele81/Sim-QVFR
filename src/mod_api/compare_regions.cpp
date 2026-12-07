@@ -18,6 +18,7 @@
 
 #include "../engine/context_hooks.h"
 #include "../engine/image_compare.h"
+#include "../engine/texture_widen_record.h"
 #include "../log.h"
 #include "../probe/d3d11_capture.h"
 
@@ -243,7 +244,7 @@ bool ready_locked(State& s, ID3D11DeviceContext* context) {
 bool record_region(State& s, ID3D11Texture2D* texture, const int32_t r[4], int outW, int outH,
                    ComPtr<ID3D11Texture2D>& staging, std::string& label, std::string& why, bool* decoded = nullptr) {
     D3D11_TEXTURE2D_DESC d = {};
-    texture->GetDesc(&d);
+    simqvfr::widen::real_texture_desc(texture, d);  // a widened texture's real size (texture_widen.h)
     char text[128];
     std::snprintf(text, sizeof(text), "%dx%d of %ux%u %s x%u", r[2], r[3], d.Width, d.Height, format_name(d.Format),
                   d.SampleDesc.Count);

@@ -96,6 +96,11 @@ void mvr_probe_test_creator(bool given, void* module);  // an HMODULE
 // judged by the first return address on the stack outside them.
 uint64_t mvr_probe_nested_creations();
 uint64_t mvr_probe_stack_judged_creations();
+// mvr_probe_install ran.
+bool mvr_probe_installed();
+// Texture widening (texture_widen.h set_rule): CreateTexture2D and CreateTexture2D1 added to every hooked device's vtable
+// copy, now and for each device hooked from now on. How many devices have them.
+int mvr_probe_texture_entries();
 // The tests: the module a device creation called from `caller` is judged by (after the first session, with the option),
 // the stack walked from here when `caller` lies in d3d11.dll or dxgi.dll. An HMODULE.
 void* mvr_probe_test_judge(const void* caller);

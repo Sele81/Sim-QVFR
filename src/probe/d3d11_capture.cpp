@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../log.h"
+#include "../engine/texture_widen_record.h"
 
 namespace simqvfr {
 namespace {
@@ -79,7 +80,7 @@ bool is_texel32(DXGI_FORMAT f) {
 
 bool d3d11_read_bgra8(ID3D11Texture2D* texture, std::vector<uint8_t>& pixels, unsigned& width, unsigned& height) {
     D3D11_TEXTURE2D_DESC desc;
-    texture->GetDesc(&desc);
+    simqvfr::widen::real_texture_desc(texture, desc);  // a widened texture's real size (texture_widen.h)
     const bool bgra = is_bgra8(desc.Format);
     if (!bgra && !is_rgba8(desc.Format)) {
         logf("d3d11 capture: format %d not saved", static_cast<int>(desc.Format));
@@ -99,7 +100,7 @@ bool d3d11_read_bgra8(ID3D11Texture2D* texture, std::vector<uint8_t>& pixels, un
 bool d3d11_read_texels32(ID3D11Texture2D* texture, std::vector<uint8_t>& texels, unsigned& width, unsigned& height,
                          DXGI_FORMAT& format) {
     D3D11_TEXTURE2D_DESC desc;
-    texture->GetDesc(&desc);
+    simqvfr::widen::real_texture_desc(texture, desc);
     if (!is_texel32(desc.Format))
         return false;
     D3D11_TEXTURE2D_DESC staging = desc;

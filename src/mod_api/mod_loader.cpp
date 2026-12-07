@@ -12,6 +12,7 @@
 #include "../log.h"
 #include "../module_path.h"
 #include "../version_compare.h"
+#include "../engine/texture_widen.h"
 #include "launcher_version.h"
 
 namespace simqvfr::mod_api {
@@ -59,6 +60,7 @@ std::unique_ptr<PluginAdapter> load_mod_dll(const std::wstring& path, const game
         why = std::string("the mod has no ") + SQVFR_MOD_ENTRY_NAME + " export: " + narrow(path);
         return nullptr;
     }
+    widen::own_module(module);  // its own textures are made as it asks (engine/texture_widen.h)
     return PluginAdapter::load(game, entry, why, modId, firstParty);
 }
 
