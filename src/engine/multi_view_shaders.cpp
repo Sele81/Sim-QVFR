@@ -2050,6 +2050,14 @@ int mvr_probe_adoption_patched_entries() { return patchedEntries.load(std::memor
 void* mvr_probe_device_function(int which) {
     return which >= 0 && which < 5 && functionHooks.load(std::memory_order_acquire) ? functionTargets[which] : nullptr;
 }
+std::string mvr_probe_where(const void* address) { return where(address); }
+void* mvr_probe_file_entry(void* module, const void* slot, std::string& why) {
+    if (!module || !slot) {
+        why = "no module or entry";
+        return nullptr;
+    }
+    return pristine_pointer(static_cast<HMODULE>(module), slot, why);
+}
 int mvr_probe_adopted_devices() {
     std::lock_guard guard(hookMutex);
     int n = 0;

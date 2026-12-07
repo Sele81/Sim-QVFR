@@ -418,7 +418,14 @@ enum {
     SQVFR_MVS_COUNT_ADOPTION = 19,               /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: 0 not asked, 1 hooks in, 2 refused */
     SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES = 20, /* d3d11 vtable entries another hooker had overwritten (of 5) */
     /* Appended 2026-12-07 (an older core answers 0) */
-    SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN = 21 /* shaders given kMultiViewShaderSeen (SQVFR_MVS_MARK_SEEN; the process's) */
+    SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN = 21, /* shaders given kMultiViewShaderSeen (SQVFR_MVS_MARK_SEEN; the process's) */
+    /* Appended 2026-12-07 (an older core answers 0): texture_widen's reportAskedDesc at the function level. At the rule's
+     * first widened creation d3d11's own ID3D11Texture2D::GetDesc / ID3D11Texture2D1::GetDesc1 functions are hooked (for
+     * the process's life; never without reportAskedDesc), so a widened texture answers the asked size however GetDesc is
+     * reached; each caller reaching the function past the texture's own vtable entry is said once in the core's log. */
+    SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK = 22,  /* 0 not asked yet, 1 hooked, 2 refused (the core's log says why) */
+    SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE = 23, /* GetDesc(1) calls on widened textures through their own vtable entry */
+    SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE = 24     /* those that reached d3d11's function another way (answered asked) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {
@@ -441,7 +448,8 @@ typedef struct SqvfrTextureWidenRule {
     uint32_t bindAny;         /* D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL; 0xFFFFFFFF: any bind flags (a
                                  multisampled texture always has some: D3D11 refuses one with none) */
     uint32_t extraWidth, extraHeight; /* pixels added */
-    int32_t reportAskedDesc;  /* 1: GetDesc / GetDesc1 on a widened texture answer the size the game asked for */
+    int32_t reportAskedDesc;  /* 1: GetDesc / GetDesc1 on a widened texture answer the size the game asked for (through
+                                 its vtable and, from 2026-12-07, at d3d11's functions: SQVFR_MVS_COUNT_GETDESC_*) */
 } SqvfrTextureWidenRule;
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

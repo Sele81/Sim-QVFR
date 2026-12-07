@@ -214,7 +214,9 @@ pass and switches them in. What each side does:
   from then on `extraWidth` wider and `extraHeight` taller, on the devices the service hooked (so with
   `SQVFR_MVS_KEEP_DEVICE_HOOKS` and the service installed; refused otherwise, the log says why). The game draws and
   reads at the size it asked for (its viewports; `Load` at integer pixels doesn't move); with `reportAskedDesc` the
-  texture's `GetDesc` answers that size too. `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
+  texture's `GetDesc` answers that size too, however it is reached (its vtable, or d3d11's `GetDesc` function called
+  directly through a cached pointer: the core hooks the function at the rule's first widened creation; callers that
+  reach it past the vtable are named in the core's log, `SQVFR_MVS_COUNT_GETDESC_*` count them). `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
   made before the rule, or on a device not hooked, stay as asked: check the targets you see. Null clears the rule.
   D3D11 drops a `CopyResource` or `ResolveSubresource` between a widened texture and one of the asked size (the real
   sizes differ; silently without the debug layer): ask for `SQVFR_D3D11_COPY_RESOURCE`, `_COPY_SUBRESOURCE_REGION`,

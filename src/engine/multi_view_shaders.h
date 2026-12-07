@@ -120,6 +120,13 @@ int mvr_probe_adoption_patched_entries();
 // The hooked function (0 CreateInputLayout, 1 CreateVertexShader, 2 CreatePixelShader, 3 CreateTexture2D,
 // 4 CreateTexture2D1), null when not hooked (the tests compare its code).
 void* mvr_probe_device_function(int which);
+// For texture_widen's GetDesc function hook (the adoption's own helpers, nothing hooked by them): where a code address
+// lies, as the adoption diagnostics say it ("module+0x..", or "in no module" with its bytes and a jump thunk's target);
+// and the pointer d3d11.dll's file holds at `slot` (an entry of a vtable in the module's read-only data), relocated: the
+// module's own entry whatever was written over it since (null with `why`). `module`: the system's d3d11.dll (the file is
+// read once, for the first module asked: the adoption's d3d11.dll and this one are the same).
+std::string mvr_probe_where(const void* address);
+void* mvr_probe_file_entry(void* module, const void* slot, std::string& why);
 // Devices hooked so far (at creation, late or adopted), and of those adopted.
 int mvr_probe_hooked_devices();
 int mvr_probe_adopted_devices();

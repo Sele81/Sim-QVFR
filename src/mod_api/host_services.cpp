@@ -417,6 +417,9 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_ADOPTION: return static_cast<uint64_t>(mvs::mvr_probe_adoption_state());
         case SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES: return static_cast<uint64_t>(mvs::mvr_probe_adoption_patched_entries());
         case SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN: return mvs::mvr_probe_seen_marked();
+        case SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK: return static_cast<uint64_t>(simqvfr::widen::getdesc_hook_state());
+        case SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE: return simqvfr::widen::getdesc_through_vtable();
+        case SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE: return simqvfr::widen::getdesc_past_vtable();
         default: return 0;
     }
 }

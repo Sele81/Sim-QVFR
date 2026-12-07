@@ -8,10 +8,14 @@
 // A widened texture carries a private-data record (kWidenedGuid: the asked and real sizes; no reference held), so
 // texture_widened answers for it while it lives. With reportAskedDesc, its GetDesc (ID3D11Texture2D, vtable entry 10) and
 // GetDesc1 (ID3D11Texture2D1, 11) answer the asked size: the object points at a copy of its class's vtable with those two
-// entries replaced (object_vtable.h; one copy per class, shared by every widened texture, nothing per object).
-// IDXGISurface::GetDesc answers the asked size too (DXGI asks the texture's own GetDesc: WARP, 2026-12-06); D3D11's own
-// views, clears, copies and resolves use the real size (texture_widen_test). The core's own code that reads a game
-// texture's size calls real_texture_desc (texture_widen_record.h).
+// entries replaced (object_vtable.h; one copy per class, shared by every widened texture, nothing per object). And at
+// the rule's first widened creation d3d11's own GetDesc / GetDesc1 FUNCTIONS are hooked too (texture_widen.cpp, for the
+// process's life; only ever for a rule with reportAskedDesc): a caller that reaches the function past the texture's
+// vtable (a cached pointer to it, another hooker's thunk) gets the asked size as well, and each such caller is logged
+// once. IDXGISurface::GetDesc answers the asked size too (DXGI asks the texture's own GetDesc: WARP, 2026-12-06); D3D11's
+// own views, clears, copies and resolves use the real size (texture_widen_test, texture_widen_getdesc_test). The core's
+// own code that reads a game texture's size calls real_texture_desc (texture_widen_record.h: the record's real size put
+// over whatever GetDesc answered).
 #pragma once
 
 #include <d3d11_3.h>
@@ -75,6 +79,20 @@ struct Widened {
 // The record of a texture the rule widened (any interface of a D3D11 texture: its device child's private data). False:
 // not widened (or not a texture).
 bool widened(void* texture, Widened& out);
+
+// The GetDesc function hooks (reportAskedDesc): 0 not asked yet (no widened creation with the option), 1 in, 2 refused
+// (logged). Calls on a widened texture that reached d3d11's GetDesc / GetDesc1 through the texture's own vtable entry
+// (the class copy), past it (a cached pointer, another hooker's thunk: answered by the function hook), and of the latter
+// those whose immediate caller is d3d11.dll's or dxgi.dll's own code.
+int getdesc_hook_state();
+uint64_t getdesc_through_vtable();
+uint64_t getdesc_past_vtable();
+uint64_t getdesc_from_runtime();
+// The tests: a hooked function's address (0..2 GetDesc's, 3..5 GetDesc1's; null: none or not hooked), and the function
+// hooks allowed or not (off: the next widened creation with reportAskedDesc refuses them, the class copies alone answer;
+// on again: asked again at the next one).
+void* getdesc_function(int which);
+void allow_function_hook(bool on);
 
 uint64_t textures_widened();  // since the process started
 // When the rule first matched a creation it saw (QueryPerformanceCounter ticks; 0: none yet), widened or not.

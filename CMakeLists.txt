@@ -953,6 +953,14 @@ target_include_directories(texture_widen_test PRIVATE src src/mod_api ${THIRD_PA
 target_compile_definitions(texture_widen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(texture_widen_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(texture_widen_test PRIVATE sim_qvfr_core d3d11 d3dcompiler dxgi)
+# reportAskedDesc at the function level (tests/texture_widen_getdesc_test.cpp): d3d11's GetDesc / GetDesc1 hooked at the
+# rule's first widened creation (nothing hooked without the option), a cached pointer to the function answering the
+# asked size (refused: the leak reproduced, a CSP-style pass squeezed), the other interfaces, D3D11's own use unaffected.
+sim_qvfr_test(texture_widen_getdesc_test tests/texture_widen_getdesc_test.cpp)
+target_include_directories(texture_widen_getdesc_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(texture_widen_getdesc_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(texture_widen_getdesc_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(texture_widen_getdesc_test PRIVATE sim_qvfr_core d3d11 d3dcompiler dxgi)
 
 # The MS-dims twin (tests/ms_dims_twin_test.cpp): dxbc::add_ms_dims on synthetic shaders and on WARP (Assetto Corsa's
 # depth copy on a widened depth reproduced exactly), the service's SQVFR_MVS_MS_DIMS_TWINS.
@@ -1761,7 +1769,7 @@ set(SIM_QVFR_GPU_TESTS
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
-  multi_view_adopt_cases_test ac_asked_copy_test)
+  multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
