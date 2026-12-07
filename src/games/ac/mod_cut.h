@@ -107,6 +107,10 @@ private:
     void census_lines();
     void outcome_lines(const FrameResult& r);
     void release_copies();
+    void save_pair(ID3D11DeviceContext* context, const char* kind, ID3D11Texture2D* a, const int32_t (&ra)[4],
+                   ID3D11Texture2D* b, const int32_t (&rb)[4]);
+    bool can_verdict() const;
+    void collect_results(ID3D11DeviceContext* context);
     void go_off(const std::string& why);
 
     const SqvfrHost* host_;
@@ -157,14 +161,23 @@ private:
     uint32_t resolveFormat_ = 0;
     void* sceneResource_ = nullptr;
     uint32_t sceneFormat_ = 0;
-    void* finalResource_ = nullptr;  // eye 0's last full-size 8-bit target in its post
+    void* finalResource_ = nullptr;  // the target eye 0's post's last 8-bit pass drew into (so far this frame)
     uint32_t finalFormat_ = 0;
+    bool finalPending_ = false;      // an eye-0 post 8-bit target bound, its first draw not yet seen
+    uint32_t final8Passes_ = 0;      // eye 0's post's 8-bit passes this frame
+    void* finalCopyResource_ = nullptr;  // A's: the cut frame's (compared only)
+    uint32_t finalCopyPasses_ = 0;
+    uint32_t abLines_ = 0, abOtherLines_ = 0;
+    std::vector<SqvfrCompareResult> sceneResults_, finalResults_;  // compare_result's, for the verdict
+    CutResult vpRule_ = CutResult::Kept;  // the rule that cut the viewport applied now
+    SizeCounts scaledVp_;                 // the targets the any-size rule cut, by size
+    std::vector<std::pair<uint32_t, uint32_t>> scaledSaid_;
     EyeCopy sceneCopy_, finalCopy_;
     uint32_t pairs_ = 0, pairsSaid_ = 0;
     bool verdictSaid_ = false;
     // Counters since the session's start (the summaries) and since the last summary.
     struct Counts {
-        uint64_t vpFull = 0, vpMip = 0, scFull = 0, scMip = 0;
+        uint64_t vpFull = 0, vpMip = 0, scFull = 0, scMip = 0, vpScaled = 0, scScaled = 0;
         uint64_t mipLevels[16] = {};
         uint64_t framesCut = 0, framesUncut = 0, framesNoEyes = 0, framesSettling = 0;
         // Each eye's outcome (mod_cut_logic.h) in frames with spans; frames wrong as a whole and the rule's own.

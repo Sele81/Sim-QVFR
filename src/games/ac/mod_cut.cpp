@@ -21,6 +21,11 @@ constexpr uint32_t kOutcomeLines = 8;      // per kind (early, late, broken / ot
 constexpr size_t kNoTwinLines = 30;        // vertex shaders without a twin named, once per session
 constexpr uint32_t kCensusFrames = 3;      // the first frames cutting is allowed in are sampled, then one per summary
 constexpr size_t kCameraReadsMax = 8;
+constexpr uint32_t kAbLines = 4;           // the A/B final's which-texture lines: the first pairs, and the first that differ
+constexpr size_t kScaledLines = 12;        // the any-size rule's sizes named
+constexpr const char* kSceneTag = "ac S1 scene (A cut, B uncut; the game's resolve)";
+constexpr const char* kSceneMsaaTag = "ac S1 scene (A cut, B uncut; the MSAA scene resolved)";
+constexpr const char* kFinalTag = "ac S1 final (A cut, B uncut)";
 
 template <class T> void release(T*& p) {
     if (p)
@@ -219,8 +224,11 @@ void Cut::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     roomCleared_ = false;
     postStartPending_ = -1;
     resolveResource_ = finalResource_ = nullptr;
+    finalPending_ = false;
+    final8Passes_ = 0;
     firstSceneDraw_ = false;
     sqvfr::compare_regions_poll(host_, context);
+    collect_results(context);
     if (!cameraReads_.empty())
         read_cameras(context);
     if (frame && frame % kSummaryEvery == 0)
@@ -304,6 +312,22 @@ void Cut::finish_frame(ID3D11DeviceContext*) {
 
 namespace {
 
+// The median, least and largest of `v` (not empty).
+struct Spread {
+    double median = 0, min = 0, max = 0;
+};
+Spread spread(std::vector<double> v) {
+    Spread s;
+    if (v.empty())
+        return s;
+    std::sort(v.begin(), v.end());
+    s.min = v.front();
+    s.max = v.back();
+    const size_t n = v.size();
+    s.median = n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+    return s;
+}
+
 // Whether a frame that went wrong counts toward the off switch, in words.
 std::string why_counted(const FrameResult& r) {
     if (r.ruleWrong)
@@ -314,6 +338,33 @@ std::string why_counted(const FrameResult& r) {
 }
 
 }  // namespace
+
+// "S1 cut vs uncut (kind): ..." over the results: PASS when the medians of the brightness and of the cell median are
+// within 0.98..1.02 and 0.97..1.03.
+static std::string verdict_line(const char* kind, const std::vector<SqvfrCompareResult>& results) {
+    if (results.empty())
+        return printf_string("S1 cut vs uncut (%s): no compare came back", kind);
+    std::vector<double> bright, cell, diff, mean, p10, p50, p90;
+    const auto ratio = [](double b, double a) { return a > 1e-9 ? b / a : 0.0; };
+    for (const SqvfrCompareResult& r : results) {
+        bright.push_back(r.brightness);
+        cell.push_back(r.cellMedian);
+        diff.push_back(r.differingPct);
+        mean.push_back(ratio(r.meanB, r.meanA));
+        p10.push_back(ratio(r.p10B, r.p10A));
+        p50.push_back(ratio(r.p50B, r.p50A));
+        p90.push_back(ratio(r.p90B, r.p90A));
+    }
+    const Spread b = spread(bright), c = spread(cell), d = spread(diff), m = spread(mean), q10 = spread(p10),
+                 q50 = spread(p50), q90 = spread(p90);
+    const bool pass = b.median >= 0.98 && b.median <= 1.02 && c.median >= 0.97 && c.median <= 1.03;
+    return printf_string("S1 cut vs uncut (%s): %zu pairs: brightness %.4f (%.4f..%.4f), cell median %.4f (%.4f..%.4f), "
+                         "differing %.1f%% (%.1f..%.1f); luminance B / A: mean %.4f (%.4f..%.4f), p10 %.4f, p50 %.4f, "
+                         "p90 %.4f (medians) -> %s (PASS: the medians of brightness within 0.98..1.02 and of cell median "
+                         "within 0.97..1.03)",
+                         kind, results.size(), b.median, b.min, b.max, c.median, c.min, c.max, d.median, d.min, d.max,
+                         m.median, m.min, m.max, q10.median, q50.median, q90.median, pass ? "PASS" : "CHECK");
+}
 
 // The eyes that went otherwise than expected, the first few of each kind (the summaries count them all).
 void Cut::outcome_lines(const FrameResult& r) {
@@ -355,11 +406,12 @@ void Cut::summary(bool once) {
     if (once) {
         log(printf_string("offered %ux%u per eye; the scene target %s; eye rects in the image (view_rect_in_image): eye 0 "
                           "%d,%d %dx%d, eye 1 %d,%d %dx%d (%.1f%% x %.1f%% of it); ac_cut %d, ac_cut_mips %d, ac_cut_every "
-                          "%u, ac_cut_samples %u, ac_off_after %u (read at each session's start)",
+                          "%u, ac_cut_samples %u, ac_off_after %u, ac_cut_any_size %d, ac_cut_save %u (read at each session's start)",
                           W, H, sceneFormat_ ? printf_string("%ux%u %s", boundW_, boundH_, format_name(sceneFormat_).c_str()).c_str() : "not seen yet",
                           eye_[0].x, eye_[0].y, eye_[0].w, eye_[0].h, eye_[1].x, eye_[1].y, eye_[1].w, eye_[1].h,
                           W ? 100.0 * eye_[0].w / W : 0.0, H ? 100.0 * eye_[0].h / H : 0.0, settings_.cut ? 1 : 0,
-                          settings_.mips ? 1 : 0, settings_.every, settings_.samples, settings_.offAfter));
+                          settings_.mips ? 1 : 0, settings_.every, settings_.samples, settings_.offAfter,
+                          settings_.anySize ? 1 : 0, settings_.save));
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -395,10 +447,12 @@ void Cut::summary(bool once) {
                       settings_.offAfter ? std::to_string(settings_.offAfter).c_str() : "never (ac_off_after 0)",
                       tracker_.struct_run(), Tracker::kOffAfter,
                       u(counts_.postStartChanged), u(tracker_.shape_changes())));
-    log(printf_string("summary frame %llu: viewports cut %llu (whole image) + %llu (mip levels %s), scissors cut %llu + "
-                      "%llu; left as they were in the eyes' scene parts: viewports %s; scissors %s; rooms cleared %llu",
+    log(printf_string("summary frame %llu: viewports cut %llu (whole image) + %llu (mip levels %s) + %llu (any size, "
+                      "ac_cut_any_size %d: %s), scissors cut %llu + %llu + %llu; left as they were in the eyes' scene "
+                      "parts: viewports %s; scissors %s; rooms cleared %llu",
                       u(current_), u(counts_.vpFull), u(counts_.vpMip), levels.empty() ? "none" : levels.c_str(),
-                      u(counts_.scFull), u(counts_.scMip), keptVp_.text().c_str(), keptSc_.text().c_str(),
+                      u(counts_.vpScaled), settings_.anySize ? 1 : 0, scaledVp_.text().c_str(), u(counts_.scFull),
+                      u(counts_.scMip), u(counts_.scScaled), keptVp_.text().c_str(), keptSc_.text().c_str(),
                       u(counts_.roomClears)));
     size_t without = 0;
     for (const auto& [vs, info] : shaders_) {
@@ -457,10 +511,9 @@ void Cut::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     }
     if (event == BindEvent::Post)
         post_started(context);
-    if (tracker_.phase() == Phase::Post && tracker_.eye() == 0 && kind == BindKind::Final8) {
-        finalResource_ = boundResource_;
-        finalFormat_ = colour.format;
-    }
+    // Eye 0's final: the eye-size 8-bit target its post's LAST 8-bit pass drew into (taken at that pass's first draw:
+    // a bind without a draw changes nothing), the texture OpenComposite copies.
+    finalPending_ = tracker_.phase() == Phase::Post && tracker_.eye() == 0 && kind == BindKind::Final8;
     if (tracker_.broken())
         cutFrame_ = false;
     reapply(context);
@@ -519,6 +572,12 @@ void Cut::on_draw(void* c) {
     tick(context);
     if (!drawnSinceBind_) {
         drawnSinceBind_ = true;
+        if (finalPending_) {
+            finalPending_ = false;
+            finalResource_ = boundResource_;
+            finalFormat_ = boundFormat_;
+            ++final8Passes_;
+        }
         // The scene back after the post (a draw into a scene target bound in it): its viewport and scissor cut before
         // this draw goes on. A scene bind without a draw (the game's at each eye's end) changed nothing.
         if (tracker_.pass_drawn() == BindEvent::Resume) {
@@ -543,6 +602,7 @@ void Cut::on_draw(void* c) {
 
 void Cut::on_clear_state(void* c) {
     tick(static_cast<ID3D11DeviceContext*>(c));
+    finalPending_ = false;
     gameVpCount_ = gameScCount_ = 0;
     vpCut_ = scCut_ = false;
     boundRtv_ = boundResource_ = nullptr;
@@ -556,13 +616,15 @@ bool Cut::filter_viewports(uint32_t count, const void* in, void* out, bool count
     Rect r;
     int level = 0;
     const int e = tracker_.eye();
+    Rounding how = Rounding::Round;
     const CutResult result = cut_rect(v->TopLeftX, v->TopLeftY, v->Width, v->Height, boundW_, boundH_, tracker_.width(),
-                                      tracker_.height(), eye_[e], settings_.mips, r, level);
+                                      tracker_.height(), eye_[e], settings_.mips, r, level, settings_.anySize, &how);
     if (result == CutResult::Kept) {
         if (countThem)
             keptVp_.add(static_cast<uint32_t>(v->Width), static_cast<uint32_t>(v->Height));
         return false;
     }
+    vpRule_ = result;
     auto* o = static_cast<D3D11_VIEWPORT*>(out);
     *o = *v;
     o->TopLeftX = static_cast<float>(r.x);
@@ -577,6 +639,17 @@ bool Cut::filter_viewports(uint32_t count, const void* in, void* out, bool count
     if (countThem) {
         if (result == CutResult::Full) {
             ++counts_.vpFull;
+        } else if (result == CutResult::Scaled) {
+            ++counts_.vpScaled;
+            scaledVp_.add(boundW_, boundH_);
+            if (scaledSaid_.size() < kScaledLines &&
+                std::find(scaledSaid_.begin(), scaledSaid_.end(), std::make_pair(boundW_, boundH_)) == scaledSaid_.end()) {
+                scaledSaid_.emplace_back(boundW_, boundH_);
+                log(printf_string("any-size rule: a whole-target viewport on %ux%u (of the %ux%u image) cut to %d,%d %dx%d "
+                                  "(scale %s; frame %llu, eye %d; said once per size)",
+                                  boundW_, boundH_, tracker_.width(), tracker_.height(), r.x, r.y, r.w, r.h,
+                                  rounding_name(how), static_cast<unsigned long long>(current_), e));
+            }
         } else {
             ++counts_.vpMip;
             ++counts_.mipLevels[std::min(level, 15)];
@@ -594,7 +667,7 @@ bool Cut::filter_scissors(uint32_t count, const void* in, void* out, bool countT
     const int e = tracker_.eye();
     const CutResult result = cut_rect(s->left, s->top, static_cast<double>(s->right) - s->left,
                                       static_cast<double>(s->bottom) - s->top, boundW_, boundH_, tracker_.width(),
-                                      tracker_.height(), eye_[e], settings_.mips, r, level);
+                                      tracker_.height(), eye_[e], settings_.mips, r, level, settings_.anySize);
     if (result == CutResult::Kept) {
         if (countThem)
             keptSc_.add(static_cast<uint32_t>(std::max<LONG>(0, s->right - s->left)),
@@ -608,7 +681,7 @@ bool Cut::filter_scissors(uint32_t count, const void* in, void* out, bool countT
     o->bottom = r.y + r.h;
     eyeCut_[e] = true;
     if (countThem)
-        ++(result == CutResult::Full ? counts_.scFull : counts_.scMip);
+        ++(result == CutResult::Full ? counts_.scFull : result == CutResult::Scaled ? counts_.scScaled : counts_.scMip);
     return true;
 }
 
@@ -722,8 +795,8 @@ void Cut::after_post_start_pass(ID3D11DeviceContext* context) {
         const int32_t a[4] = {sceneCopy_.full ? eye_[0].x : 0, sceneCopy_.full ? eye_[0].y : 0, eye_[0].w, eye_[0].h};
         const int32_t b[4] = {0, 0, static_cast<int32_t>(tracker_.width()), static_cast<int32_t>(tracker_.height())};
         sqvfr::compare_regions(host_, context, sceneCopy_.texture, a, texture, b,
-                               identified ? "ac S1 scene (A cut, B uncut; the game's resolve)"
-                                          : "ac S1 scene (A cut, B uncut; the MSAA scene resolved)");
+                               identified ? kSceneTag : kSceneMsaaTag);
+        save_pair(context, "scene", sceneCopy_.texture, a, texture, b);
     }
     texture->Release();
 }
@@ -739,24 +812,78 @@ void Cut::eye0_final_done(ID3D11DeviceContext* context) {
         !texture)
         return;
     if (beforeUncut_ && cutFrame_ && eyeCut_[0]) {
-        if (copy_region(context, texture, eye_[0], finalCopy_, false, finalFormat_))
+        if (copy_region(context, texture, eye_[0], finalCopy_, false, finalFormat_)) {
             finalCopy_.frame = current_;
+            finalCopyResource_ = finalResource_;
+            finalCopyPasses_ = final8Passes_;
+        }
     } else if (uncutFrame_ && finalCopy_.texture && finalCopy_.frame + 1 == current_) {
         const int32_t a[4] = {0, 0, eye_[0].w, eye_[0].h};
         const int32_t b[4] = {0, 0, static_cast<int32_t>(tracker_.width()), static_cast<int32_t>(tracker_.height())};
-        if (sqvfr::compare_regions(host_, context, finalCopy_.texture, a, texture, b, "ac S1 final (A cut, B uncut)")) {
+        const bool same = finalCopyResource_ == finalResource_ && finalCopyPasses_ == final8Passes_;
+        if (abLines_ < kAbLines || (!same && abOtherLines_++ < kAbLines)) {
+            ++abLines_;
+            log(printf_string("A/B final, frames %llu (cut) and %llu (uncut): A = eye 0's corner %dx%d of the 8-bit target its "
+                              "post's last 8-bit pass drew into (pass %u of %u, texture %p), copied at eye 1's start; B = "
+                              "the whole of the uncut frame's (pass %u of %u, texture %p), at the same point: %s",
+                              static_cast<unsigned long long>(current_ - 1), static_cast<unsigned long long>(current_),
+                              eye_[0].w, eye_[0].h, finalCopyPasses_, finalCopyPasses_, finalCopyResource_,
+                              final8Passes_, final8Passes_, finalResource_,
+                              same ? "the same texture, after the same pass" : "NOT the same texture or pass"));
+        }
+        if (sqvfr::compare_regions(host_, context, finalCopy_.texture, a, texture, b, kFinalTag)) {
+            save_pair(context, "final", finalCopy_.texture, a, texture, b);
             ++pairs_;
-            if (pairs_ >= settings_.samples && !verdictSaid_) {
+            if (pairs_ >= settings_.samples && !verdictSaid_ && !can_verdict()) {
                 verdictSaid_ = true;
                 log(printf_string("S1 cut vs uncut: %u A/B pairs compared (the \"compare ac S1 final\" and \"compare ac S1 "
-                                  "scene\" lines); no verdict line: the mod can't get the compares' numbers back "
-                                  "(SqvfrHost::compare_regions only logs them; PASS would be brightness 0.98..1.02 and cell "
-                                  "median 0.97..1.03)",
+                                  "scene\" lines); no verdict line: this core can't give the compares' numbers back "
+                                  "(no SqvfrHost::compare_result; PASS would be brightness 0.98..1.02 and cell median "
+                                  "0.97..1.03)",
                                   pairs_));
             }
         }
     }
     texture->Release();
+}
+
+// The first ac_cut_save pairs' regions saved as images (SqvfrHost::save_region; a developer's switch, off by default).
+void Cut::save_pair(ID3D11DeviceContext* context, const char* kind, ID3D11Texture2D* a, const int32_t (&ra)[4],
+                    ID3D11Texture2D* b, const int32_t (&rb)[4]) {
+    if (pairs_ >= settings_.save)
+        return;
+    const std::string base = printf_string("ac-S1-%s-pair%u-frame%llu", kind, pairs_ + 1,
+                                           static_cast<unsigned long long>(current_));
+    const bool okA = sqvfr::save_region(host_, context, a, ra, (base + "-A-cut").c_str());
+    const bool okB = sqvfr::save_region(host_, context, b, rb, (base + "-B-uncut").c_str());
+    log(printf_string("ac_cut_save: %s pair %u: A (the cut frame's eye-0 corner) %s, B (the uncut frame's whole image) %s "
+                      "(the \"save\" lines name the files, in the captures folder)",
+                      kind, pairs_ + 1, okA ? "queued" : "not queued", okB ? "queued" : "not queued"));
+}
+
+bool Cut::can_verdict() const {
+    return host_ && host_->size >= offsetof(SqvfrHost, compare_result) + sizeof(host_->compare_result) &&
+           host_->compare_result;
+}
+
+// The compares that came back (SqvfrHost::compare_result), kept by kind; after ac_cut_samples final pairs, one verdict
+// line per kind.
+void Cut::collect_results(ID3D11DeviceContext* context) {
+    if (!can_verdict())
+        return;
+    SqvfrCompareResult r;
+    for (const char* tag : {kSceneTag, kSceneMsaaTag})
+        while (sqvfr::compare_result(host_, context, tag, r))
+            if (sceneResults_.size() < CutSettings::kMaxSamples)
+                sceneResults_.push_back(r);
+    while (sqvfr::compare_result(host_, context, kFinalTag, r))
+        if (finalResults_.size() < CutSettings::kMaxSamples)
+            finalResults_.push_back(r);
+    if (verdictSaid_ || finalResults_.size() < settings_.samples)
+        return;
+    verdictSaid_ = true;
+    log(verdict_line("scene", sceneResults_));
+    log(verdict_line("final", finalResults_));
 }
 
 // `r` of `source` into `copy`'s own texture (made or remade at that size and format, shader-readable for the compare);
@@ -988,7 +1115,8 @@ std::string Cut::pass_note() const {
     else
         note = printf_string("[side eye %d after group %u]", e, tracker_.group());
     if (vpCut_)
-        note += printf_string(" [cut %.0f,%.0f %.0fx%.0f]", appliedVp_[0], appliedVp_[1], appliedVp_[2], appliedVp_[3]);
+        note += printf_string(" [cut %.0f,%.0f %.0fx%.0f%s]", appliedVp_[0], appliedVp_[1], appliedVp_[2], appliedVp_[3],
+                              vpRule_ == CutResult::Scaled ? " by the any-size rule" : "");
     else
         note += cutting() ? " [kept]" : cutFrame_ ? " [kept: not cutting here]" : " [kept: frame not cut]";
     return note;

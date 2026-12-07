@@ -19,7 +19,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.2.2";
+constexpr const char* kVersion = "0.2.3";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
@@ -89,10 +89,12 @@ public:
             }
             cut_.started(true);
             log(acmod::printf_string("ac: QVFR started: each eye in its image's corner (%.1f%% x %.1f%% of it, the launch's "
-                                     "layout); ac_cut %d, ac_cut_mips %d, ac_cut_every %u, ac_cut_samples %u, ac_off_after %u",
+                                     "layout); ac_cut %d, ac_cut_mips %d, ac_cut_any_size %d, ac_cut_every %u, ac_cut_samples %u, "
+                                     "ac_off_after %u, ac_cut_save %u",
                                      r.width / 10.0, r.height / 10.0, cut_.settings().cut ? 1 : 0,
-                                     cut_.settings().mips ? 1 : 0, cut_.settings().every, cut_.settings().samples,
-                                     cut_.settings().offAfter));
+                                     cut_.settings().mips ? 1 : 0, cut_.settings().anySize ? 1 : 0,
+                                     cut_.settings().every, cut_.settings().samples, cut_.settings().offAfter,
+                                     cut_.settings().save));
         });
         return ok;
     }
@@ -179,7 +181,8 @@ private:
         cut_.configure(acmod::cut_settings(toggle("ac_cut"), toggle("ac_cut_mips"),
                                            sqvfr::setting_int(host_, "ac_cut_every", -1),
                                            sqvfr::setting_int(host_, "ac_cut_samples", -1),
-                                           sqvfr::setting_int(host_, "ac_off_after", -1)));
+                                           sqvfr::setting_int(host_, "ac_off_after", -1), toggle("ac_cut_any_size"),
+                                           sqvfr::setting_int(host_, "ac_cut_save", -1)));
     }
     int toggle(const char* key) const {
         std::string v;
@@ -194,9 +197,14 @@ private:
             return;
         mvsTried_ = true;
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
+        // The game makes the device it renders with during loading, after OpenComposite's first session: device creation
+        // stays hooked past it (only the game's own devices hooked then), so that device's shaders get their twins from
+        // its creation. An older core ignores the option (the device hooked late, as before).
+        if (host_->multi_view_shaders_option)
+            host_->multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1);
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
-        log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s); not "
-                                 "bound in S1",
+        log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; device "
+                                 "creation kept hooked past the first session, SQVFR_MVS_KEEP_DEVICE_HOOKS); not bound in S1",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay"));
     }

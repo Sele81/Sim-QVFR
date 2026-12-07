@@ -767,6 +767,43 @@ int SIM_QVFR_TEST_MAIN() {
         check(kept.total == 21 && kept.sizes.size() == SizeCounts::kNamed && kept.others == 8 &&
                   kept.text().find("32x32 (2)") == 0,
               "the kept sizes counted, the first 12 named");
+
+        // The any-size rule (ac_cut_any_size): a whole-target viewport on a target of any other size, the eye's rect
+        // scaled as the game scaled the image to the target.
+        {
+            const uint32_t IW = 5200, IH = 4176;
+            const Rect e = {0, 0, 2594, 2083};
+            Rounding how = Rounding::PerAxis;
+            check(cut_rect(0, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Scaled &&
+                      how == Rounding::Ceil && r.x == 0 && r.y == 0 && r.w == 1816 && r.h == 1459,
+                  "0.7 of 5200x4176 (3640x2924, 2923.2 rounded up): scale 0.7, ceil: the eye 1816x1459");
+            check(cut_rect(0, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level) == CutResult::Kept,
+                  "the same without ac_cut_any_size: kept (as before)");
+            check(cut_rect(0, 0, 32, 32, 32, 32, IW, IH, e, true, r, level, true, &how) == CutResult::Scaled &&
+                      how == Rounding::PerAxis && r.w == 16 && r.h == 16,
+                  "32x32 (no one scale gives both axes): each axis its own ratio, rounded: 16x16");
+            check(cut_rect(0, 0, 2600, 2088, 2600, 2088, IW, IH, e, true, r, level, true, &how) == CutResult::Mip &&
+                      level == 1 && r.w == 1297,
+                  "a mip level stays the mip rule's (the special case)");
+            check(cut_rect(0, 0, 2600, 2088, 2600, 2088, IW, IH, e, false, r, level, true, &how) == CutResult::Scaled &&
+                      r.w == 1297 && r.h == 1042,
+                  "the same level with ac_cut_mips off: the any-size rule (scale 0.5, rounded: 1297x1042)");
+            // Odd sizes: 5190x4168 at 0.75 (3892.5 floored) and 1/3 (1730 x 1389.33 rounded).
+            const Rect odd = {0, 0, 2595, 2084};
+            check(cut_rect(0, 0, 3892, 3126, 3892, 3126, 5190, 4168, odd, true, r, level, true, &how) ==
+                          CutResult::Scaled &&
+                      how != Rounding::PerAxis && std::abs(r.w - 1946) <= 1 && std::abs(r.h - 1563) <= 1,
+                  "odd: 3892x3126 of 5190x4168 (0.75): one scale, the eye ~1946x1563");
+            check(cut_rect(0, 0, 1730, 1389, 1730, 1389, 5190, 4168, odd, true, r, level, true, &how) ==
+                          CutResult::Scaled &&
+                      how == Rounding::Round && r.w == 865 && r.h == 695,
+                  "odd: 1730x1389 of 5190x4168 (a third, rounded): the eye 865x695");
+            check(cut_rect(0, 0, 100, 50, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Kept &&
+                      cut_rect(1, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Kept,
+                  "not the whole target, or not at 0,0: kept");
+            const Rect inside = scaled_rect({0, 0, 5200, 4176}, 7, 5, IW, IH, how);
+            check(inside.w >= 1 && inside.h >= 1 && inside.w <= 7 && inside.h <= 5, "scaled rects stay inside the target");
+        }
     }
 
     // ---- The eyes' rects as the layer lays them out (views4_rect_beside: view_rect_in_image's maths) ----
@@ -807,7 +844,11 @@ int SIM_QVFR_TEST_MAIN() {
                   left_span(0.06f, 0.06f, -1.1, 0.9) == -1 && left_span(0.06f, -0.06f, -1.0, 1.0) == -1,
               "the left eye's span by the off-axis term's sign (DirectX's off-centre projection)");
         const CutSettings d = cut_settings(-1, -1, -1, -1);
-        check(d.cut && d.mips && d.every == 90 && d.samples == 8, "unset: cut, mips cut, an uncut frame every 90, 8 pairs");
+        check(d.cut && d.mips && d.every == 90 && d.samples == 8 && d.anySize && d.save == 0,
+              "unset: cut, mips cut, any size cut, an uncut frame every 90, 8 pairs, nothing saved");
+        const CutSettings sv = cut_settings(-1, -1, -1, -1, -1, 0, 2), sb = cut_settings(-1, -1, -1, -1, -1, 1, 999);
+        check(!sv.anySize && sv.save == 2 && sb.anySize && sb.save == CutSettings::kMaxSave,
+              "ac_cut_any_size and ac_cut_save as given, the saves clamped");
         const CutSettings o = cut_settings(0, 0, 0, 0);
         const CutSettings big = cut_settings(1, 1, 99999999, 99999);
         check(!o.cut && !o.mips && o.every == 0 && o.samples == 1 && big.every == CutSettings::kMaxEvery &&

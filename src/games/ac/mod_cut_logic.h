@@ -490,29 +490,82 @@ inline Rect scale_rect(const Rect& r, int k, bool ceilX, bool ceilY) {
 }
 
 // What the cut does with one viewport or scissor rect.
-enum class CutResult { Kept, Full, Mip };
+enum class CutResult { Kept, Full, Mip, Scaled };
+
+// How the any-size rule rounded (scaled_rect): one scale for both axes with floor, round or ceil (the one that gives
+// the target's own size from the full size), or each axis its own ratio, rounded (no one scale gives both).
+enum class Rounding { Floor, Round, Ceil, PerAxis };
+inline const char* rounding_name(Rounding r) {
+    return r == Rounding::Floor ? "floor" : r == Rounding::Round ? "round" : r == Rounding::Ceil ? "ceil" : "per axis";
+}
+
+// The any-size rule (ac_cut_any_size): the eye's rect on a tw x th target that isn't the full W x H image, scaled as the
+// game scaled the image to the target. The scale s is tw / W or else th / H, and the rounding the first of round, floor
+// and ceil with which W * s and H * s both give the target's size (3640 x 2924 of 5200 x 4176: s 0.7, ceil, as 2923.2
+// became 2924); the eye's x, y, width and height are scaled by s and rounded the same way. When no one scale gives both
+// (32 x 32 of a non-square image), each axis its own ratio (tw / W, th / H), rounded to nearest. At least 1 pixel, inside
+// the target.
+inline Rect scaled_rect(const Rect& eye, uint32_t tw, uint32_t th, uint32_t W, uint32_t H, Rounding& how) {
+    const auto apply = [](double v, Rounding r) {
+        constexpr double e = 1e-6;
+        return static_cast<int64_t>(r == Rounding::Floor ? std::floor(v + e) : r == Rounding::Ceil ? std::ceil(v - e)
+                                                                                                    : std::floor(v + 0.5));
+    };
+    double sx = static_cast<double>(tw) / W, sy = static_cast<double>(th) / H;
+    how = Rounding::PerAxis;
+    bool found = false;
+    for (double s : {sx, sy}) {
+        for (Rounding r : {Rounding::Round, Rounding::Floor, Rounding::Ceil})
+            if (apply(W * s, r) == tw && apply(H * s, r) == th) {
+                how = r;
+                sx = sy = s;
+                found = true;
+                break;
+            }
+        if (found)
+            break;
+    }
+    const Rounding r = found ? how : Rounding::Round;
+    Rect o;
+    o.x = static_cast<int32_t>(std::clamp<int64_t>(apply(std::max(eye.x, 0) * sx, r), 0, tw - 1));
+    o.y = static_cast<int32_t>(std::clamp<int64_t>(apply(std::max(eye.y, 0) * sy, r), 0, th - 1));
+    o.w = static_cast<int32_t>(std::clamp<int64_t>(apply(eye.w * sx, r), 1, static_cast<int64_t>(tw) - o.x));
+    o.h = static_cast<int32_t>(std::clamp<int64_t>(apply(eye.h * sy, r), 1, static_cast<int64_t>(th) - o.y));
+    return o;
+}
 
 // A rect (x, y, w, h, floats for a viewport) on the bound target of tw x th: exactly 0,0 W x H on a full-size target
 // becomes the eye's rect; with `mips`, exactly 0,0 tw x th on a target that is a mip level of the full size becomes the
-// eye's rect at that level; anything else is kept. `out` the rect to use; `level` the mip level (0 for Full).
+// eye's rect at that level; with `anySize`, exactly 0,0 tw x th on any other target becomes the eye's rect scaled to it
+// (scaled_rect; `how` its rounding); anything else is kept. `out` the rect to use; `level` the mip level (0 otherwise).
 inline CutResult cut_rect(double x, double y, double w, double h, uint32_t tw, uint32_t th, uint32_t W, uint32_t H,
-                          const Rect& eye, bool mips, Rect& out, int& level) {
+                          const Rect& eye, bool mips, Rect& out, int& level, bool anySize = false,
+                          Rounding* how = nullptr) {
     level = 0;
-    if (x != 0 || y != 0 || !tw || !th || eye.w <= 0 || eye.h <= 0)
+    if (x != 0 || y != 0 || !tw || !th || !W || !H || eye.w <= 0 || eye.h <= 0)
         return CutResult::Kept;
     if (tw == W && th == H && w == W && h == H) {
         out = eye;
         return CutResult::Full;
     }
-    if (!mips || w != tw || h != th)
+    if (w != tw || h != th || (tw == W && th == H))
         return CutResult::Kept;
-    bool cx = false, cy = false;
-    const int k = mip_level(tw, th, W, H, cx, cy);
-    if (k < 1)
+    if (mips) {
+        bool cx = false, cy = false;
+        const int k = mip_level(tw, th, W, H, cx, cy);
+        if (k >= 1) {
+            level = k;
+            out = scale_rect(eye, k, cx, cy);
+            return CutResult::Mip;
+        }
+    }
+    if (!anySize)
         return CutResult::Kept;
-    level = k;
-    out = scale_rect(eye, k, cx, cy);
-    return CutResult::Mip;
+    Rounding r = Rounding::Round;
+    out = scaled_rect(eye, tw, th, W, H, r);
+    if (how)
+        *how = r;
+    return CutResult::Scaled;
 }
 
 // Distinct sizes, counted, the first kNamed named (the viewports and scissors left as they were).
@@ -570,15 +623,19 @@ inline int left_span(float offAxis0, float offAxis1, double tanLeft0, double tan
 struct CutSettings {
     bool cut = true;          // ac_cut
     bool mips = true;         // ac_cut_mips
+    bool anySize = true;      // ac_cut_any_size: a whole-target viewport on a target of any other size scaled too
+    uint32_t save = 0;        // ac_cut_save: the first N A/B pairs saved as images (a developer's diagnostic; 0 none)
     uint32_t every = 90;      // ac_cut_every (0: never uncut)
     uint32_t samples = 8;     // ac_cut_samples
     uint32_t offAfter = 30;   // ac_off_after: frames of a stable-shape rule failure before QVFR goes off (0: never)
     static constexpr uint32_t kMaxEvery = 100000;
     static constexpr uint32_t kMaxSamples = 1000;
+    static constexpr uint32_t kMaxSave = 8;
 };
 
 // The settings as given (each -1 when unset), clamped.
-inline CutSettings cut_settings(int cut, int mips, long long every, long long samples, long long offAfter = -1) {
+inline CutSettings cut_settings(int cut, int mips, long long every, long long samples, long long offAfter = -1,
+                                int anySize = -1, long long save = -1) {
     CutSettings s;
     if (cut >= 0)
         s.cut = cut != 0;
@@ -590,6 +647,10 @@ inline CutSettings cut_settings(int cut, int mips, long long every, long long sa
         s.samples = static_cast<uint32_t>(std::clamp<long long>(samples, 1, CutSettings::kMaxSamples));
     if (offAfter >= 0)
         s.offAfter = static_cast<uint32_t>(std::min<long long>(offAfter, CutSettings::kMaxEvery));
+    if (anySize >= 0)
+        s.anySize = anySize != 0;
+    if (save >= 0)
+        s.save = static_cast<uint32_t>(std::min<long long>(save, CutSettings::kMaxSave));
     return s;
 }
 

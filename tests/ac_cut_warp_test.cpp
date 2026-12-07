@@ -302,6 +302,7 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_cut_every", L"4", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_cut_samples", L"2", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_cut_save", L"1", ini.c_str());  // the first pair saved (a developer's switch)
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a driving frame described, mid-cut
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
@@ -469,10 +470,19 @@ int SIM_QVFR_TEST_MAIN() {
     check(same >= 3 && dim >= 3 && sameScene >= 3 && dimScene >= 3 && same + dim == static_cast<int>(finals.size()) &&
               sameScene + dimScene == static_cast<int>(scenes.size()) && log.find("not queued") == std::string::npos,
           what);
-    check(has("ac mvr: S1 cut vs uncut: 2 A/B pairs compared") && has("PASS would be brightness 0.98..1.02"),
-          "after ac_cut_samples pairs, the pairs' line (the verdict's thresholds named)");
+    check(has("ac mvr: S1 cut vs uncut (scene): ") && has("ac mvr: S1 cut vs uncut (final): ") &&
+              has("(PASS: the medians of brightness within 0.98..1.02 and of cell median within 0.97..1.03)") &&
+              has("luminance B / A: mean "),
+          "after ac_cut_samples pairs, the mod's own verdict per kind (compare_result), its thresholds named");
+    check(has("A/B final, frames ") && has("the same texture, after the same pass") &&
+              !has("NOT the same texture or pass"),
+          "the A/B final: A and B the same texture, after eye 0's post's last 8-bit pass");
+    check(has("ac_cut_save: final pair 1: A (the cut frame's eye-0 corner) queued, B (the uncut frame's whole image) queued") &&
+              has("ac_cut_save: scene pair 1: A ") && has("save ac-S1-final-pair1-frame") && has("-A-cut: written ") &&
+              has("-B-uncut: written ") && !has("ac_cut_save: final pair 2"),
+          "ac_cut_save=1: the first pair's four regions saved as PNGs, named in the log, no more");
     check(has("cell median ratio") && has("differing ") && has("more than 10%"), "each compare line: cells and tolerance");
-    check(has("ac mvr: multi-view shader service installed (twins at vertex slot 8, pixel slot 9)") &&
+    check(has("ac mvr: multi-view shader service installed (twins at vertex slot 8, pixel slot 9; device creation kept") &&
               log.find("multi-view shader service installed") == log.rfind("multi-view shader service installed"),
           "the multi-view shader service installed once, its twins at slots 8 and 9");
     check(has("vertex shaders seen in the eyes' scene groups") && has(": 1, 1 with the ") && has("at slot 8, 0 without") &&

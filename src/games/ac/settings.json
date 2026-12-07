@@ -22,6 +22,14 @@
       "enable_if": { "key": "ac_cut", "equals": true }
     },
     {
+      "key": "ac_cut_any_size",
+      "type": "toggle",
+      "label": "Cut the scene's other-size passes too",
+      "help": "A pass the scene draws over the whole of a smaller target of any other size (0.7 of the image, for one) follows the eye's corner, scaled as that target was.",
+      "default": true,
+      "enable_if": { "key": "ac_cut", "equals": true }
+    },
+    {
       "key": "ac_cut_every",
       "type": "number",
       "label": "An uncut frame every",
