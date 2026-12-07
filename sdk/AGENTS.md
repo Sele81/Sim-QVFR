@@ -222,6 +222,14 @@ pass and switches them in. What each side does:
   `sqvfr::kMultiViewMsDimsTwin`, which answers those sizes from the pixel slot's constant buffer: bind
   `sqvfr::MultiViewPixelConstants` there (the pixel-position remap's four rows, then one row per texture register,
   `sqvfr::multi_view_ms_dims`) with the asked size and swap the twin in for that draw.
+- **Shaders made before the service saw the device** (appended after ABI 1 froze; off by default). An adopted device's
+  (or one hooked late) shaders made before that have no twins and no marks, and their bytecode can't be had.
+  `multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1)` before the game makes its shaders: every vertex and pixel shader
+  whose creation the service examines carries `sqvfr::kMultiViewShaderSeen` (a UINT 1; never the service's own twins),
+  so a shader without it was made unseen. Such a shader that reads a widened texture's size can't be twinned: change
+  what it reads instead (Assetto Corsa's mod binds an asked-size, per-sample copy of the widened texture for its draw,
+  `src/games/ac/mod_asked_copy.h`). `multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN)` counts the marks
+  (0 from an older core, which ignores the option: then treat every shader as seen).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
