@@ -262,6 +262,8 @@ void Cut::finish_frame(ID3D11DeviceContext*) {
     }
     for (uint32_t e = 0; e < r.kept(); ++e) {
         const EyeRun& x = r.run[e];
+        if (e < 2)
+            ++counts_.eyeOutcome[e][static_cast<int>(x.outcome)];
         counts_.resumes += x.resumes;
         counts_.postStartChanged += x.afterLastChanged ? 1 : 0;
         switch (x.outcome) {
@@ -282,10 +284,14 @@ void Cut::finish_frame(ID3D11DeviceContext*) {
                                                             outcome_name(r.run[1].outcome));
     }
     counts_.framesRuleWrong += r.ruleWrong ? 1 : 0;
-    if (tracker_.wrong_run() >= Tracker::kOffAfter && !off_.load())
-        go_off(printf_string("%u frames in a row of the same shape (%s) went wrong although the scene groups were as "
-                             "expected (the last: %s; one span a frame is single-pass stereo)",
-                             tracker_.wrong_run(), tracker_.shape_text().c_str(), lastWrong_.c_str()));
+    if (settings_.offAfter && tracker_.wrong_run() >= settings_.offAfter && !off_.load())
+        go_off(printf_string("%u frames in a row of two eyes and the same shape (%s) went wrong although the scene groups "
+                             "were as expected (the last: %s; ac_off_after %u)",
+                             tracker_.wrong_run(), tracker_.shape_text().c_str(), lastWrong_.c_str(), settings_.offAfter));
+    else if (tracker_.struct_run() >= Tracker::kOffAfter && !off_.load())
+        go_off(printf_string("%u frames in a row of the same shape (%s) were %s (single-pass stereo, or two-viewport "
+                             "stereo: not two eye spans the cut can follow)",
+                             tracker_.struct_run(), tracker_.shape_text().c_str(), lastWrong_.c_str()));
     else if (tracker_.unsettled() >= Tracker::kSettleGiveUp && !off_.load())
         go_off(printf_string("the frame's shape didn't settle in %u frames with eye spans (no two frames in a row of two "
                              "eyes with the same scene groups; the last: %s)",
@@ -349,11 +355,11 @@ void Cut::summary(bool once) {
     if (once) {
         log(printf_string("offered %ux%u per eye; the scene target %s; eye rects in the image (view_rect_in_image): eye 0 "
                           "%d,%d %dx%d, eye 1 %d,%d %dx%d (%.1f%% x %.1f%% of it); ac_cut %d, ac_cut_mips %d, ac_cut_every "
-                          "%u, ac_cut_samples %u (read at each session's start)",
+                          "%u, ac_cut_samples %u, ac_off_after %u (read at each session's start)",
                           W, H, sceneFormat_ ? printf_string("%ux%u %s", boundW_, boundH_, format_name(sceneFormat_).c_str()).c_str() : "not seen yet",
                           eye_[0].x, eye_[0].y, eye_[0].w, eye_[0].h, eye_[1].x, eye_[1].y, eye_[1].w, eye_[1].h,
                           W ? 100.0 * eye_[0].w / W : 0.0, H ? 100.0 * eye_[0].h / H : 0.0, settings_.cut ? 1 : 0,
-                          settings_.mips ? 1 : 0, settings_.every, settings_.samples));
+                          settings_.mips ? 1 : 0, settings_.every, settings_.samples, settings_.offAfter));
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -375,13 +381,19 @@ void Cut::summary(bool once) {
                       u(counts_.framesUncut), u(counts_.framesSettling), u(counts_.framesNoEyes),
                       tracker_.shape_text().c_str()));
     log(printf_string("summary frame %llu: eyes exact %llu, early %llu (the scene came back %llu times), late %llu, unknown "
-                      "%llu; frames wrong %llu%s%s%s (of other eye counts %llu, broken %llu), of those with the rule wrong "
-                      "(the shape held, G right) %llu, the run now %u of %u; the post's first pass unlike the frame "
-                      "before's %llu; shape changes %llu",
+                      "%llu (eye 0: exact %llu, early %llu, late %llu, unknown %llu; eye 1: exact %llu, early %llu, "
+                      "late %llu, unknown %llu); frames wrong %llu%s%s%s (of other eye counts %llu, broken %llu), of those "
+                      "with the rule wrong (the shape held, G right) %llu, the run now %u of %s (structural %u of %u); "
+                      "the post's first pass unlike the frame before's %llu; shape changes %llu",
                       u(current_), u(counts_.eyesExact), u(counts_.eyesEarly), u(counts_.resumes), u(counts_.eyesLate),
-                      u(counts_.eyesUnknown), u(counts_.framesWrong), lastWrong_.empty() ? "" : " (last: ",
+                      u(counts_.eyesUnknown), u(counts_.eyeOutcome[0][1]), u(counts_.eyeOutcome[0][2]),
+                      u(counts_.eyeOutcome[0][3]), u(counts_.eyeOutcome[0][0]), u(counts_.eyeOutcome[1][1]),
+                      u(counts_.eyeOutcome[1][2]), u(counts_.eyeOutcome[1][3]), u(counts_.eyeOutcome[1][0]),
+                      u(counts_.framesWrong), lastWrong_.empty() ? "" : " (last: ",
                       lastWrong_.c_str(), lastWrong_.empty() ? "" : ")", u(counts_.framesOtherEyes),
-                      u(counts_.framesBroken), u(counts_.framesRuleWrong), tracker_.wrong_run(), Tracker::kOffAfter,
+                      u(counts_.framesBroken), u(counts_.framesRuleWrong), tracker_.wrong_run(),
+                      settings_.offAfter ? std::to_string(settings_.offAfter).c_str() : "never (ac_off_after 0)",
+                      tracker_.struct_run(), Tracker::kOffAfter,
                       u(counts_.postStartChanged), u(tracker_.shape_changes())));
     log(printf_string("summary frame %llu: viewports cut %llu (whole image) + %llu (mip levels %s), scissors cut %llu + "
                       "%llu; left as they were in the eyes' scene parts: viewports %s; scissors %s; rooms cleared %llu",
@@ -482,6 +494,16 @@ void Cut::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         }
     }
     eye_started(context);
+    // The game binds the scene target first and clears the depth after (session-20261206-184135): the eye's scene
+    // target is the one bound now, its room cleared here (else at its next scene bind, as when the clear comes first).
+    if (boundKind_ == BindKind::Scene) {
+        sceneResource_ = boundResource_;
+        sceneFormat_ = boundFormat_;
+        if (cutting() && boundRtv_) {
+            clear_room(context, boundRtv_);
+            roomCleared_ = true;
+        }
+    }
     if (tracker_.broken())
         cutFrame_ = false;
     reapply(context);
@@ -497,7 +519,15 @@ void Cut::on_draw(void* c) {
     tick(context);
     if (!drawnSinceBind_) {
         drawnSinceBind_ = true;
-        tracker_.pass_drawn();
+        // The scene back after the post (a draw into a scene target bound in it): its viewport and scissor cut before
+        // this draw goes on. A scene bind without a draw (the game's at each eye's end) changed nothing.
+        if (tracker_.pass_drawn() == BindEvent::Resume) {
+            if (boundKind_ == BindKind::Scene) {
+                sceneResource_ = boundResource_;
+                sceneFormat_ = boundFormat_;
+            }
+            reapply(context);
+        }
     }
     if (tracker_.phase() != Phase::Scene || !boundRtv_ || boundSamples_ <= 1)
         return;

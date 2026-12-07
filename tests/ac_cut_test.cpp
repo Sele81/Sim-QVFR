@@ -44,6 +44,13 @@ struct PassSpec {
     bool depth = false;
     Target d;
     uint32_t colours = 1;
+    // The game's own order at an eye's start (session-20261206-184135): the targets bound, THEN the depth cleared, then
+    // the draws. Colour clears (ClearRenderTargetView of the MSAA scene colour and an R8 MSAA target, mid-group) come
+    // between a bind and its draws too: the cut doesn't observe them, they must change nothing.
+    bool clearAfterBind = false;
+    Target clearDepth;
+    uint32_t colourClears = 0;
+    bool drawn = true;  // false: bound, nothing drawn (the game's scene bind at the frame's end)
 };
 
 struct Frame {
@@ -53,13 +60,20 @@ struct Frame {
         p.d = d;
         items.push_back({true, p});
     }
-    void pass(const Target& c, const Target* d = nullptr) {
+    void pass(const Target& c, const Target* d = nullptr, uint32_t colours = 1) {
         PassSpec p;
         p.c = c;
         p.depth = d != nullptr;
         if (d)
             p.d = *d;
+        p.colours = colours;
         items.push_back({false, p});
+    }
+    // The scene targets bound, the depth cleared (an eye's start), then the draws: the game's order.
+    void bind_then_clear(const Target& c, const Target& d) {
+        pass(c, &d);
+        items.back().second.clearAfterBind = true;
+        items.back().second.clearDepth = d;
     }
     void depth_only(const Target& d) {
         PassSpec p;
@@ -74,7 +88,7 @@ struct Frame {
 // and `gb` scene groups (3: as right after loading; 5: as when driving, the 4th after a mid-scene full-size
 // R16G16B16A16_FLOAT x1 pass, the same signature as the post's first), the mirror's tail. `final8`: the post has its
 // eye-size 8-bit passes (the hard stop).
-Frame live_frame(uint32_t W, uint32_t H, uint32_t ga = 3, uint32_t gb = 3, bool final8 = true) {
+Frame live_frame(uint32_t W, uint32_t H, uint32_t ga = 3, uint32_t gb = 3, bool final8 = true, bool realOrder = true) {
     Frame f;
     const Target scene = tex(W, H, kR16, 4, 1), depth = tex(W, H, kD32, 4, 2);
     f.pass(tex(3840, 2160, kRGBA8, 1, 3));
@@ -82,8 +96,14 @@ Frame live_frame(uint32_t W, uint32_t H, uint32_t ga = 3, uint32_t gb = 3, bool 
     f.pass(tex(512, 512, kR16, 1, 5), &depth);  // (another size: not a scene group)
     for (int eye = 0; eye < 2; ++eye) {
         const uint32_t groups = eye == 0 ? ga : gb;
-        f.clear(depth);
-        f.pass(scene, &depth);  // group 1
+        if (realOrder) {
+            f.bind_then_clear(scene, depth);  // group 1: bound, the depth cleared, drawn
+        } else {
+            f.clear(depth);
+            f.pass(scene, &depth);  // group 1
+        }
+        f.pass(scene, &depth, 2);  // still group 1: the MRT pass (the scene and an R8 MSAA target), its colours cleared
+        f.items.back().second.colourClears = 2;
         f.depth_only(depth);
         f.pass(tex(W, H, kR11, 1, 10));
         for (uint32_t k = 1, w = W / 2, h = H / 2; w >= 1 && h >= 1 && k < 12; ++k, w /= 2, h /= 2)
@@ -119,7 +139,8 @@ Frame live_frame(uint32_t W, uint32_t H, uint32_t ga = 3, uint32_t gb = 3, bool 
 struct Run {
     std::vector<int> postAt;    // the item indices where a post was declared
     std::vector<int> resumeAt;  // where the scene came back after one
-    std::vector<int> cutItems;  // items bound in a scene part (what the cut would cut)
+    std::vector<int> cutItems;  // items drawn in a scene part (what the cut cuts)
+    std::vector<std::pair<int, Phase>> phases;  // per item: the eye and phase its draws went in (clears: -2)
     FrameResult r;
 };
 
@@ -130,6 +151,7 @@ Run run(Tracker& t, const Frame& f, uint32_t viewportsPerScenePass = 1) {
         const PassSpec& p = f.items[i].second;
         if (f.items[i].first) {
             t.depth_clear(p.d);
+            o.phases.push_back({-2, Phase::None});
             continue;
         }
         const BindKind kind = bind_kind(p.colour, p.c, p.depth, p.d, t.width(), t.height());
@@ -137,13 +159,16 @@ Run run(Tracker& t, const Frame& f, uint32_t viewportsPerScenePass = 1) {
         const BindEvent e = t.bind(kind, s);
         if (e == BindEvent::Post)
             o.postAt.push_back(static_cast<int>(i));
-        else if (e == BindEvent::Resume)
-            o.resumeAt.push_back(static_cast<int>(i));
-        if (t.phase() == Phase::Scene) {
-            o.cutItems.push_back(static_cast<int>(i));
+        if (p.clearAfterBind)
+            t.depth_clear(p.clearDepth);
+        // (Colour clears: not observed by the cut, nothing to do.)
+        if (t.phase() == Phase::Scene)
             t.viewports_set(viewportsPerScenePass);
-        }
-        t.pass_drawn();
+        if (p.drawn && t.pass_drawn() == BindEvent::Resume)
+            o.resumeAt.push_back(static_cast<int>(i));
+        if (t.phase() == Phase::Scene)
+            o.cutItems.push_back(static_cast<int>(i));
+        o.phases.push_back({t.eye(), t.phase()});
     }
     t.end_frame();
     o.r = t.last();
@@ -159,6 +184,8 @@ std::vector<int> last_groups(const Frame& f, uint32_t W, uint32_t H) {
             continue;
         }
         const PassSpec& p = f.items[i].second;
+        if (p.clearAfterBind)
+            last.push_back(-1);
         if (!last.empty() && bind_kind(p.colour, p.c, p.depth, p.d, W, H) == BindKind::Scene)
             last.back() = static_cast<int>(i);
     }
@@ -199,31 +226,41 @@ bool parse_target(const std::string& text, Target& t, uint32_t& colours) {
     return true;
 }
 
-void replay_log(const char* path) {
-    std::ifstream in(path);
-    if (!in) {
-        std::printf("note AC_PROBE_LOG %s: not readable\n", path);
-        return;
-    }
+// A probe log's described frames as the game called them: each pass's targets bound, then a depth clear logged "before"
+// it (the eye's start: the game binds the scene target first, session-20261206-184135), then its colour clears, then its
+// draws. `notes`: per pass item, the eye and phase its line's cut note says ("[scene eye 0 group 1]", "[side eye 0 ...]"
+// -> scene; "[post eye 1]" -> post; "[no eye]"), {-3, None} when it has none.
+struct ProbeFrames {
     std::map<unsigned, Frame> frames;
-    std::map<unsigned, std::vector<unsigned>> passNumbers;  // item -> pass number per frame
+    std::map<unsigned, std::vector<unsigned>> passNumbers;      // item -> pass number per frame
+    std::map<unsigned, std::vector<std::pair<int, Phase>>> notes;
     uint32_t W = 0, H = 0;
+};
+
+ProbeFrames parse_probe_frames(const char* path) {
+    ProbeFrames pf;
+    std::ifstream in(path);
     std::string line;
+    std::map<unsigned, Target> pendingDepth;
+    std::map<unsigned, uint32_t> pendingColour;
     while (std::getline(in, line)) {
         const size_t at = line.find("ac probe: frame ");
         if (at == std::string::npos)
             continue;
         unsigned frame = 0, pass = 0;
         const char* s = line.c_str() + at + 16;
-        if (sscanf_s(s, "%u clear before pass %u", &frame, &pass) == 2 && line.find("MSAA depth") != std::string::npos) {
-            const size_t d = line.find("depth ", line.find("MSAA depth"));
-            Target t;
-            uint32_t n = 0;
-            if (parse_target(line.substr(d + 6), t, n)) {
-                frames[frame].clear(t);
-                passNumbers[frame].push_back(pass);
-                W = t.width;
-                H = t.height;
+        if (sscanf_s(s, "%u clear before pass %u", &frame, &pass) == 2) {
+            if (line.find("MSAA depth") != std::string::npos) {
+                const size_t d = line.find("depth ", line.find("MSAA depth"));
+                Target t;
+                uint32_t n = 0;
+                if (parse_target(line.substr(d + 6), t, n)) {
+                    pendingDepth[frame] = t;
+                    pf.W = t.width;
+                    pf.H = t.height;
+                }
+            } else {
+                ++pendingColour[frame];
             }
             continue;
         }
@@ -238,25 +275,50 @@ void replay_log(const char* path) {
         p.colour = colour.rfind("none", 0) != 0 && parse_target(colour, p.c, colours);
         p.colours = p.colour ? colours : 0;
         p.depth = depth.rfind("none", 0) != 0 && parse_target(depth, p.d, dn);
-        frames[frame].items.push_back({false, p});
-        passNumbers[frame].push_back(pass);
+        if (auto it = pendingDepth.find(frame); it != pendingDepth.end()) {
+            p.clearAfterBind = true;
+            p.clearDepth = it->second;
+            pendingDepth.erase(it);
+        }
+        p.colourClears = pendingColour[frame];
+        pendingColour[frame] = 0;
+        pf.frames[frame].items.push_back({false, p});
+        pf.passNumbers[frame].push_back(pass);
+        std::pair<int, Phase> note = {-3, Phase::None};
+        int eye = -1;
+        size_t k = std::string::npos;
+        if ((k = line.find("[scene eye ")) != std::string::npos && sscanf_s(line.c_str() + k, "[scene eye %d", &eye) == 1)
+            note = {eye, Phase::Scene};
+        else if ((k = line.find("[side eye ")) != std::string::npos && sscanf_s(line.c_str() + k, "[side eye %d", &eye) == 1)
+            note = {eye, Phase::Scene};
+        else if ((k = line.find("[post eye ")) != std::string::npos && sscanf_s(line.c_str() + k, "[post eye %d", &eye) == 1)
+            note = {eye, Phase::Post};
+        else if (line.find("[no eye]") != std::string::npos)
+            note = {-1, Phase::None};
+        pf.notes[frame].push_back(note);
     }
-    if (frames.empty() || !W) {
-        std::printf("note AC_PROBE_LOG: no described frames found\n");
+    return pf;
+}
+
+void replay_log(const char* path) {
+    const ProbeFrames pf = parse_probe_frames(path);
+    if (pf.frames.empty() || !pf.W) {
+        std::printf("note AC_PROBE_LOG %s: no described frames found\n", path);
         return;
     }
     Tracker t;
-    t.set_size(W, H);
+    t.set_size(pf.W, pf.H);
     for (int round = 0; round < 2; ++round)
-        for (const auto& [n, f] : frames) {
+        for (const auto& [n, f] : pf.frames) {
             const Run o = run(t, f);
             if (round == 0)
                 continue;
+            const std::vector<unsigned>& numbers = pf.passNumbers.at(n);
             std::printf("note frame %u: %s; ready %d;", n, t.shape_text().c_str(), o.r.ready ? 1 : 0);
             for (int at : o.postAt)
-                std::printf(" post declared at pass %u;", passNumbers[n][static_cast<size_t>(at)]);
+                std::printf(" post declared at pass %u;", numbers[static_cast<size_t>(at)]);
             for (int at : o.resumeAt)
-                std::printf(" the scene back at pass %u;", passNumbers[n][static_cast<size_t>(at)]);
+                std::printf(" the scene back at pass %u;", numbers[static_cast<size_t>(at)]);
             std::printf(" eyes: %s\n", outcomes(o.r).c_str());
         }
 }
@@ -303,8 +365,9 @@ int SIM_QVFR_TEST_MAIN() {
         check(!u.depth_clear(tex(W, H, kD32, 1, 9)) && u.phase() == Phase::Scene, "a non-MSAA depth clear isn't an eye start");
         check(u.bind(BindKind::Final8, {kRGBA8, 1, false}) == BindEvent::Post && u.phase() == Phase::Post,
               "the eye-size 8-bit bind: the hard stop, the post whatever the count");
-        check(u.bind(BindKind::SceneLike, {0, 0, true}) == BindEvent::Resume && u.phase() == Phase::Scene,
-              "the eye's MSAA depth bound again after the post: the scene part again");
+        check(u.bind(BindKind::SceneLike, {0, 0, true}) == BindEvent::None && u.phase() == Phase::Post &&
+                  u.pass_drawn() == BindEvent::Resume && u.phase() == Phase::Scene,
+              "the eye's MSAA depth bound again after the post and drawn into: the scene part again");
         u.depth_clear(tex(W, H, kD32, 4, 2));
         check(u.phase() == Phase::Scene && u.eye() == 1 && u.run(0)->outcome == Outcome::Late && u.run(0)->endedInScene,
               "the second clear: eye 1's scene part; eye 0 ended in its scene part: late");
@@ -414,7 +477,7 @@ int SIM_QVFR_TEST_MAIN() {
         // Eye 0's span ends at eye 1's clear: nothing after it is eye 0's scene part.
         size_t clear1 = 0;
         for (size_t i = 0, c = 0; i < f.items.size(); ++i)
-            if (f.items[i].first && ++c == 2)
+            if ((f.items[i].first || f.items[i].second.clearAfterBind) && ++c == 2)
                 clear1 = i;
         std::snprintf(what, sizeof(what), "4 of 5 groups and no eye-size 8-bit pass: each eye ends in its scene part "
                                           "(late), the next eye's clear and the frame's end close it (%s)",
@@ -448,7 +511,7 @@ int SIM_QVFR_TEST_MAIN() {
         single.pass(tex(W, H, kR16, 1, 40));
         single.pass(tex(W, H, kRGBA8, 1, 48));
         uint32_t frames = 0;
-        while (t.wrong_run() < Tracker::kOffAfter && frames < 100) {
+        while (t.struct_run() < Tracker::kOffAfter && frames < 100) {
             run(t, single);
             ++frames;
         }
@@ -459,7 +522,7 @@ int SIM_QVFR_TEST_MAIN() {
         Tracker v;
         v.set_size(W, H);
         frames = 0;
-        while (v.wrong_run() < Tracker::kOffAfter && frames < 100) {
+        while (v.struct_run() < Tracker::kOffAfter && frames < 100) {
             const Run o = run(v, live_frame(W, H), 2);
             check(frames > 0 || (o.r.broken && o.r.brokenWhy.find("2 viewports at once") != std::string::npos),
                   "two viewports at once in a scene part: the frame is broken");
@@ -471,9 +534,9 @@ int SIM_QVFR_TEST_MAIN() {
         none.pass(tex(3840, 2160, kRGBA8, 1, 3));
         for (int i = 0; i < 3; ++i)
             run(v, live_frame(W, H), 2);
-        const uint32_t before = v.wrong_run();
+        const uint32_t before = v.struct_run();
         const Run menu = run(v, none);
-        check(!menu.r.hadSpan && !menu.r.wrong && before >= 3 && v.wrong_run() == before,
+        check(!menu.r.hadSpan && !menu.r.wrong && before >= 3 && v.struct_run() == before,
               "a frame without eye spans (a menu): nothing to judge, the run as it was");
     }
 
@@ -530,6 +593,140 @@ int SIM_QVFR_TEST_MAIN() {
         }
         check(n.unsettled() >= Tracker::kSettleGiveUp && k == Tracker::kSettleGiveUp,
               "a shape that never agrees twice: the give-up count reached after 600 frames with spans");
+    }
+
+    // ---- The game's real order (session-20261206-184135): the scene bound, then the depth cleared ----
+    {
+        // Eye 0's post ends with the scene target bound for eye 1, whose depth clear comes next: no return, eye 0 exact.
+        Tracker t;
+        t.set_size(W, H);
+        uint32_t exact[2] = {}, late = 0, other = 0, notReady = 0, mostRun = 0, mostStruct = 0;
+        for (int i = 0; i < 200; ++i) {
+            const Run o = run(t, live_frame(W, H));
+            if (!o.r.ready) {
+                ++notReady;
+                continue;
+            }
+            for (int e = 0; e < 2; ++e) {
+                exact[e] += o.r.run[e].outcome == Outcome::Exact ? 1 : 0;
+                late += o.r.run[e].outcome == Outcome::Late ? 1 : 0;
+                other += o.r.run[e].outcome != Outcome::Exact ? 1 : 0;
+            }
+            other += o.resumeAt.empty() && o.postAt.size() == 2 ? 0 : 1;
+            mostRun = std::max(mostRun, t.wrong_run());
+            mostStruct = std::max(mostStruct, t.struct_run());
+        }
+        std::snprintf(what, sizeof(what), "bind then clear, 3 groups, colour clears mid-group, 200 frames: eye 0 exact %u, "
+                                          "eye 1 exact %u, late %u, other %u (2 settling), the runs at most %u / %u",
+                      exact[0], exact[1], late, other, mostRun, mostStruct);
+        check(notReady == 2 && exact[0] == 198 && exact[1] == 198 && late == 0 && other == 0 && mostRun == 0 &&
+                  mostStruct == 0,
+              what);
+        // The empty scene bind at the frame's end (after eye 1's post, no draw): eye 1 stays exact.
+        Frame f = live_frame(W, H);
+        f.pass(tex(W, H, kR16, 4, 1), nullptr);
+        f.items.back().second = PassSpec{true, tex(W, H, kR16, 4, 1), true, tex(W, H, kD32, 4, 2), 1};
+        f.items.back().second.drawn = false;
+        const Run o = run(t, f);
+        check(o.r.run[0].outcome == Outcome::Exact && o.r.run[1].outcome == Outcome::Exact && o.resumeAt.empty() &&
+                  o.r.run[1].resumes == 0 && t.wrong_run() == 0,
+              "a scene bind with no draw at the frame's end: no return, eye 1 exact");
+        // A scene bind in the post followed by another bind before any draw: dropped, no return.
+        Tracker u = t;
+        u.begin_frame();
+        u.bind(BindKind::Scene, {kR16, 1, true});
+        u.depth_clear(tex(W, H, kD32, 4, 2));
+        u.pass_drawn();
+        check(u.bind(BindKind::FullFlat, {kR16, 1, false}) == BindEvent::None, "a side pass after group 1 of 3");
+        u.pass_drawn();
+        u.bind(BindKind::Scene, {kR16, 1, true});
+        u.pass_drawn();
+        u.bind(BindKind::FullFlat, {kR32, 1, false});
+        u.pass_drawn();
+        u.bind(BindKind::Scene, {kR16, 1, true});
+        u.pass_drawn();
+        check(u.bind(BindKind::FullFlat, {kR16, 1, false}) == BindEvent::Post && u.phase() == Phase::Post,
+              "after group 3: the post");
+        check(u.bind(BindKind::Scene, {kR16, 1, true}) == BindEvent::None && u.phase() == Phase::Post &&
+                  u.bind(BindKind::FullFlat, {kR32, 1, false}) == BindEvent::None && u.pass_drawn() == BindEvent::None &&
+                  u.phase() == Phase::Post && u.run(0)->resumes == 0,
+              "the scene bound in the post, then another target before any draw: still the post, no return");
+        check(u.bind(BindKind::SceneLike, {0, 0, true}) == BindEvent::None && u.phase() == Phase::Post &&
+                  u.pass_drawn() == BindEvent::Resume && u.phase() == Phase::Scene && u.run(0)->resumes == 1,
+              "the eye's MSAA depth bound in the post and drawn into: the scene back, at that draw");
+    }
+
+    // ---- Both orders (clear then bind, bind then clear) start every eye the same ----
+    {
+        Tracker a, b;
+        a.set_size(W, H);
+        b.set_size(W, H);
+        bool same = true;
+        for (int i = 0; i < 20; ++i) {
+            const uint32_t g = i < 10 ? 3 : 5;
+            const Run ra = run(a, live_frame(W, H, g, g, true, true)), rb = run(b, live_frame(W, H, g, g, true, false));
+            std::vector<std::pair<int, Phase>> pa, pb;
+            for (const auto& x : ra.phases)
+                if (x.first != -2)
+                    pa.push_back(x);
+            for (const auto& x : rb.phases)
+                if (x.first != -2)
+                    pb.push_back(x);
+            same = same && pa == pb && ra.postAt.size() == rb.postAt.size() && ra.resumeAt.size() == rb.resumeAt.size() &&
+                   outcomes(ra.r) == outcomes(rb.r) && ra.r.ready == rb.r.ready;
+        }
+        check(same, "bind-then-clear and clear-then-bind: the same phase at every draw, the same posts, returns and outcomes");
+    }
+
+    // ---- The live log's frames 600 and 1500 (session-20261206-184135), replayed in the game's call order ----
+    {
+        const ProbeFrames pf = parse_probe_frames(SIM_QVFR_AC_FRAMES);
+        check(pf.frames.size() == 2 && pf.W == 5200 && pf.H == 4176, "the fixture: frames 600 and 1500 at 5200x4176");
+        if (pf.frames.size() == 2) {
+            Tracker t;
+            t.set_size(pf.W, pf.H);
+            uint32_t exact = 0, wrong = 0, notes = 0, agree = 0, ready = 0;
+            std::string firstMiss;
+            for (int i = 0; i < 40; ++i) {
+                const unsigned n = i % 4 < 2 ? 600u : 1500u;  // 600, 600, 1500, 1500, ...
+                const Run o = run(t, pf.frames.at(n));
+                if (!o.r.ready)
+                    continue;
+                ++ready;
+                for (int e = 0; e < 2; ++e) {
+                    exact += o.r.run[e].outcome == Outcome::Exact ? 1 : 0;
+                    wrong += o.r.run[e].outcome != Outcome::Exact ? 1 : 0;
+                }
+                const auto& want = pf.notes.at(n);
+                for (size_t k = 0; k < want.size() && k < o.phases.size(); ++k) {
+                    if (want[k].first == -3)
+                        continue;
+                    ++notes;
+                    const bool ok = want[k] == o.phases[k];
+                    agree += ok ? 1 : 0;
+                    if (!ok && firstMiss.empty())
+                        firstMiss = printf_string("frame %u pass %u: logged eye %d %s, now eye %d %s", n,
+                                                  pf.passNumbers.at(n)[k], want[k].first, phase_name(want[k].second),
+                                                  o.phases[k].first, phase_name(o.phases[k].second));
+                }
+            }
+            std::snprintf(what, sizeof(what), "frames 600/1500 replayed 40 times (bind, clear, colour clears, draws): %u "
+                                              "ready, eyes exact %u, otherwise %u; each pass's eye and phase as the log's "
+                                              "notes %u of %u%s%s; runs %u / %u",
+                          ready, exact, wrong, agree, notes, firstMiss.empty() ? "" : "; first miss: ", firstMiss.c_str(),
+                          t.wrong_run(), t.struct_run());
+            check(ready == 38 && exact == 76 && wrong == 0 && notes > 400 && agree == notes && t.wrong_run() == 0 &&
+                      t.struct_run() == 0,
+                  what);
+        }
+    }
+
+    // ---- ac_off_after ----
+    {
+        const CutSettings d = cut_settings(-1, -1, -1, -1, -1), z = cut_settings(-1, -1, -1, -1, 0),
+                          big = cut_settings(-1, -1, -1, -1, 99999999);
+        check(d.offAfter == 30 && z.offAfter == 0 && big.offAfter == CutSettings::kMaxEvery,
+              "ac_off_after: 30 unset, 0 (never) as given, clamped");
     }
 
     // ---- The cut's maths ----

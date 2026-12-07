@@ -19,7 +19,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.2.1";
+constexpr const char* kVersion = "0.2.2";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
@@ -89,9 +89,10 @@ public:
             }
             cut_.started(true);
             log(acmod::printf_string("ac: QVFR started: each eye in its image's corner (%.1f%% x %.1f%% of it, the launch's "
-                                     "layout); ac_cut %d, ac_cut_mips %d, ac_cut_every %u, ac_cut_samples %u",
+                                     "layout); ac_cut %d, ac_cut_mips %d, ac_cut_every %u, ac_cut_samples %u, ac_off_after %u",
                                      r.width / 10.0, r.height / 10.0, cut_.settings().cut ? 1 : 0,
-                                     cut_.settings().mips ? 1 : 0, cut_.settings().every, cut_.settings().samples));
+                                     cut_.settings().mips ? 1 : 0, cut_.settings().every, cut_.settings().samples,
+                                     cut_.settings().offAfter));
         });
         return ok;
     }
@@ -177,7 +178,8 @@ private:
         probe_.configure(p);
         cut_.configure(acmod::cut_settings(toggle("ac_cut"), toggle("ac_cut_mips"),
                                            sqvfr::setting_int(host_, "ac_cut_every", -1),
-                                           sqvfr::setting_int(host_, "ac_cut_samples", -1)));
+                                           sqvfr::setting_int(host_, "ac_cut_samples", -1),
+                                           sqvfr::setting_int(host_, "ac_off_after", -1)));
     }
     int toggle(const char* key) const {
         std::string v;

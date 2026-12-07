@@ -45,6 +45,18 @@
       "enable_if": { "key": "ac_cut", "equals": true }
     },
     {
+      "key": "ac_off_after",
+      "type": "number",
+      "label": "Off after wrong frames",
+      "help": "Frames in a row of the same shape the eye tracker gets wrong before Sim-QVFR turns itself off for the launch (0: never for this reason).",
+      "min": 0,
+      "max": 100000,
+      "integer": true,
+      "default": 30,
+      "unit": " frames",
+      "enable_if": { "key": "ac_cut", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",

@@ -148,10 +148,13 @@ struct Game {
             c->UpdateSubresource(camera.Get(), 0, nullptr, cam, 0, 0);
             ID3D11Buffer* cb[] = {camera.Get()};
             c->VSSetConstantBuffers(0, 1, cb);
-            c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            // The game's order (session-20261206-184135): the scene targets bound, then the depth cleared (the eye's
+            // start), then the scene colour cleared, then the draws. Eye 1's bind comes while eye 0 is in its post.
             set_look(brightness, 1.0f);
             bind(sceneRtv.Get(), dsv.Get());
             viewport(W, H);
+            c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            c->ClearRenderTargetView(sceneRtv.Get(), black);
             draw(scenePs.Get());
             bind(nullptr, dsv.Get());  // a depth-only pass
             draw(nullptr);
@@ -199,6 +202,7 @@ struct Game {
             draw(finalPs.Get());
             c->PSSetShaderResources(0, 2, none);
         }
+        bind(sceneRtv.Get(), dsv.Get());  // the scene bound again at the frame's end, nothing drawn
         bind(nullptr, nullptr);
         // Paced as a game on a headset is: the GPU done with this frame before the next starts (WARP would otherwise
         // fall ever further behind a CPU that never waits, and no read could come back).
@@ -491,6 +495,13 @@ int SIM_QVFR_TEST_MAIN() {
               has("eye 0: early: 5 scene groups, 3 expected: the post declared after group 3") &&
               !has("off for the rest of the launch"),
           "the switch: its shape line, 5 -> 3 late (the hard stop), 3 -> 5 early (the scene back, cut again), QVFR on");
+    size_t lates = 0;
+    for (size_t at = log.find(": late: "); at != std::string::npos; at = log.find(": late: ", at + 1))
+        ++lates;
+    std::snprintf(what, sizeof(what), "the game's call order (scene bound, then the depth cleared; an empty scene bind at the "
+                                      "frame's end): late only at the 5 -> 3 switch (%zu lines), the per-eye counts said",
+                  lates);
+    check(lates == 2 && has("(eye 0: exact ") && has("; eye 1: exact ") && has("ac_off_after 30"), what);
     check(has("which span is which eye: cbCamera's off-axis term (+72) is +0.25000 in span 0 and -0.25000 in span 1"),
           "which span is which eye, from cbCamera's off-axis term");
     check(has("ac: session 1: observing") && has("ac: session 3: observing") && has("session 3 ended: the cut's objects let go") &&

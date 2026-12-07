@@ -17,10 +17,13 @@
 //   - this frame, eye e's post is declared at the first bind of a colour target that isn't the scene's (not the MSAA
 //     colour, not with the MSAA depth) once its G-th group has drawn; the post's first pass's viewport is then the
 //     game's own;
-//   - the scene target (or the eye's MSAA depth) bound again after the declared post: the scene came back (the frame
-//     has more groups than G): cutting resumes at that bind, and the post is declared again at the next such colour
-//     bind. The passes between were drawn uncut: per-pixel side passes are then right over the whole image (only
-//     slower), so this direction costs time, not picture;
+//   - the scene target (or the eye's MSAA depth) bound again after the declared post AND drawn into: the scene came
+//     back (the frame has more groups than G): cutting resumes at that first draw (the cut re-applies its viewport
+//     before the draw goes on), and the post is declared again at the next such colour bind. A bind with no draw
+//     before the next eye's clear or the frame's end is no return: the game binds the scene target at the end of each
+//     eye and then clears the depth to start the next (session-20261206-184135), so the eye stays in its post. The
+//     passes between were drawn uncut: per-pixel side passes are then right over the whole image (only slower), so
+//     this direction costs time, not picture;
 //   - fewer groups than G (the frame lost a group): the post's own passes would be cut as side passes. The hard stop: a
 //     bind of an eye-size 8-bit non-MSAA target (the eye's final, never part of the scene in any described frame)
 //     always declares the post; at the latest the next eye's clear or the frame's end ends the eye. This direction is
@@ -31,9 +34,10 @@
 //     than G, or never: the eye ended in its scene part), unknown (no G yet). Its real count goes into the window.
 // Start-up: no cutting until two consecutive frames of two eyes agree on each eye's count (and again after a frame of
 // another number of eyes, or a frame broken by two viewports at once in a scene part). A frame that goes wrong counts
-// toward the off switch only when its shape (eyes, groups per eye) is the previous frame's and G was its real count:
-// the rule itself is wrong, not the game changing its shape; a frame of another shape resets the run. One span per
-// frame (single-pass stereo), or two viewports at once, keeps the same shape every frame, so it runs into the switch.
+// toward an off switch only when its shape (eyes, groups per eye) is the previous frame's and G was its real count:
+// the rule itself is wrong, not the game changing its shape; a frame of another shape resets the run. Two runs: the
+// rule's own with two eyes (wrong_run, the mod's ac_off_after), and the structural one (one span per frame, i.e.
+// single-pass stereo, or two viewports at once: the same shape every frame; struct_run, kOffAfter).
 #pragma once
 
 #include <algorithm>
@@ -160,7 +164,7 @@ struct FrameResult {
 class Tracker {
 public:
     static constexpr uint32_t kWindow = 90;         // frames of two eyes G is the smallest count over
-    static constexpr uint32_t kOffAfter = 30;       // frames in a row the rule is wrong in: off
+    static constexpr uint32_t kOffAfter = 30;       // frames in a row structurally wrong (and ac_off_after's default)
     static constexpr uint32_t kSettleGiveUp = 600;  // frames with spans without two that agree: off
 
     void set_size(uint32_t w, uint32_t h) {
@@ -173,7 +177,7 @@ public:
         ready_ = false;
         hasPrev_ = false;
         prevEyes_ = 0;
-        wrongRun_ = 0;
+        wrongRun_ = structRun_ = 0;
         unsettled_ = 0;
         shapeKnown_ = false;
     }
@@ -223,8 +227,10 @@ public:
             r.wrong = r.wrong || x.outcome == Outcome::Early || x.outcome == Outcome::Late;
             expectedRight = expectedRight && x.expected == x.groups;
         }
-        r.ruleWrong = r.wrong && r.sameShape && (eyes_ != 2 || broken_ || expectedRight);
-        wrongRun_ = r.ruleWrong ? wrongRun_ + 1 : 0;
+        const bool structural = eyes_ != 2 || broken_;
+        r.ruleWrong = r.wrong && r.sameShape && (structural || expectedRight);
+        wrongRun_ = r.ruleWrong && !structural ? wrongRun_ + 1 : 0;
+        structRun_ = r.ruleWrong && structural ? structRun_ + 1 : 0;
         // The window: frames of two eyes, unbroken.
         if (eyes_ == 2 && !broken_)
             for (uint32_t e = 0; e < 2; ++e) {
@@ -285,11 +291,9 @@ public:
         EyeRun& r = runs_.back();
         const bool sceneish = kind == BindKind::Scene || kind == BindKind::SceneLike;
         if (phase_ == Phase::Post) {
-            if (!sceneish)
-                return BindEvent::None;
-            phase_ = Phase::Scene;
-            pendingResume_ = true;
-            return BindEvent::Resume;
+            // Tentative: a return only once a draw goes into it (pass_drawn); the next bind or the eye's end drops it.
+            pendingResume_ = sceneish;
+            return BindEvent::None;
         }
         if (phase_ != Phase::Scene || !post_capable(kind))
             return BindEvent::None;
@@ -308,16 +312,19 @@ public:
         return BindEvent::None;
     }
 
-    // The first draw into the pass bound last: scene groups counted, a resumed scene counted.
-    void pass_drawn() {
+    // The first draw into the pass bound last: scene groups counted; a scene bound in the post and drawn into now is
+    // the scene back (returns Resume: the cut re-applies its viewport before this draw goes on).
+    BindEvent pass_drawn() {
         if (eye_ < 0)
-            return;
+            return BindEvent::None;
         EyeRun& r = runs_.back();
-        if (phase_ == Phase::Scene && pendingResume_) {
-            pendingResume_ = false;
-            if (current_ == BindKind::Scene || current_ == BindKind::SceneLike)
-                ++r.resumes;
+        BindEvent event = BindEvent::None;
+        if (phase_ == Phase::Post && pendingResume_) {
+            phase_ = Phase::Scene;
+            ++r.resumes;
+            event = BindEvent::Resume;
         }
+        pendingResume_ = false;
         if (phase_ == Phase::Scene && current_ == BindKind::Scene) {
             if (!lastDrawnScene_) {
                 ++r.groups;
@@ -327,6 +334,7 @@ public:
         } else if (current_ != BindKind::None) {
             lastDrawnScene_ = false;
         }
+        return event;
     }
 
     // Several viewports at once in a scene part (two-viewport stereo): the frame is broken.
@@ -355,7 +363,8 @@ public:
         return e >= 0 && static_cast<size_t>(e) < runs_.size() ? &runs_[static_cast<size_t>(e)] : nullptr;
     }
     const FrameResult& last() const { return last_; }
-    uint32_t wrong_run() const { return wrongRun_; }
+    uint32_t wrong_run() const { return wrongRun_; }    // the rule wrong with two eyes, the shape held (ac_off_after)
+    uint32_t struct_run() const { return structRun_; }  // one span / two viewports, the same each frame (kOffAfter)
     uint32_t unsettled() const { return unsettled_; }
     uint64_t shape_changes() const { return shapeChanges_; }
     // "eyes 2, scene groups 3/5, post after group 3/5": the last frame's shape and the G the next frame uses.
@@ -432,7 +441,7 @@ private:
     bool hasPrevAfterLast_[2] = {};
     bool ready_ = false, hasPrev_ = false;
     uint32_t prevEyes_ = 0, prevGroups_[FrameResult::kEyes] = {};
-    uint32_t wrongRun_ = 0, unsettled_ = 0;
+    uint32_t wrongRun_ = 0, structRun_ = 0, unsettled_ = 0;
     FrameResult last_;
     uint64_t framesEnded_ = 0, shapeChanges_ = 0;
     bool shapeKnown_ = false;
@@ -563,12 +572,13 @@ struct CutSettings {
     bool mips = true;         // ac_cut_mips
     uint32_t every = 90;      // ac_cut_every (0: never uncut)
     uint32_t samples = 8;     // ac_cut_samples
+    uint32_t offAfter = 30;   // ac_off_after: frames of a stable-shape rule failure before QVFR goes off (0: never)
     static constexpr uint32_t kMaxEvery = 100000;
     static constexpr uint32_t kMaxSamples = 1000;
 };
 
 // The settings as given (each -1 when unset), clamped.
-inline CutSettings cut_settings(int cut, int mips, long long every, long long samples) {
+inline CutSettings cut_settings(int cut, int mips, long long every, long long samples, long long offAfter = -1) {
     CutSettings s;
     if (cut >= 0)
         s.cut = cut != 0;
@@ -578,6 +588,8 @@ inline CutSettings cut_settings(int cut, int mips, long long every, long long sa
         s.every = static_cast<uint32_t>(std::min<long long>(every, CutSettings::kMaxEvery));
     if (samples >= 0)
         s.samples = static_cast<uint32_t>(std::clamp<long long>(samples, 1, CutSettings::kMaxSamples));
+    if (offAfter >= 0)
+        s.offAfter = static_cast<uint32_t>(std::min<long long>(offAfter, CutSettings::kMaxEvery));
     return s;
 }
 

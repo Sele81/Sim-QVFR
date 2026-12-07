@@ -1116,7 +1116,8 @@ target_compile_options(ac_probe_test PRIVATE /W4 /permissive- /utf-8)
 # passes, the post's start, the frames that don't match), the cut's maths, the eyes' rects (tests/ac_cut_test.cpp).
 sim_qvfr_test(ac_cut_test tests/ac_cut_test.cpp)
 target_include_directories(ac_cut_test PRIVATE src src/mod_api)
-target_compile_definitions(ac_cut_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(ac_cut_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_AC_FRAMES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ac-frames/session-20261206-184135-frames-600-1500.txt")
 target_compile_options(ac_cut_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_cut_test PRIVATE sim_qvfr_core)
 

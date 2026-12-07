@@ -169,6 +169,7 @@ private:
         uint64_t framesCut = 0, framesUncut = 0, framesNoEyes = 0, framesSettling = 0;
         // Each eye's outcome (mod_cut_logic.h) in frames with spans; frames wrong as a whole and the rule's own.
         uint64_t eyesExact = 0, eyesEarly = 0, eyesLate = 0, eyesUnknown = 0, resumes = 0;
+        uint64_t eyeOutcome[2][4] = {};  // per eye index, by Outcome (unknown, exact, early, late)
         uint64_t framesWrong = 0, framesRuleWrong = 0, framesBroken = 0, framesOtherEyes = 0, postStartChanged = 0;
         uint64_t roomClears = 0;
     } counts_;
