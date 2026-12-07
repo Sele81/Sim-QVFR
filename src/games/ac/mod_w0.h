@@ -1,0 +1,203 @@
+// Assetto Corsa's mod: stage W0 of its QVFR, "widened MSAA buffers only" (mod_w0_logic.h). The layer offers the game the
+// periphery's eye size (qvfr_focus_own_targets) and the game renders each eye exactly as it natively would at that size;
+// the core creates the game's eye-size multisampled textures wider (SqvfrHost::texture_widen, armed here at each
+// views_offered), and nothing is drawn into the room yet: the headset shows the eyes as the game drew them.
+//
+// What W0 does at the draws: a pixel shader that asks a widened multisampled texture its size (the game's depth copy,
+// PS_361: resinfo x TEXCOORD, ldms) is swapped for its MS-dims twin (the service's kMultiViewMsDimsTwin) with the asked
+// size in its constant buffer row (MultiViewPixelConstants at pixel slot 9), and put back after the draw. Everything else
+// observes and logs: the live eye tracker (mod_tracker.h) says where the eyes' scene parts, side passes and posts are;
+// the log says what was widened, that the eyes' viewports stayed the game's, the twins' share of the scene draws,
+// cbCamera's screen size, and once per session the verdict; a self-check compares the game's depth copy with the
+// multisampled depth's eye part; ac_save saves eye 0's final at the ac_probe_at frames.
+//
+// Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
+// calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
+// thread-safe entries.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "mod_api.h"
+#include "mod_tracker.h"
+#include "mod_w0_logic.h"
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11DeviceContext1;
+struct ID3D11Buffer;
+struct ID3D11Texture2D;
+struct ID3D11PixelShader;
+struct ID3D11VertexShader;
+struct ID3D11ShaderResourceView;
+struct ID3D11RenderTargetView;
+struct ID3D11ClassInstance;
+
+namespace acmod {
+
+class W0 {
+public:
+    explicit W0(const SqvfrHost* host) : host_(host) {}
+    W0(const W0&) = delete;
+    W0& operator=(const W0&) = delete;
+
+    void configure(const W0Settings& settings) { settings_ = settings; }
+    const W0Settings& settings() const { return settings_; }
+    // The scene frames to save eye 0's final at (ac_probe_at's, with ac_save).
+    void save_at(const std::vector<uint64_t>& frames) { saveAt_ = frames; }
+    // QVFR started (qvfr_start): the launch's layout, for the room.
+    void started(const LayoutScales& layout);
+    bool active() const { return started_.load() && !off_.load(); }
+    // views_offered (each session): the eye size; the widening rule armed (or cleared with ac_widen 0). A line.
+    std::string offered(uint32_t width, uint32_t height);
+    // The session's device and context (AddRef'd by the caller; kept until detach). Before the hooks go in.
+    void attach(ID3D11Device* device, ID3D11DeviceContext* context);
+    // After the hooks are out: the session's objects let go.
+    void detach();
+    void frame_end();
+    void fault(const char* where);
+
+    // The probe's view (render thread, between the observers): the frame W0 is in (its first call of a new frame
+    // finishes the one before), what the tracker decided for the pass bound now, and the last finished frame's eyes.
+    void sync(void* context);
+    uint64_t frame() const { return current_; }
+    std::string pass_note() const;
+    std::string frame_note(uint64_t frame) const;
+
+    // The observers' work (render thread).
+    void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
+    void on_clear_depth(void* context, void* dsv, uint32_t flags);
+    void on_draw(void* context);
+    void on_draw_after(void* context);
+    void on_clear_state(void* context);
+    void on_viewports(void* context, uint32_t count, const void* in);
+    void on_resolve(void* context, void* dst, void* src);
+
+private:
+    struct PsInfo {
+        bool marked = false;       // asks a multisampled texture its size (kMultiViewMsDimsRegisters)
+        uint32_t registers[4] = {};
+        ID3D11PixelShader* twin = nullptr;  // its MS-dims twin (a reference held while cached)
+        bool positionTwin = false;          // has a pixel-position twin (reads SV_Position)
+    };
+    struct VsInfo {
+        bool twin = false;  // the backend's vertex twin
+    };
+    struct Widened {
+        bool known = false, widened = false;
+        uint32_t askedW = 0, askedH = 0, w = 0, h = 0, format = 0, samples = 0;
+    };
+    struct CameraRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+    };
+
+    void log(const std::string& line) const;
+    void tick(ID3D11DeviceContext* context);
+    void begin_frame(uint64_t frame, ID3D11DeviceContext* context);
+    void finish_frame();
+    void summary();
+    Target describe(void* view, bool depth) const;
+    Widened widened_of(void* resource);
+    const PsInfo& ps_info(ID3D11PixelShader* ps);
+    bool vs_twinned(ID3D11VertexShader* vs);
+    void dims_check(ID3D11DeviceContext* context);
+    void restore(ID3D11DeviceContext* context);
+    void self_check(ID3D11DeviceContext* context);
+    bool make_check_tools();
+    void camera_copy(ID3D11DeviceContext* context);
+    void read_cameras(ID3D11DeviceContext* context);
+    void collect_results(ID3D11DeviceContext* context);
+    void eye0_final_done(ID3D11DeviceContext* context);
+    void release_caches();
+    W0Tally tally() const;
+
+    const SqvfrHost* host_;
+    W0Settings settings_;
+    std::vector<uint64_t> saveAt_;
+    std::atomic<bool> started_{false}, off_{false};
+    std::atomic<uint32_t> offeredW_{0}, offeredH_{0};
+    LayoutScales layout_;
+    bool layoutKnown_ = false;
+    Room room_;
+    std::atomic<bool> armed_{false};  // the rule set at the last views_offered
+
+    // The session (attach/detach).
+    ID3D11Device* device_ = nullptr;
+    ID3D11DeviceContext* context_ = nullptr;
+    uint32_t sessions_ = 0;
+    std::atomic<uint64_t> frame_{0};
+
+    // ---- The render thread's own ----
+    uint64_t current_ = UINT64_MAX;
+    Tracker tracker_;
+    BindKind boundKind_ = BindKind::None;
+    void* boundRtv_ = nullptr;
+    void* boundResource_ = nullptr;
+    uint32_t boundFormat_ = 0, boundSamples_ = 0, boundW_ = 0, boundH_ = 0;
+    bool drawnSinceBind_ = false;
+    float lastVp_[4] = {};
+    uint32_t lastVpCount_ = 0;
+    // The eye's scene target and depth as the tracker sees them, and whether they are widened.
+    void* sceneResource_ = nullptr;
+    void* depthResource_ = nullptr;
+    Widened sceneWide_, depthWide_;
+    bool sceneSaid_ = false;
+    std::vector<std::string> widenedSaid_;  // the widened textures seen, each said once per session
+    // Eye 0's final (the eye-size 8-bit target its post's last 8-bit pass drew into).
+    void* finalResource_ = nullptr;
+    bool finalPending_ = false;
+    // The MS-dims swap in flight (draw -> draw_after).
+    bool swapped_ = false;
+    ID3D11PixelShader* prevPs_ = nullptr;
+    ID3D11ClassInstance* prevInstances_[16] = {};
+    uint32_t prevInstanceCount_ = 0;
+    ID3D11Buffer* prevCb_ = nullptr;
+    ID3D11Buffer* dimsCb_ = nullptr;
+    std::vector<uint8_t> dimsUploaded_;
+    ID3D11ShaderResourceView* swapDepthSrv_ = nullptr;  // the widened depth the swapped draw reads (self-check)
+    uint32_t swapRegister_ = 0;
+    // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
+    std::unordered_map<const void*, PsInfo> psInfo_;
+    std::unordered_map<const void*, VsInfo> vsInfo_;
+    uint64_t psGeneration_ = UINT64_MAX, vsGeneration_ = UINT64_MAX;
+    // The self-check's own objects.
+    bool checkTried_ = false;
+    ID3D11DeviceContext* deferred_ = nullptr;
+    ID3D11VertexShader* checkVs_ = nullptr;
+    ID3D11PixelShader* checkMs_ = nullptr;
+    ID3D11PixelShader* checkFlat_ = nullptr;
+    ID3D11Texture2D* checkA_ = nullptr;
+    ID3D11Texture2D* checkB_ = nullptr;
+    ID3D11RenderTargetView* checkArtv_ = nullptr;
+    ID3D11RenderTargetView* checkBrtv_ = nullptr;
+    bool selfCheckPending_ = false;
+    bool cameraWanted_ = false;
+    uint32_t selfChecks_ = 0;
+    std::vector<CameraRead> cameraReads_;
+
+    // Counts: since the session's start (the verdict) and since the last summary.
+    struct Counts {
+        uint64_t sceneFrames = 0, sceneViewports = 0, sceneViewportsOther = 0, dimsDraws = 0, unhandled = 0;
+        uint64_t sceneDraws = 0, sceneDrawsVsTwin = 0, sceneDrawsPsTwin = 0, sampledFrames = 0, resolvesWidened = 0;
+        uint64_t framesNoEyes = 0;
+        double checkMs = 0;  // the draw observer's own time (the PS look-up and the swap)
+        std::string lastOtherViewport, dimsPasses;
+    } counts_, sinceSummary_;
+    bool cameraRead_ = false;
+    float cameraScreen_[2] = {}, cameraNearFar_[2] = {}, cameraAlt_[4] = {};
+    bool verdictSaid_ = false;
+    uint64_t sceneFramesTotal_ = 0;  // the process's
+    uint64_t summaryFrame_ = 0;
+    std::chrono::steady_clock::time_point summaryTime_{};
+    uint64_t sampledLast_ = UINT64_MAX;
+    uint64_t shapeChangesSaid_ = 0;
+    bool faultSaid_ = false;
+};
+
+}  // namespace acmod

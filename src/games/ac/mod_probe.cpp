@@ -7,7 +7,7 @@
 
 #include <d3d11.h>
 
-#include "mod_cut.h"
+#include "mod_w0.h"
 #include "mod_multi_view.hpp"
 
 #include <algorithm>
@@ -292,8 +292,8 @@ void Probe::describe_finished_frame(bool at) {
                          : printf_string("%u of %u", described_ + 1, settings_.frames).c_str(),
                       outline_.pass_count(), outline_.draw_count(), eyes.size(), eyes.size() == 1 ? "" : "s",
                       rule_name(outline_.rule()), outline_.rule_counts().c_str(), offeredW_.load(), offeredH_.load(),
-                      at ? "; each pass: what its pixel shader reads at the eye's size, then the cut's decision ([scene eye "
-                           "N group k], [side eye N after group k], [post eye N], [no eye]; [cut x,y wxh] or [kept])"
+                      at ? "; each pass: what its pixel shader reads at the eye's size, then W0's tracker ([scene eye "
+                           "N group k], [side eye N after group k], [post eye N], [no eye])"
                          : ""));
     // The outline: the passes, with the eye-size MSAA clears between them where they came.
     const std::vector<Clear>& clears = outline_.clears();
@@ -365,7 +365,7 @@ void Probe::describe_finished_frame(bool at) {
                                 "first scene draw)",
                                 f));
     if (at)
-        log(printf_string("frame %llu: ", f) + (cut_ ? cut_->frame_note(current_) : std::string("no cut this session")));
+        log(printf_string("frame %llu: ", f) + (cut_ ? cut_->frame_note(current_) : std::string("no W0 this session")));
     if (eyes.size() >= 2) {
         FrameEyes fe;
         fe.frame = current_;
@@ -466,7 +466,7 @@ void Probe::on_draw(void* context, const SqvfrDrawCall* call) {
             pass->viewport = {true, v.TopLeftX, v.TopLeftY, v.Width, v.Height};
         if (mode_ == Mode::DescribeAt) {
             pass_reads(c, *pass);
-            pass->note = cut_ ? cut_->pass_note() : std::string("[no cut]");
+            pass->note = cut_ ? cut_->pass_note() : std::string("[no W0]");
         }
     }
     if (!pass->scene)

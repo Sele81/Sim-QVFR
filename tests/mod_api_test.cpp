@@ -1456,7 +1456,7 @@ void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
           "the probe's log: a summary line every 600 frames after the described ones, in a later session too");
 }
 // Assetto Corsa's mod (src/games/ac), Sim-QVFR's own but built with the SDK alone: it loads through the loader under its
-// first-party id, answers for AC only, gives it QVFR's S1 (separate views, the D3D11 compositor; tests/ac_cut_warp_test.cpp
+// first-party id, answers for AC only, gives it QVFR's W0 (separate views, the D3D11 compositor; tests/ac_w0_warp_test.cpp
 // draws it), observes D3D11, runs its log-only probe when ac_probe=1 (off by default), and has its mod.json and
 // settings.json beside it. instance_created isn't called here: it would install the multi-view shader service, which
 // hooks device creation for the rest of this test's process.
@@ -1500,8 +1500,9 @@ void ac_mod_loads() {
           "its mod.json beside it: id ac, its DLL, the game ac");
     check(read_text(folder + L"\\settings.json").find("\"ac_probe_every\"") != std::string::npos,
           "its settings.json beside it, with the probe's settings");
-    check(read_text(folder + L"\\settings.json").find("\"ac_cut_every\"") != std::string::npos,
-          "and the cut's (ac_cut, ac_cut_mips, ac_cut_every, ac_cut_samples)");
+    check(read_text(folder + L"\\settings.json").find("\"ac_room_percent\"") != std::string::npos &&
+              read_text(folder + L"\\settings.json").find("\"ac_cut") == std::string::npos,
+          "and W0's (ac_widen, ac_room_percent, ac_widen_report_asked, ac_save); the cut's gone");
 }
 
 // A game a community mod adds (games/game.h mod games): listed after Sim-QVFR's own, found by id and exe, tied to its

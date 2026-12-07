@@ -1,0 +1,403 @@
+// Assetto Corsa's mod (sim-qvfr-ac.dll, built with the SDK alone) on a WARP device through the core's real hooks, stage
+// W0: a synthetic frame of the game's shape (per eye: the scene into eye-size multisampled colour, a second multisampled
+// target and depth; a side pass copying the multisampled depth into an eye-size R32F the way the game's PS_361 does
+// (GetDimensions x TEXCOORD, Load); the scene again; the post: a resolve, then the final 8-bit target lit by the depth
+// copy, as the soft particles read it). Checked: the layer offers the periphery's size (qvfr_focus_own_targets, no atlas);
+// the rule armed at views_offered widens the eye-size multisampled textures (the depth copy and the post's targets not);
+// the eyes' viewports stay the game's; the depth copy's shader drawn with its MS-dims twin; the eye's final identical to
+// the same frames with ac_widen=0 (a plain lower-resolution run); the self-check's compare PASS; the verdict line after
+// 600 scene frames PASS; ac_save at the described frame; the probe's described frame marked with the tracker's passes.
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "games/ac/game.h"
+#include "log.h"
+#include "mod_api/host_services.h"
+#include "mod_api/mod_loader.h"
+#include "mod_api/mod_multi_view.hpp"
+#include "mod_api/plugin_adapter.h"
+#include "quad/views4_layout.h"
+#include "test_util.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr char kShaders[] = R"(
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+V VS(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    V v;
+    // The scene's depth varies over the eye (so a copy read at the wrong scale shows).
+    v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.1 + 0.4 * uv.x + 0.2 * uv.y, 1);
+    v.uv = uv;
+    return v;
+}
+struct SceneOut { float4 colour : SV_Target0; float4 mask : SV_Target1; };
+SceneOut Scene(V v) {
+    float2 q = v.uv * 8.0;
+    float s = 0.5 + 0.25 * sin(q.x * 1.3) * cos(q.y * 1.1);
+    SceneOut o;
+    o.colour = float4(s, s * 0.8, s * 0.6, 1);
+    o.mask = float4(v.uv.x, 0, 0, 1);
+    return o;
+}
+Texture2DMS<float> depth : register(t1);
+// The game's depth copy (its PS_361): the multisampled depth's size times TEXCOORD, then Load.
+float DepthCopy(V v) : SV_Target {
+    uint w, h, s;
+    depth.GetDimensions(w, h, s);
+    return depth.Load(int2(float2(w, h) * v.uv), 0);
+}
+Texture2DMS<float4> scene : register(t0);
+float4 Resolve(V v) : SV_Target {
+    int2 p = int2(v.pos.xy);
+    float4 c = 0;
+    for (int s = 0; s < 4; ++s) c += scene.Load(p, s);
+    return c / 4;
+}
+Texture2D<float4> resolved : register(t2);
+Texture2D<float> copy : register(t3);
+// The final: the scene lit by the depth copy at the pixel (as the soft particles fade by it).
+float4 Final(V v) : SV_Target {
+    int3 p = int3(v.pos.xy, 0);
+    return saturate(resolved.Load(p) * (0.4 + copy.Load(p)));
+}
+)";
+
+std::vector<uint8_t> compile(const char* entry, const char* profile) {
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(kShaders, sizeof(kShaders) - 1, "ac_w0", nullptr, nullptr, entry, profile, 0, 0, &code, &errors)))
+        return {};
+    const auto* b = static_cast<const uint8_t*>(code->GetBufferPointer());
+    return {b, b + code->GetBufferSize()};
+}
+
+struct Game {
+    ID3D11Device* d = nullptr;
+    ID3D11DeviceContext* c = nullptr;
+    UINT W = 0, H = 0;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> scenePs, copyPs, resolvePs, finalPs;
+    ComPtr<ID3D11Buffer> camera;
+    ComPtr<ID3D11Texture2D> scene, mask, depth, copy, resolve, finalTex[2];
+    ComPtr<ID3D11RenderTargetView> sceneRtv, maskRtv, copyRtv, resolveRtv, finalRtv[2];
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv, depthSrv, resolveSrv, copySrv;
+
+    bool target(UINT w, UINT h, DXGI_FORMAT f, UINT samples, UINT bind, ComPtr<ID3D11Texture2D>& t,
+                ComPtr<ID3D11RenderTargetView>* rtv) {
+        D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {samples, 0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
+        return SUCCEEDED(d->CreateTexture2D(&td, nullptr, &t)) &&
+               (!rtv || SUCCEEDED(d->CreateRenderTargetView(t.Get(), nullptr, rtv->GetAddressOf())));
+    }
+    bool make() {
+        const auto v = compile("VS", "vs_5_0"), s = compile("Scene", "ps_5_0"), cp = compile("DepthCopy", "ps_4_1"),
+                   r = compile("Resolve", "ps_5_0"), fi = compile("Final", "ps_5_0");
+        if (v.empty() || s.empty() || cp.empty() || r.empty() || fi.empty())
+            return false;
+        bool ok = SUCCEEDED(d->CreateVertexShader(v.data(), v.size(), nullptr, &vs)) &&
+                  SUCCEEDED(d->CreatePixelShader(s.data(), s.size(), nullptr, &scenePs)) &&
+                  SUCCEEDED(d->CreatePixelShader(cp.data(), cp.size(), nullptr, &copyPs)) &&
+                  SUCCEEDED(d->CreatePixelShader(r.data(), r.size(), nullptr, &resolvePs)) &&
+                  SUCCEEDED(d->CreatePixelShader(fi.data(), fi.size(), nullptr, &finalPs));
+        D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        ok = ok && SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera));
+        const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ok = ok && target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, rs, scene, &sceneRtv) &&
+             target(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 4, rs, mask, &maskRtv) &&
+             target(W, H, DXGI_FORMAT_R32_FLOAT, 1, rs, copy, &copyRtv) &&
+             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, resolve, &resolveRtv) &&
+             target(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[0], &finalRtv[0]) &&
+             target(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1], &finalRtv[1]) &&
+             target(W, H, DXGI_FORMAT_R32_TYPELESS, 4, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, depth, nullptr);
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC ds = {};
+        ds.Format = DXGI_FORMAT_R32_FLOAT;
+        ds.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        ok = ok && SUCCEEDED(d->CreateDepthStencilView(depth.Get(), &dd, &dsv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(depth.Get(), &ds, &depthSrv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(scene.Get(), nullptr, &sceneSrv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(resolve.Get(), nullptr, &resolveSrv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(copy.Get(), nullptr, &copySrv));
+        return ok;
+    }
+    void viewport() {
+        const D3D11_VIEWPORT v = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+        c->RSSetViewports(1, &v);
+    }
+    void draw(ID3D11PixelShader* ps) {
+        c->PSSetShader(ps, nullptr, 0);
+        c->Draw(3, 0);
+    }
+    void frame() {
+        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        c->VSSetShader(vs.Get(), nullptr, 0);
+        const float black[4] = {0, 0, 0, 0};
+        ID3D11ShaderResourceView* none[4] = {};
+        for (int eye = 0; eye < 2; ++eye) {
+            float cam[80] = {};
+            cam[18] = eye == 0 ? 0.25f : -0.25f;
+            cam[52] = 0.05f;  // near (+208)
+            cam[53] = 5000.f;  // far (+212)
+            cam[56] = static_cast<float>(W);  // the screen (+224)
+            cam[57] = static_cast<float>(H);
+            c->UpdateSubresource(camera.Get(), 0, nullptr, cam, 0, 0);
+            ID3D11Buffer* cb[] = {camera.Get()};
+            c->VSSetConstantBuffers(0, 1, cb);
+            // The game's order: the scene targets bound, the depth cleared (the eye's start), the colours, the draws.
+            ID3D11RenderTargetView* mrt[2] = {sceneRtv.Get(), maskRtv.Get()};
+            c->OMSetRenderTargets(2, mrt, dsv.Get());
+            viewport();
+            c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            c->ClearRenderTargetView(sceneRtv.Get(), black);
+            c->ClearRenderTargetView(maskRtv.Get(), black);
+            draw(scenePs.Get());
+            // The side pass: the depth copied into the eye-size R32F (the game's PS_361).
+            ID3D11RenderTargetView* r = copyRtv.Get();
+            c->OMSetRenderTargets(1, &r, nullptr);
+            viewport();
+            ID3D11ShaderResourceView* dsrv[] = {depthSrv.Get()};
+            c->PSSetShaderResources(1, 1, dsrv);
+            draw(copyPs.Get());
+            c->PSSetShaderResources(0, 4, none);
+            c->OMSetRenderTargets(2, mrt, dsv.Get());
+            viewport();
+            draw(scenePs.Get());
+            // The post.
+            r = resolveRtv.Get();
+            c->OMSetRenderTargets(1, &r, nullptr);
+            viewport();
+            ID3D11ShaderResourceView* s[] = {sceneSrv.Get()};
+            c->PSSetShaderResources(0, 1, s);
+            draw(resolvePs.Get());
+            c->PSSetShaderResources(0, 4, none);
+            r = finalRtv[eye].Get();
+            c->OMSetRenderTargets(1, &r, nullptr);
+            viewport();
+            ID3D11ShaderResourceView* f[] = {resolveSrv.Get(), copySrv.Get()};
+            c->PSSetShaderResources(2, 2, f);
+            draw(finalPs.Get());
+            c->PSSetShaderResources(0, 4, none);
+        }
+        c->OMSetRenderTargets(2, std::vector<ID3D11RenderTargetView*>{sceneRtv.Get(), maskRtv.Get()}.data(), dsv.Get());
+        c->OMSetRenderTargets(0, nullptr, nullptr);
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        ComPtr<ID3D11Query> done;
+        if (SUCCEEDED(d->CreateQuery(&qd, &done))) {
+            c->End(done.Get());
+            BOOL finished = FALSE;
+            for (int i = 0; i < 2000 && c->GetData(done.Get(), &finished, sizeof(finished), 0) != S_OK; ++i)
+                Sleep(1);
+        }
+    }
+    std::vector<uint8_t> read(ID3D11Texture2D* t) {
+        D3D11_TEXTURE2D_DESC td = {};
+        t->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> s;
+        std::vector<uint8_t> px;
+        if (FAILED(d->CreateTexture2D(&td, nullptr, &s)))
+            return px;
+        c->CopyResource(s.Get(), t);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(c->Map(s.Get(), 0, D3D11_MAP_READ, 0, &m)))
+            return px;
+        px.resize(static_cast<size_t>(td.Width) * td.Height * 4);
+        for (UINT y = 0; y < td.Height; ++y)
+            std::memcpy(px.data() + static_cast<size_t>(y) * td.Width * 4, static_cast<uint8_t*>(m.pData) + y * m.RowPitch,
+                        td.Width * 4);
+        c->Unmap(s.Get(), 0);
+        return px;
+    }
+};
+
+std::string log_text() { return read_text(simqvfr::log_file()); }
+
+bool widened(const SqvfrHost& host, ID3D11Texture2D* t, SqvfrTextureWidened& w) {
+    w = {sizeof(SqvfrTextureWidened)};
+    return host.texture_widened(t, &w) == 1;
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    const std::wstring ini = temp_path(L"simqvfr-ac-w0-warp-test.ini");
+    DeleteFileW(ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a frame described, eye 0 saved there
+    WritePrivateProfileStringW(L"mod_ac", L"ac_save", L"1", ini.c_str());
+    SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
+    const size_t logStart = log_text().size();
+
+    std::wstring path = SQVFR_AC_DLL;
+    for (wchar_t& ch : path)
+        if (ch == L'/')
+            ch = L'\\';
+    std::string why;
+    auto a = simqvfr::mod_api::load_mod_dll(path, &::ac::kGame, why, "ac");
+    check(a != nullptr, ("Assetto Corsa's mod loads" + (why.empty() ? std::string() : ": " + why)).c_str());
+    if (!a)
+        return test_result();
+    float uv[4][4] = {};
+    ID3D11Texture2D* const eyes[2] = {nullptr, nullptr};
+    const XrRect2Di rects[2] = {};
+    check(a->has_qvfr() && a->qvfr_separate_views() && a->qvfr_focus_own_targets() && !a->qvfr_composable() &&
+              a->qvfr_compose_d3d11() && a->observes_d3d11() && !a->qvfr_live_resolution() &&
+              !a->qvfr_views_atlas_rects(eyes, rects, uv),
+          "its answers: QVFR on separate views, the focus views its own (the periphery's size offered), no atlas in W0");
+    a->instance_created(ini.c_str(), L"views4");
+    simqvfr::games::QvfrStart start;
+    start.layout = simqvfr::views4_layout(0.5, 0.35, 0.35);
+    start.ini = ini.c_str();
+    check(a->qvfr_start(start), "QVFR started (W0)");
+    check(a->qvfr_offer_scale(start.layout) == 1.0, "the offer: the periphery's size, no room in the image");
+    const UINT W = 200, H = 160;  // the periphery at 50% of a 400x320 eye: the focus view 140 wide, room 160
+    a->views_offered(W, H);
+    const SqvfrHost& host = simqvfr::mod_api::host_table();
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                      nullptr, &context)),
+          "a WARP device (hooked from its creation by the multi-view service)");
+    if (!device)
+        return test_result();
+    // OpenComposite's start: a short session, then the one that runs.
+    a->d3d11_session(device.Get());
+    a->session_destroyed();
+    a->views_offered(W, H);
+    a->d3d11_session(device.Get());
+    check(host.d3d11_hooks_installed() == 1, "the session's hooks in");
+
+    Game g;
+    g.d = device.Get();
+    g.c = context.Get();
+    g.W = W;
+    g.H = H;
+    check(g.make(), "the game's shaders and targets (made after the rule was armed)");
+    SqvfrTextureWidened ws = {}, wm = {}, wd = {}, wc = {};
+    check(widened(host, g.scene.Get(), ws) && ws.askedWidth == W && ws.width == W + 160 && ws.height == H &&
+              widened(host, g.mask.Get(), wm) && widened(host, g.depth.Get(), wd) && wd.width == W + 160,
+          "widened: the scene colour, its second multisampled target and the depth (asked 200x160, made 360x160)");
+    check(!widened(host, g.copy.Get(), wc) && !widened(host, g.resolve.Get(), wc) && !widened(host, g.finalTex[0].Get(), wc),
+          "as asked: the depth copy, the resolve and the finals (not multisampled)");
+    D3D11_TEXTURE2D_DESC sd = {};
+    g.scene->GetDesc(&sd);
+    check(sd.Width == W, "the game asks the scene target its size: the size it asked for");
+    IUnknown* twin = nullptr;
+    UINT ts = sizeof(twin);
+    check(SUCCEEDED(g.copyPs->GetPrivateData(sqvfr::kMultiViewMsDimsTwin, &ts, &twin)) && twin,
+          "the depth copy's shader carries its MS-dims twin");
+    if (twin)
+        twin->Release();
+
+    for (int f = 0; f < 610; ++f) {
+        g.frame();
+        a->frame_end();
+    }
+    for (int f = 0; f < 4; ++f) {  // the last reads back
+        g.frame();
+        a->frame_end();
+    }
+    const std::vector<uint8_t> wide = g.read(g.finalTex[0].Get());
+    a->session_destroyed();
+
+    // The same frames with ac_widen=0: every target as asked, the game's own shaders throughout.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_widen", L"0", ini.c_str());
+    a->d3d11_session(device.Get());  // (each session reads the settings)
+    a->views_offered(W, H);          // the rule cleared
+    Game plain;
+    plain.d = device.Get();
+    plain.c = context.Get();
+    plain.W = W;
+    plain.H = H;
+    check(plain.make() && !widened(host, plain.scene.Get(), wc) && !widened(host, plain.depth.Get(), wc),
+          "ac_widen=0: the targets made as asked");
+    for (int f = 0; f < 8; ++f) {
+        plain.frame();
+        a->frame_end();
+    }
+    const std::vector<uint8_t> stock = plain.read(plain.finalTex[0].Get());
+    a->session_destroyed();
+    // The control: widened targets drawn with no session observing (no swap): the game's depth copy reads the widened
+    // size, and its final is not the plain run's.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_widen", L"1", ini.c_str());
+    a->d3d11_session(device.Get());
+    a->views_offered(W, H);  // the rule armed again
+    a->session_destroyed();  // and nothing observing
+    Game control;
+    control.d = device.Get();
+    control.c = context.Get();
+    control.W = W;
+    control.H = H;
+    check(control.make() && widened(host, control.depth.Get(), wc), "the control: widened targets, nothing observing");
+    for (int f = 0; f < 4; ++f) {
+        control.frame();
+        a->frame_end();
+    }
+    const std::vector<uint8_t> squashed = control.read(control.finalTex[0].Get());
+    size_t controlDiffer = 0;
+    for (size_t i = 0; i < squashed.size() && i < stock.size(); ++i)
+        controlDiffer += squashed[i] != stock[i];
+    char control_what[256];
+    std::snprintf(control_what, sizeof(control_what), "the control: without the twin the game's depth copy is squashed and "
+                                                      "%zu of %zu bytes of its final differ from the plain run's",
+                  controlDiffer, squashed.size());
+    check(controlDiffer > squashed.size() / 4, control_what);
+    size_t differ = 0;
+    for (size_t i = 0; i < wide.size() && i < stock.size(); ++i)
+        differ += wide[i] != stock[i];
+    char what[256];
+    std::snprintf(what, sizeof(what), "the eye's final with the widened buffers (the depth copy by its twin) is the plain "
+                                      "run's: %zu of %zu bytes differ",
+                  differ, wide.size());
+    check(!wide.empty() && wide.size() == stock.size() && differ == 0, what);
+
+    const std::string log = log_text().substr(logStart);
+    const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
+    check(has("ac mvr: the layer offered 200x160 per eye (the periphery's size") &&
+              has("made 160 wider and 0 taller (360x160: ac_room_percent 70% of the eye, the focus view 140x112 at the "
+                  "launch's layout needing 156 beside it with the margin), GetDesc answering the asked size: armed"),
+          "the offered size and the rule armed, its room from the layout");
+    check(has("the eye's scene target and depth are widened (200x160 -> 360x160): W0 runs") &&
+              has("the eyes' scene binds a widened render target 0: R16G16B16A16_FLOAT x4, asked 200x160, made 360x160") &&
+              has("the eyes' scene binds a widened depth: "),
+          "the session's lines: the scene target and depth widened, each widened texture named");
+    check(has("ac mvr: W0: 3 textures widened (+") && has("eye viewports stock, dims twin on 2.00 draws a frame, 0 "
+                                                           "unhandled size readers, twins 100.0% of scene draws -> PASS"),
+          "the verdict after 600 scene frames: PASS");
+    check(has("self-check result: the depth copy B / the MSAA depth's eye part A: brightness 1.00000, cell median 1.00000") &&
+              has("-> PASS (the copy is the eye's own depth)"),
+          "the self-check at scene frame 300: the game's depth copy is the eye's own depth");
+    check(has("ac_save: eye 0's final at scene frame 20 queued") && has("save ac-W0-final-eye0-scene-frame20"),
+          "ac_save: eye 0's final saved at the described frame");
+    check(has("cbCamera (eye 0, frame ") && has("screen (+224) 200x160 (= the offered 200x160), near/far (+208/+212) 0.05 / "
+                                                "5000"),
+          "cbCamera's screen size the offered one");
+    check(has("eye-scene viewports ") && has(", not 0,0 WxH 0;") && has("ResolveSubresource on a widened texture 0") &&
+              has("dims twin on 1200 draws (2.00 a frame; in eye 0 scene, a R32_FLOAT x1 eye-size pass; eye 1 scene"),
+          "the summaries: every eye-scene viewport the game's, no resolve of a widened texture, the dims twin's passes");
+    const size_t described = log.find("described (scene frame 20, ac_probe_at)");
+    check(described != std::string::npos &&
+              log.find("[scene eye 0 group 1]", described) != std::string::npos &&
+              log.find("[side eye 0 after group 1]", described) != std::string::npos &&
+              log.find("[post eye 0]", described) != std::string::npos,
+          "ac_probe_at: the driving frame described, each pass marked with the tracker's place");
+    check(has("ac_widen 0: the eye-size multisampled textures made as the game asks") &&
+              has("texture widen: the rule cleared"),
+          "ac_widen=0 at the next session: the rule cleared");
+    check(!has("an exception in"), "no exception in any observer");
+    DeleteFileW(ini.c_str());
+    return test_result();
+}

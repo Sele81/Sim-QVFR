@@ -1,8 +1,8 @@
 // Assetto Corsa's mod: the log-only D3D11 probe (ac_probe, off by default: a diagnostic), observing the game through the
-// SDK's D3D11 hooks, which the mod installs once for it and the cut (mod_hooks.h). It changes nothing the game draws.
+// SDK's D3D11 hooks, which the mod installs once for it and W0 (mod_hooks.h). It changes nothing the game draws.
 // mod_probe_logic.h has the rules. Besides ac_probe's first frames, it describes the scene frames ac_probe_at names
-// (600 and 1500 unless set: driving frames), whatever ac_probe says, each pass marked with what the cut's tracker decided
-// there (the cut runs first on every call, so its frame and its decisions are the probe's).
+// (600 and 1500 unless set: driving frames), whatever ac_probe says, each pass marked with what W0's tracker decided
+// there (W0 runs first on every call, so its frame and its decisions are the probe's).
 //
 // Threads: settings, offered(), attach() and detach() come on the threads the OpenXR calls come on, attach before the
 // hooks go in and detach after they are out; frame_end() on xrEndFrame's; the observers on the game's render thread (its
@@ -25,7 +25,7 @@ struct ID3D11Buffer;
 
 namespace acmod {
 
-class Cut;
+class W0;
 
 class Probe {
 public:
@@ -37,8 +37,8 @@ public:
     bool on() const { return settings_.on; }
     // The scene frames still to describe (ac_probe_at), as the launch's first configure set them.
     const std::vector<uint64_t>& at_pending() const { return atPending_; }
-    // The cut whose decisions the described passes are marked with (null: none this session). Before attach.
-    void set_cut(const Cut* cut) { cut_ = cut; }
+    // W0, whose tracker's decisions the described passes are marked with (null: none this session). Before attach.
+    void set_cut(const W0* w0) { cut_ = w0; }
     const ProbeSettings& settings() const { return settings_; }
     void offered(uint32_t width, uint32_t height);
     // The session's device and context (kept until detach). False: nothing to observe (off, or finished).
@@ -135,7 +135,7 @@ private:
     std::chrono::steady_clock::time_point summaryTime_{};
 
     // Across sessions (the process).
-    const Cut* cut_ = nullptr;
+    const W0* cut_ = nullptr;  // W0 (its tracker's notes)
     std::vector<uint64_t> atPending_;  // ac_probe_at's frames not described yet
     bool atConfigured_ = false;
     uint64_t sceneFrames_ = 0;      // frames with an eye-size MSAA depth clear (counted while ac_probe_at has frames left)

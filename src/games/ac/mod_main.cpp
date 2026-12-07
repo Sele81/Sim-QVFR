@@ -1,27 +1,30 @@
 // sim-qvfr-ac.dll: Sim-QVFR's own mod for Assetto Corsa (acs.exe, D3D11, VR through OpenVR -> OpenComposite -> OpenXR),
 // built with the mod SDK alone (mod_api.h, mod.hpp) like any community mod: it reaches the core only through the host
-// table. Stage S1 of its QVFR, "room and cut" (mod_cut.h): the game is offered each eye's image with room beside the eye
-// (separate views with the multi-view layout), draws each eye's scene into the eye's corner, and the core submits that
-// corner; every ac_cut_every-th frame is drawn uncut and compared with the cut one before it. No focus view yet. The
-// multi-view shader service is installed (its twins at slots 8 and 9, counted, not yet used). The log-only probe
-// (mod_probe.h) stays as a diagnostic: its first frames off by default (ac_probe), two driving frames described by
-// default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for none). [mod_ac] keys: settings.json.
+// table. Stage W0 of its QVFR, "widened MSAA buffers only" (mod_w0.h): the layer offers the game the periphery's eye
+// size (qvfr_focus_own_targets) and the game renders each eye exactly as it natively would at that size; only its
+// eye-size multisampled textures are created wider (the room a focus view will take); the headset shows the eyes as the
+// game drew them (no atlas: nothing composed). The multi-view shader service is installed with device creation kept
+// hooked, its twins at slots 8 and 9 (counted, not bound), the MS-dims twins swapped in for the game's readers of a
+// widened texture's size. The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
+// (ac_probe), two driving frames described by default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for
+// none). [mod_ac] keys: settings.json.
 #include <cmath>
 #include <cstring>
 
 #include <d3d11.h>
 
 #include "mod.hpp"
-#include "mod_cut.h"
 #include "mod_hooks.h"
 #include "mod_probe.h"
+#include "mod_w0.h"
 
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.2.3";
+constexpr const char* kVersion = "0.3.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
-// slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game).
+// slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
+// both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
@@ -36,23 +39,27 @@ template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) 
     }
 }
 
-// The core has what S1 needs: view_rect_in_image (the eye's rect in its image) and the D3D11 hooks.
-bool core_has_s1(const SqvfrHost* h) {
-    return h && h->size >= offsetof(SqvfrHost, view_rect_in_image) + sizeof(h->view_rect_in_image) &&
-           h->view_rect_in_image && h->d3d11_hooks_install && h->d3d11_hooks_uninstall && h->d3d11_hooks_rescan;
+// The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
+bool core_has_w0(const SqvfrHost* h) {
+    return h && h->size >= offsetof(SqvfrHost, texture_widened) + sizeof(h->texture_widened) && h->texture_widen &&
+           h->texture_widened && h->d3d11_hooks_install && h->d3d11_hooks_uninstall && h->d3d11_hooks_rescan;
 }
 
 class AssettoCorsa final : public sqvfr::Mod {
 public:
-    explicit AssettoCorsa(const SqvfrHost* host) : host_(host), probe_(host), cut_(host) {}
+    explicit AssettoCorsa(const SqvfrHost* host) : host_(host), probe_(host), w0_(host) {}
 
-    // QVFR (S1: the room and the cut): on with a core that has the entries it needs, else the game as stock.
-    int32_t has_qvfr() override { return core_has_s1(host_) ? 1 : 0; }
-    // Composed by the D3D11 compositor, as separate views (one image per eye, submitted full-rect by OpenComposite).
+    // QVFR (W0): on with a core that has the entries it needs, else the game as stock.
+    int32_t has_qvfr() override { return core_has_w0(host_) ? 1 : 0; }
+    // Composed by the D3D11 compositor, as separate views (one image per eye, submitted full-rect by OpenComposite), the
+    // focus views the mod's own images: the layer offers the periphery's size alone. W0 hands no atlas (null each
+    // frame): the headset shows the two eyes as the game drew them.
     int32_t qvfr_composable() override { return 0; }
     int32_t qvfr_compose_d3d11() override { return 1; }
     int32_t qvfr_separate_views() override { return 1; }
-    // The cut follows the launch's layout (its rects are the launch's): live resolution waits for a later stage.
+    int32_t qvfr_focus_own_targets() override { return 1; }
+    void* qvfr_views_atlas_rects(void* const (&)[2], const int32_t (&)[2][4], float (&)[4][4]) override { return nullptr; }
+    // The room follows the launch's layout: live resolution waits for a later stage.
     int32_t qvfr_live_resolution() override { return 0; }
     // OpenComposite games destroy swapchains off the frame thread in some runtimes (ACC); AC's measured runs did it on
     // the frame thread, where this changes nothing (the core defers only a destroy on another thread).
@@ -66,49 +73,48 @@ public:
             std::string at;
             for (uint64_t n : probe_.at_pending())
                 at += acmod::printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
-            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): S1, the room and the cut (%s; the tracker's shape from the "
-                                     "frames before, continuously); the core's mode %ls; probe %s, scene frames described "
-                                     "(ac_probe_at) %s",
+            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): W0, the eye-size multisampled textures widened (%s); the "
+                                     "core's mode %ls; probe %s, scene frames described (ac_probe_at) %s",
                                      kVersion, SQVFR_ABI_VERSION,
-                                     core_has_s1(host_) ? "each eye in its image's corner"
+                                     core_has_w0(host_) ? "the game renders each eye at the periphery's size, as stock"
                                                         : "off: this core lacks entries it needs",
                                      mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off",
                                      at.empty() ? "none" : at.c_str()));
         });
     }
-    bool qvfr_start(const SqvfrQvfrStart&) override {
+    bool qvfr_start(const SqvfrQvfrStart& start) override {
         bool ok = false;
         safely(host_, "qvfr_start", [&] {
             configure();
-            SqvfrRect r = {};
-            ok = core_has_s1(host_) && sqvfr::view_rect_in_image(host_, 0, 1000, 1000, r);
+            ok = core_has_w0(host_);
             if (!ok) {
-                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING,
-                                "ac: no room beside the eyes in this launch's layout (multi-view's separate views)");
+                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
                 return;
             }
-            cut_.started(true);
-            log(acmod::printf_string("ac: QVFR started: each eye in its image's corner (%.1f%% x %.1f%% of it, the launch's "
-                                     "layout); ac_cut %d, ac_cut_mips %d, ac_cut_any_size %d, ac_cut_every %u, ac_cut_samples %u, "
-                                     "ac_off_after %u, ac_cut_save %u",
-                                     r.width / 10.0, r.height / 10.0, cut_.settings().cut ? 1 : 0,
-                                     cut_.settings().mips ? 1 : 0, cut_.settings().anySize ? 1 : 0,
-                                     cut_.settings().every, cut_.settings().samples, cut_.settings().offAfter,
-                                     cut_.settings().save));
+            acmod::LayoutScales l;
+            if (start.layout) {
+                const SqvfrLayout lay = sqvfr::read_sized(start.layout);
+                l = {lay.outer, lay.focus, lay.focusHeight, lay.cropWidth > 0 ? lay.cropWidth : 1.0,
+                     lay.cropHeight > 0 ? lay.cropHeight : 1.0};
+            }
+            w0_.started(l);
+            const acmod::W0Settings& s = w0_.settings();
+            log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
+                                     "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d",
+                                     l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
+                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0));
         });
         return ok;
     }
     void views_offered(uint32_t width, uint32_t height) override {
         safely(host_, "views_offered", [&] {
             probe_.offered(width, height);
-            cut_.offered(width, height);
-            log(acmod::printf_string("ac mvr: the layer offered %ux%u per eye (the image with room beside the eye)", width,
-                                     height));
+            log(acmod::printf_string("ac mvr: the layer offered %ux%u per eye (the periphery's size; the game draws each "
+                                     "eye over all of it)",
+                                     width, height));
+            if (core_has_w0(host_) && w0_.active())
+                log("ac mvr: " + w0_.offered(width, height));
         });
-    }
-    void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
-        if (views && count >= 1)
-            cut_.left_fov(std::tan(views[0].fov[0]), std::tan(views[0].fov[1]));
     }
     void d3d11_session(void* device) override {
         safely(host_, "d3d11_session", [&] {
@@ -123,23 +129,23 @@ public:
             d->GetImmediateContext(&context_);
             if (!context_)
                 return;
-            const bool cutOn = cut_.active();
-            if (cutOn)
-                cut_.attach(d, context_);
-            cutAttached_ = cutOn;
-            probe_.set_cut(cutOn ? &cut_ : nullptr);
+            const bool w0On = w0_.active();
+            if (w0On)
+                w0_.attach(d, context_);
+            w0Attached_ = w0On;
+            probe_.set_cut(w0On ? &w0_ : nullptr);
             probeAttached_ = probe_.attach(d, context_);
-            if (!cutAttached_ && !probeAttached_) {
+            if (!w0Attached_ && !probeAttached_) {
                 end_session();
                 return;
             }
-            if (!acmod::hooks_install(host_, context_, cutAttached_ ? &cut_ : nullptr, probeAttached_ ? &probe_ : nullptr)) {
-                log("ac: the core refused the D3D11 hooks (its log says why): the eyes are drawn whole this session");
+            if (!acmod::hooks_install(host_, context_, w0Attached_ ? &w0_ : nullptr, probeAttached_ ? &probe_ : nullptr)) {
+                log("ac: the core refused the D3D11 hooks (its log says why): W0 doesn't observe this session");
                 end_session();
                 return;
             }
             log(acmod::printf_string("ac: session %u: observing the game's immediate context (%s%s%s)", ++sessions_,
-                                     cutAttached_ ? "the cut" : "", cutAttached_ && probeAttached_ ? ", " : "",
+                                     w0Attached_ ? "W0" : "", w0Attached_ && probeAttached_ ? ", " : "",
                                      probeAttached_ ? "the probe" : ""));
         });
     }
@@ -149,23 +155,18 @@ public:
     void frame_end() override {
         safely(host_, "frame_end", [&] {
             probe_.frame_end();
-            cut_.frame_end();
+            w0_.frame_end();
             if (mvsInstalled_ && host_->multi_view_shaders_frame_end)
                 host_->multi_view_shaders_frame_end();
             if (!acmod::hooks_installed())
                 return;
-            if (probeAttached_ && probe_.finished() && !cutAttached_) {
+            if (probeAttached_ && probe_.finished() && !w0Attached_) {
                 end_session();
                 log("ac probe: finished: hooks removed for the rest of the session");
                 return;
             }
             host_->d3d11_hooks_rescan();
         });
-    }
-    bool qvfr_eye_extent(uint32_t (&width)[2], uint32_t (&height)[2]) override {
-        bool ok = false;
-        safely(host_, "qvfr_eye_extent", [&] { ok = cut_.eye_extent(width, height); });
-        return ok;
     }
 
 private:
@@ -178,11 +179,9 @@ private:
         if (sqvfr::setting(host_, "ac_probe_at", at))
             p.at = acmod::probe_at(at);
         probe_.configure(p);
-        cut_.configure(acmod::cut_settings(toggle("ac_cut"), toggle("ac_cut_mips"),
-                                           sqvfr::setting_int(host_, "ac_cut_every", -1),
-                                           sqvfr::setting_int(host_, "ac_cut_samples", -1),
-                                           sqvfr::setting_int(host_, "ac_off_after", -1), toggle("ac_cut_any_size"),
-                                           sqvfr::setting_int(host_, "ac_cut_save", -1)));
+        w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
+                                         toggle("ac_widen_report_asked"), toggle("ac_save")));
+        w0_.save_at(p.at);
     }
     int toggle(const char* key) const {
         std::string v;
@@ -190,21 +189,23 @@ private:
             return v == "1";
         return -1;
     }
-    // The multi-view shader service, once per process, before the game makes its shaders: its twins read their remap at
-    // slots 8 and 9 (the game uses 13). S1 doesn't bind them; the cut's census counts them.
+    // The multi-view shader service, once per process, before the game makes its device and shaders: device creation
+    // kept hooked past the first session (AC makes the device it renders with after OpenComposite's first session), the
+    // twins at slots 8 and 9, pixel-position twins and MS-dims twins on. W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
-        if (mvsInstalled_ || mvsTried_ || !core_has_s1(host_) || !host_->multi_view_shaders_install)
+        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
             return;
         mvsTried_ = true;
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
-        // The game makes the device it renders with during loading, after OpenComposite's first session: device creation
-        // stays hooked past it (only the game's own devices hooked then), so that device's shaders get their twins from
-        // its creation. An older core ignores the option (the device hooked late, as before).
-        if (host_->multi_view_shaders_option)
+        if (host_->multi_view_shaders_option) {
             host_->multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
+        }
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; device "
-                                 "creation kept hooked past the first session, SQVFR_MVS_KEEP_DEVICE_HOOKS); not bound in S1",
+                                 "creation kept hooked past the first session; pixel-position and MS-dims twins on); the "
+                                 "scene twins not bound in W0",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay"));
     }
@@ -212,9 +213,9 @@ private:
         acmod::hooks_uninstall(host_);  // the observers waited out: the parts are let go after it
         if (probeAttached_)
             probe_.detach();
-        if (cutAttached_)
-            cut_.detach();
-        probeAttached_ = cutAttached_ = false;
+        if (w0Attached_)
+            w0_.detach();
+        probeAttached_ = w0Attached_ = false;
         probe_.set_cut(nullptr);
         if (context_) {
             context_->Release();
@@ -228,9 +229,9 @@ private:
 
     const SqvfrHost* host_;
     acmod::Probe probe_;
-    acmod::Cut cut_;
+    acmod::W0 w0_;
     ID3D11DeviceContext* context_ = nullptr;
-    bool probeAttached_ = false, cutAttached_ = false, mvsInstalled_ = false, mvsTried_ = false;
+    bool probeAttached_ = false, w0Attached_ = false, mvsInstalled_ = false, mvsTried_ = false;
     uint32_t sessions_ = 0;
 };
 

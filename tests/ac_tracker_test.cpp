@@ -1,10 +1,9 @@
-// Assetto Corsa's mod, the cut's pure parts (src/games/ac/mod_cut_logic.h): the live eye tracker v2 (the shape from the
+// Assetto Corsa's mod, the live eye tracker (src/games/ac/mod_tracker.h), v2 (the shape from the
 // frames before) on frames shaped as the live game's (session-20261206-115644: the depth-only pass, R11G11B10F and R32F
 // side passes, the downsample chain, the scene's returns; and as session-20261206-174013 showed, 5 groups when driving
 // with a mid-scene R16G16B16A16F x1 pass like the post's first): steady 3 and 5 groups, the switches 3 -> 5 and 5 -> 3,
-// an eye a group short, three spans, one span, two viewports, the off switch's run; the cut's maths
-// (whole-image and mip-level viewports, what is kept), the eyes' rects for a few image sizes as the layer lays them out,
-// the A/B schedule, which span is which eye, the settings. With AC_PROBE_LOG set to a probe log, its described frames are
+// an eye a group short, three spans, one span, two viewports, the wrong-frame runs; which span is which eye. (S1's cut
+// maths, its eyes' rects and its A/B schedule went with the cut.) With AC_PROBE_LOG set to a probe log, its described frames are
 // replayed through the tracker and each eye's post start printed (a local check, not part of the suite's verdict).
 #include <algorithm>
 #include <cstdint>
@@ -17,8 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "games/ac/mod_cut_logic.h"
-#include "quad/views4_layout.h"
+#include "games/ac/mod_tracker.h"
 #include "test_util.h"
 
 using namespace acmod;
@@ -721,140 +719,10 @@ int SIM_QVFR_TEST_MAIN() {
         }
     }
 
-    // ---- ac_off_after ----
-    {
-        const CutSettings d = cut_settings(-1, -1, -1, -1, -1), z = cut_settings(-1, -1, -1, -1, 0),
-                          big = cut_settings(-1, -1, -1, -1, 99999999);
-        check(d.offAfter == 30 && z.offAfter == 0 && big.offAfter == CutSettings::kMaxEvery,
-              "ac_off_after: 30 unset, 0 (never) as given, clamped");
-    }
-
-    // ---- The cut's maths ----
-    {
-        const Rect eye = {0, 0, 2595, 2084};
-        Rect r;
-        int level = -1;
-        check(cut_rect(0, 0, W, H, W, H, W, H, eye, true, r, level) == CutResult::Full && r.w == 2595 && r.h == 2084 &&
-                  r.x == 0 && level == 0,
-              "a viewport over the whole image: the eye's rect");
-        check(cut_rect(0, 0, W, H, W / 2, H / 2, W, H, eye, true, r, level) == CutResult::Kept,
-              "the whole image's size on a smaller target: kept");
-        check(cut_rect(0, 0, W / 2, H / 2, W / 2, H / 2, W, H, eye, true, r, level) == CutResult::Mip && level == 1 &&
-                  r.w == 1297 && r.h == 1042,
-              "the half-size level (floor, as the mid-scene chain): the eye's rect halved, floored");
-        check(cut_rect(0, 0, W / 2, H / 2, W / 2, H / 2, W, H, eye, false, r, level) == CutResult::Kept,
-              "with ac_cut_mips off: the half-size level kept");
-        bool cx = false, cy = false;
-        check(mip_level(2595, 2084, 5190, 4168, cx, cy) == 1 && mip_level(1297, 1042, 5190, 4168, cx, cy) == 2 && !cx &&
-                  !cy && mip_level(1298, 1042, 5190, 4168, cx, cy) == 2 && cx && !cy &&
-                  mip_level(648, 521, 5190, 4168, cx, cy) == 3 && mip_level(2, 2, 5190, 4168, cx, cy) == 11,
-              "mip levels of 5190x4168 (the live log's chain: 2595x2084, 1297x1042 floor, 1298x1042 ceil, 648x521, 2x2)");
-        check(mip_level(3633, 2918, 5190, 4168, cx, cy) == 0 && mip_level(32, 32, 5190, 4168, cx, cy) == 0 &&
-                  mip_level(5190, 4168, 5190, 4168, cx, cy) == 0,
-              "not mip levels: 3633x2918 (70%), 32x32, the full size");
-        const Rect h1 = scale_rect({0, 0, 1297, 1043}, 1, true, false);
-        check(h1.w == 649 && h1.h == 521, "a level's rect rounds each axis as the target did");
-        check(scale_rect(eye, 11, false, false).w == 1 && scale_rect(eye, 11, false, false).h == 1,
-              "the 2x2 level: at least a pixel");
-        check(cut_rect(1, 0, W, H, W, H, W, H, eye, true, r, level) == CutResult::Kept &&
-                  cut_rect(0, 0, W - 1, H, W, H, W, H, eye, true, r, level) == CutResult::Kept &&
-                  cut_rect(0, 0, 3633, 2918, 3633, 2918, W, H, eye, true, r, level) == CutResult::Kept,
-              "anything else kept as it is");
-        SizeCounts kept;
-        for (uint32_t i = 0; i < 20; ++i)
-            kept.add(32 + i, 32);
-        kept.add(32, 32);
-        check(kept.total == 21 && kept.sizes.size() == SizeCounts::kNamed && kept.others == 8 &&
-                  kept.text().find("32x32 (2)") == 0,
-              "the kept sizes counted, the first 12 named");
-
-        // The any-size rule (ac_cut_any_size): a whole-target viewport on a target of any other size, the eye's rect
-        // scaled as the game scaled the image to the target.
-        {
-            const uint32_t IW = 5200, IH = 4176;
-            const Rect e = {0, 0, 2594, 2083};
-            Rounding how = Rounding::PerAxis;
-            check(cut_rect(0, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Scaled &&
-                      how == Rounding::Ceil && r.x == 0 && r.y == 0 && r.w == 1816 && r.h == 1459,
-                  "0.7 of 5200x4176 (3640x2924, 2923.2 rounded up): scale 0.7, ceil: the eye 1816x1459");
-            check(cut_rect(0, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level) == CutResult::Kept,
-                  "the same without ac_cut_any_size: kept (as before)");
-            check(cut_rect(0, 0, 32, 32, 32, 32, IW, IH, e, true, r, level, true, &how) == CutResult::Scaled &&
-                      how == Rounding::PerAxis && r.w == 16 && r.h == 16,
-                  "32x32 (no one scale gives both axes): each axis its own ratio, rounded: 16x16");
-            check(cut_rect(0, 0, 2600, 2088, 2600, 2088, IW, IH, e, true, r, level, true, &how) == CutResult::Mip &&
-                      level == 1 && r.w == 1297,
-                  "a mip level stays the mip rule's (the special case)");
-            check(cut_rect(0, 0, 2600, 2088, 2600, 2088, IW, IH, e, false, r, level, true, &how) == CutResult::Scaled &&
-                      r.w == 1297 && r.h == 1042,
-                  "the same level with ac_cut_mips off: the any-size rule (scale 0.5, rounded: 1297x1042)");
-            // Odd sizes: 5190x4168 at 0.75 (3892.5 floored) and 1/3 (1730 x 1389.33 rounded).
-            const Rect odd = {0, 0, 2595, 2084};
-            check(cut_rect(0, 0, 3892, 3126, 3892, 3126, 5190, 4168, odd, true, r, level, true, &how) ==
-                          CutResult::Scaled &&
-                      how != Rounding::PerAxis && std::abs(r.w - 1946) <= 1 && std::abs(r.h - 1563) <= 1,
-                  "odd: 3892x3126 of 5190x4168 (0.75): one scale, the eye ~1946x1563");
-            check(cut_rect(0, 0, 1730, 1389, 1730, 1389, 5190, 4168, odd, true, r, level, true, &how) ==
-                          CutResult::Scaled &&
-                      how == Rounding::Round && r.w == 865 && r.h == 695,
-                  "odd: 1730x1389 of 5190x4168 (a third, rounded): the eye 865x695");
-            check(cut_rect(0, 0, 100, 50, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Kept &&
-                      cut_rect(1, 0, 3640, 2924, 3640, 2924, IW, IH, e, true, r, level, true, &how) == CutResult::Kept,
-                  "not the whole target, or not at 0,0: kept");
-            const Rect inside = scaled_rect({0, 0, 5200, 4176}, 7, 5, IW, IH, how);
-            check(inside.w >= 1 && inside.h >= 1 && inside.w <= 7 && inside.h <= 5, "scaled rects stay inside the target");
-        }
-    }
-
-    // ---- The eyes' rects as the layer lays them out (views4_rect_beside: view_rect_in_image's maths) ----
-    {
-        struct Case {
-            double outer, focus;
-            int imageW, imageH;
-        } const cases[] = {{0.5, 0.35, 5200, 4176}, {0.5, 0.5, 5200, 4176}, {0.6, 0.35, 6236, 5008}, {0.4, 0.3, 4160, 3340}};
-        for (const Case& c : cases) {
-            simqvfr::Views4Layout l = simqvfr::views4_layout(c.outer, c.focus, c.focus);
-            l.secondViewRoom = l.secondViewBeside = true;
-            simqvfr::ViewRect r0, r1;
-            const bool ok = simqvfr::views4_rect_beside(l, 0, c.imageW, c.imageH, r0) &&
-                            simqvfr::views4_rect_beside(l, 1, c.imageW, c.imageH, r1);
-            const double expectW = c.imageW / l.beside_scale(), expectH = c.imageH / l.beside_scale();
-            std::snprintf(what, sizeof(what),
-                          "periphery %.0f%%, focus %.0f%%: image %dx%d (beside_scale %.4f), eyes %dx%d and %dx%d at the "
-                          "top-left",
-                          c.outer * 100, c.focus * 100, c.imageW, c.imageH, l.beside_scale(), r0.width, r0.height, r1.width,
-                          r1.height);
-            check(ok && r0.left == 0 && r0.top == 0 && r1.left == 0 && r1.top == 0 && r0.width == r1.width &&
-                      r0.height == r1.height && std::abs(r0.width - expectW) <= 1 && std::abs(r0.height - expectH) <= 1,
-                  what);
-        }
-    }
-
-    // ---- The A/B, the eyes, the settings ----
-    {
-        int uncut = 0, before = 0;
-        for (uint64_t n = 0; n < 899; ++n) {
-            uncut += uncut_frame(n, 90) ? 1 : 0;
-            before += before_uncut(n, 90) && uncut_frame(n + 1, 90) ? 1 : 0;
-        }
-        check(uncut == 9 && before == 9 && !uncut_frame(0, 90) && uncut_frame(90, 90) && before_uncut(89, 90) &&
-                  !uncut_frame(5, 0) && !before_uncut(5, 0),
-              "every 90th frame uncut (not the first), each after a cut one; 0: never");
-        check(left_span(+0.06f, -0.06f, -1.1, 0.9) == 0 && left_span(-0.06f, +0.06f, -1.1, 0.9) == 1 &&
-                  left_span(0.06f, 0.06f, -1.1, 0.9) == -1 && left_span(0.06f, -0.06f, -1.0, 1.0) == -1,
-              "the left eye's span by the off-axis term's sign (DirectX's off-centre projection)");
-        const CutSettings d = cut_settings(-1, -1, -1, -1);
-        check(d.cut && d.mips && d.every == 90 && d.samples == 8 && d.anySize && d.save == 0,
-              "unset: cut, mips cut, any size cut, an uncut frame every 90, 8 pairs, nothing saved");
-        const CutSettings sv = cut_settings(-1, -1, -1, -1, -1, 0, 2), sb = cut_settings(-1, -1, -1, -1, -1, 1, 999);
-        check(!sv.anySize && sv.save == 2 && sb.anySize && sb.save == CutSettings::kMaxSave,
-              "ac_cut_any_size and ac_cut_save as given, the saves clamped");
-        const CutSettings o = cut_settings(0, 0, 0, 0);
-        const CutSettings big = cut_settings(1, 1, 99999999, 99999);
-        check(!o.cut && !o.mips && o.every == 0 && o.samples == 1 && big.every == CutSettings::kMaxEvery &&
-                  big.samples == CutSettings::kMaxSamples,
-              "set: as given, clamped");
-    }
+    // ---- Which span is which eye ----
+    check(left_span(+0.06f, -0.06f, -1.1, 0.9) == 0 && left_span(-0.06f, +0.06f, -1.1, 0.9) == 1 &&
+              left_span(0.06f, 0.06f, -1.1, 0.9) == -1 && left_span(0.06f, -0.06f, -1.0, 1.0) == -1,
+          "the left eye's span by the off-axis term's sign (DirectX's off-centre projection)");
 
     char* log = nullptr;
     size_t logLength = 0;

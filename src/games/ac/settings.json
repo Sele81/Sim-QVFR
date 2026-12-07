@@ -2,67 +2,36 @@
   "settings": [
     {
       "type": "section",
-      "id": "cut",
-      "label": "QVFR test (stage 1)",
-      "help": "Each eye is drawn into the corner of a wider image, with room beside it for a focus view to come, and the headset shows that corner. Read at each session's start."
+      "id": "w0",
+      "label": "QVFR test (stage W0)",
+      "help": "The game draws each eye as it would at the periphery's size; only its multisampled scene buffers are made wider, with room for a focus view to come. The headset shows the eyes as the game drew them. Read at each session's start."
     },
     {
-      "key": "ac_cut",
+      "key": "ac_widen",
       "type": "toggle",
-      "label": "Draw each eye in its corner",
-      "help": "Off: the eyes are drawn over the whole wider image, as the game draws them.",
+      "label": "Widen the scene buffers",
+      "help": "Off: every buffer made as the game asks (a plain lower-resolution run, for comparison).",
       "default": true
     },
     {
-      "key": "ac_cut_mips",
+      "key": "ac_room_percent",
+      "type": "number",
+      "label": "Room beside each eye",
+      "help": "The extra width, as a share of the eye's width; at least what the focus view needs at the launch's sizes.",
+      "min": 10,
+      "max": 200,
+      "integer": true,
+      "default": 70,
+      "unit": " %",
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
+      "key": "ac_widen_report_asked",
       "type": "toggle",
-      "label": "Cut the scene's downsample chain too",
-      "help": "The half, quarter... sizes the scene's own passes draw at follow the eye's corner.",
+      "label": "Widened buffers report the game's size",
+      "help": "Asked for its size, a widened buffer answers the size the game asked for.",
       "default": true,
-      "enable_if": { "key": "ac_cut", "equals": true }
-    },
-    {
-      "key": "ac_cut_any_size",
-      "type": "toggle",
-      "label": "Cut the scene's other-size passes too",
-      "help": "A pass the scene draws over the whole of a smaller target of any other size (0.7 of the image, for one) follows the eye's corner, scaled as that target was.",
-      "default": true,
-      "enable_if": { "key": "ac_cut", "equals": true }
-    },
-    {
-      "key": "ac_cut_every",
-      "type": "number",
-      "label": "An uncut frame every",
-      "help": "Every this many frames one frame is drawn uncut, and the log compares it with the cut frame before it (0: never).",
-      "min": 0,
-      "max": 100000,
-      "integer": true,
-      "default": 90,
-      "unit": " frames",
-      "enable_if": { "key": "ac_cut", "equals": true }
-    },
-    {
-      "key": "ac_cut_samples",
-      "type": "number",
-      "label": "Comparisons before the summary",
-      "help": "How many cut and uncut pairs the log compares before it sums them up.",
-      "min": 1,
-      "max": 1000,
-      "integer": true,
-      "default": 8,
-      "enable_if": { "key": "ac_cut", "equals": true }
-    },
-    {
-      "key": "ac_off_after",
-      "type": "number",
-      "label": "Off after wrong frames",
-      "help": "Frames in a row of the same shape the eye tracker gets wrong before Sim-QVFR turns itself off for the launch (0: never for this reason).",
-      "min": 0,
-      "max": 100000,
-      "integer": true,
-      "default": 30,
-      "unit": " frames",
-      "enable_if": { "key": "ac_cut", "equals": true }
+      "enable_if": { "key": "ac_widen", "equals": true }
     },
     {
       "type": "section",
@@ -73,6 +42,13 @@
     {
       "type": "text",
       "text": "Two driving frames (the 600th and 1500th with the eyes drawn) are described to the log whatever the probe's switch says. The ini's [mod_ac] ac_probe_at=600,1500 names them; none for none."
+    },
+    {
+      "key": "ac_save",
+      "type": "toggle",
+      "label": "Save the left eye's picture",
+      "help": "At the two described frames, the left eye's final picture is saved as an image in the captures folder.",
+      "default": false
     },
     {
       "key": "ac_probe",
