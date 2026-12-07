@@ -73,10 +73,13 @@ int SIM_QVFR_TEST_MAIN() {
         t.unseenReaders = 1;
         t.copies = 1200;
         t.postCheck = t.midCheck = t.negativeCheck = 1;
+        t.copiesThrough = 1200;
+        t.resolvesWidened = 2;  // replaced or through: not a failure by itself
         bool pass = false;
         std::string line = w0_verdict(t, pass);
         check(pass && line == "W0: 3 textures widened (+200.0 MB), eye viewports stock, dims twin on 2.00 draws a frame, 0 "
-                              "unhandled size readers, unseen readers 1 (copies 2.00 a frame), twins 95.0% of scene draws "
+                              "unhandled size readers, unseen readers 1 (copies 2.00 a frame), twins 95.0% of scene draws, "
+                              "the game's copies and resolves on widened textures 1200 through / 0 replaced / 0 dropped "
                               "-> PASS (post copy, mid-scene copy, negative control FAIL as it must)",
               ("PASS: " + line).c_str());
         W0Tally noNegative = t;
@@ -112,7 +115,7 @@ int SIM_QVFR_TEST_MAIN() {
         bad.sceneWidened = false;
         bad.sceneViewportsOther = 4;
         bad.unhandled = 2;
-        bad.resolvesWidened = 1;
+        bad.copiesFailed = 1200;
         bad.sceneDrawsVsTwin = 70;
         bad.cameraScreen[0] = 5190;
         line = w0_verdict(bad, pass);
@@ -120,10 +123,45 @@ int SIM_QVFR_TEST_MAIN() {
                   line.find("-> CHECK (the eye's scene target or depth isn't widened") != std::string::npos &&
                   line.find("4 eye-scene viewports not 0,0 2595x2084") != std::string::npos &&
                   line.find("2 draws read a widened texture's size without a twin") != std::string::npos &&
-                  line.find("1 ResolveSubresource calls") != std::string::npos &&
+                  line.find("1200 copies or resolves on a widened texture dropped (neither through with matching sizes "
+                            "nor replaced") != std::string::npos &&
                   line.find("vertex twins on 7.0% of scene draws") != std::string::npos &&
                   line.find("cbCamera's screen 5190x2084, not the offered 2595x2084") != std::string::npos,
               ("CHECK, each reason named: " + line).c_str());
+    }
+    // ---- The game's copies and resolves around widened textures ----
+    {
+        CopySide wideDepth, readCopy, wideCopy, plainDrawable, wideColour, plainResolve;
+        wideDepth = {true, true, 39, 4, 4435, 2084, 2595, 2084, 0x48, 0, 1};
+        readCopy = {true, false, 39, 4, 2595, 2084, 2595, 2084, 0x8, 0, 1};      // CSP's read-only copy, as asked
+        wideCopy = {true, true, 39, 4, 4435, 2084, 2595, 2084, 0x8, 0, 1};       // the same widened
+        plainDrawable = {true, false, 39, 4, 2595, 2084, 2595, 2084, 0x48, 0, 1};
+        wideColour = {true, true, 10, 4, 4435, 2084, 2595, 2084, 0x28, 0, 1};
+        plainResolve = {true, false, 10, 1, 2595, 2084, 2595, 2084, 0x28, 0, 1};
+        check(plan_copy(wideDepth, wideCopy, false, true, true) == CopyPlan::Through,
+              "both widened, the same real size: through");
+        check(plan_copy(wideDepth, readCopy, false, true, false) == CopyPlan::Cannot &&
+                  plan_copy(wideDepth, readCopy, false, false, false) == CopyPlan::Fails,
+              "widened -> a read-only copy as asked: cannot (no draw writes it); ac_copy_fix 0: dropped");
+        check(plan_copy(wideDepth, plainDrawable, false, true, true) == CopyPlan::Replace &&
+                  plan_copy(plainDrawable, wideDepth, false, true, true) == CopyPlan::Replace,
+              "widened <-> a drawable texture of the asked size: replaced (either way)");
+        check(plan_copy(wideDepth, plainDrawable, true, true, true) == CopyPlan::ThroughStockFails &&
+                  plan_copy(wideColour, plainResolve, false, true, true) == CopyPlan::ThroughStockFails,
+              "a region of a multisampled texture, or different sample counts: through (refused at any size)");
+        check(plan_copy(plainDrawable, readCopy, false, true, false) == CopyPlan::Through,
+              "neither widened: through");
+        check(plan_resolve(wideColour, plainResolve, true, true) == CopyPlan::Replace &&
+                  plan_resolve(wideColour, plainResolve, false, true) == CopyPlan::Fails &&
+                  plan_resolve(wideColour, plainResolve, true, false) == CopyPlan::Cannot,
+              "a resolve from a widened source into the asked size: replaced (0: dropped; no render target: cannot)");
+        CopySide otherSize = plainResolve;
+        otherSize.width = otherSize.askedW = 1024;
+        check(plan_resolve(wideColour, otherSize, true, true) == CopyPlan::ThroughStockFails,
+              "a resolve between the game's own different sizes: through (stock fails it too)");
+        const W0Settings s = w0_settings(-1, -1, -1, -1, -1, 0, 0);
+        check(w0_settings(-1, -1, -1, -1).anyBind && w0_settings(-1, -1, -1, -1).copyFix && !s.anyBind && !s.copyFix,
+              "ac_widen_any_bind and ac_copy_fix: on unless set to 0");
     }
     // ---- Its identity on this path ----
     check(!ac::kGame.features.multiView && !ac::kGame.features.multiViewSwitch &&

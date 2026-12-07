@@ -13,7 +13,9 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -397,6 +399,11 @@ int SIM_QVFR_TEST_MAIN() {
         check(refs(wide.t.Get()) == sourceRefs, (std::string(k.name) + ": no reference on the source held").c_str());
     }
 
+    // The loop's sources are gone: their copies let go (as a session's end does), so a new texture made at a freed
+    // address isn't taken for one of them below (tracks() compares addresses).
+    copies.release();
+    copies.set_device(g.d.Get());
+
     // ---- Views it doesn't copy ----
     {
         Gpu::Ms stencil = g.make_ms(W + extra, H, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT, true);
@@ -423,7 +430,7 @@ int SIM_QVFR_TEST_MAIN() {
     size_t differ = 0;
     for (size_t i = 0; i < stock.size() && i < squeezed.size(); ++i)
         differ += std::memcmp(&stock[i], &squeezed[i], 4) != 0;
-    char what[256];
+    char what[512];
     std::snprintf(what, sizeof(what), "without the copy the reader reads the widened depth squeezed: %zu of %zu texels "
                                       "differ from the asked-size run",
                   differ, stock.size());
@@ -543,6 +550,108 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "the timed copy's GPU time came back (%.4f ms on WARP), CPU issue %.4f ms",
                       copies.last_gpu_ms(), copies.last_issue_ms());
         check(copies.gpu_timings() == 1 && copies.last_gpu_ms() >= 0, what);
+    }
+
+    // ---- copy_part: the game's copy between a widened texture and one of the asked size (D3D11 drops it) ----
+    {
+        // D3D11 itself: CopyResource between the widened depth and one of the asked size changes nothing.
+        Gpu::Ms dst = g.make_ms(W, H, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, true);
+        g.fill(dst, W, H, 7);
+        g.fill(wide, W + extra, H, 3);
+        Gpu::Ms ref = g.make_ms(W, H, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, true);
+        g.fill(ref, W, H, 3);  // what the copy must hold: the same scene drawn at the asked size
+        size_t before = 0;
+        samples_equal(g, dst.srv.Get(), ref.srv.Get(), W, H, before);
+        g.c->CopyResource(dst.t.Get(), wide.t.Get());
+        size_t dropped = 0;
+        samples_equal(g, dst.srv.Get(), ref.srv.Get(), W, H, dropped);
+        std::snprintf(what, sizeof(what), "D3D11 drops a CopyResource from a widened depth into one of the asked size "
+                                          "(%zu of %zu sample values still differ, as before it: %zu)",
+                      dropped, static_cast<size_t>(W) * H * 4 * 4, before);
+        check(dropped == before && dropped > 0, what);
+        const Snapshot s0 = Snapshot::take(g.c.Get());
+        std::string why;
+        const bool ok = copies.copy_part(g.c.Get(), dst.t.Get(), wide.t.Get(), W, H, why);
+        size_t differ = 0;
+        const bool exact = samples_equal(g, dst.srv.Get(), ref.srv.Get(), W, H, differ);
+        std::snprintf(what, sizeof(what), "copy_part: depth (D32 x4) widened -> asked size, every sample exact (%zu "
+                                          "differ; %s), the game's state as it was",
+                      differ, why.c_str());
+        check(ok && exact && Snapshot::take(g.c.Get()) == s0, what);
+        // The other way: the asked-size texture into the widened one's eye part (the room left as it was).
+        g.fill(wide, W + extra, H, 9);
+        g.fill(ref, W, H, 5);
+        const bool back = copies.copy_part(g.c.Get(), wide.t.Get(), ref.t.Get(), W, H, why);
+        check(back && samples_equal(g, wide.srv.Get(), ref.srv.Get(), W, H, differ),
+              "copy_part: asked size -> the widened depth's eye part, exact");
+        // Colour: RGBA16F x4, widened -> asked size.
+        Gpu::Ms wc = g.make_ms(W + extra, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        Gpu::Ms pc = g.make_ms(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        Gpu::Ms rc = g.make_ms(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        g.fill(wc, W + extra, H, 4);
+        g.fill(rc, W, H, 4);
+        const bool colour = copies.copy_part(g.c.Get(), pc.t.Get(), wc.t.Get(), W, H, why);
+        check(colour && samples_equal(g, pc.srv.Get(), rc.srv.Get(), W, H, differ),
+              "copy_part: colour (RGBA16F x4) widened -> asked size, every sample exact");
+        // A destination no draw can write (CSP's read-only copy kind, bind SHADER_RESOURCE only): refused, said.
+        D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R32_TYPELESS, {4, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        ComPtr<ID3D11Texture2D> readOnly;
+        g.d->CreateTexture2D(&td, nullptr, &readOnly);
+        const bool refused = readOnly && !copies.copy_part(g.c.Get(), readOnly.Get(), wide.t.Get(), W, H, why);
+        check(refused && why.find("destination has bind 0x8") != std::string::npos,
+              ("copy_part into a shader-read-only texture: refused (" + why + ")").c_str());
+    }
+
+    // ---- resolve_part: ResolveSubresource from a widened colour source into an asked-size target ----
+    {
+        Gpu::Ms wc = g.make_ms(W + extra, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        Gpu::Ms pc = g.make_ms(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+        g.fill(wc, W + extra, H, 6);
+        g.fill(pc, W, H, 6);
+        D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        ComPtr<ID3D11Texture2D> ours, theirs, dropped;
+        g.d->CreateTexture2D(&td, nullptr, &ours);
+        g.d->CreateTexture2D(&td, nullptr, &theirs);
+        g.d->CreateTexture2D(&td, nullptr, &dropped);
+        g.c->ResolveSubresource(theirs.Get(), 0, pc.t.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        g.c->ResolveSubresource(dropped.Get(), 0, wc.t.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        std::string why;
+        const Snapshot s0 = Snapshot::take(g.c.Get());
+        const bool ok = copies.resolve_part(g.c.Get(), ours.Get(), 0, wc.t.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT, W, H,
+                                            why);
+        const bool same = Snapshot::take(g.c.Get()) == s0;
+        // Read as half floats (8 bytes a texel): the largest difference in the half's units in the last place.
+        const std::vector<float> a = g.read(ours.Get(), 8), b = g.read(theirs.Get(), 8), z = g.read(dropped.Get(), 8);
+        const auto* ha = reinterpret_cast<const uint16_t*>(a.data());
+        const auto* hb = reinterpret_cast<const uint16_t*>(b.data());
+        const auto* hz = reinterpret_cast<const uint16_t*>(z.data());
+        const size_t halves = a.size() * 2;
+        int maxUlp = 0, ownUlp = 0;
+        size_t differ = 0;
+        for (size_t i = 0; i < halves && i < b.size() * 2; ++i) {
+            const int d = std::abs(static_cast<int>(ha[i]) - static_cast<int>(hb[i]));
+            maxUlp = std::max(maxUlp, d);
+            differ += d != 0;
+            ownUlp = std::max(ownUlp, std::abs(static_cast<int>(hz[i]) - static_cast<int>(hb[i])));
+        }
+        std::snprintf(what, sizeof(what), "resolve_part: widened RGBA16F x4 -> asked size against ResolveSubresource of "
+                                          "the same scene at the asked size: %zu of %zu halves differ, at most %d ulp "
+                                          "(%s); WARP's own ResolveSubresource from the widened source (sizes differ: undefined in D3D11, "
+                                          "not refused by the runtime) at most %d ulp from it",
+                      differ, halves, maxUlp, why.c_str(), ownUlp);
+        check(ok && same && !a.empty() && a.size() == b.size() && maxUlp <= 1, what);
+        std::printf("measured: %s\n", what);
+        // No render target: refused, said.
+        D3D11_TEXTURE2D_DESC nd = td;
+        nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> notTarget;
+        g.d->CreateTexture2D(&nd, nullptr, &notTarget);
+        check(notTarget && !copies.resolve_part(g.c.Get(), notTarget.Get(), 0, wc.t.Get(), 0,
+                                                DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, why) &&
+                  why.find("destination has bind 0x8") != std::string::npos,
+              ("resolve_part into a texture with no render target bind: refused (" + why + ")").c_str());
     }
 
     // ---- A session's end: every copy let go ----

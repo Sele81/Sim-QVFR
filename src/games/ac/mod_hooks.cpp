@@ -43,8 +43,18 @@ void t_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
     to_w0("targets", [&](W0& x) { x.on_targets(c, n, rtvs, dsv); });
     to_probe("targets", [&](Probe& p) { p.on_targets(c, n, rtvs, dsv); });
 }
-void t_draw(void* c, int32_t, uint32_t, uint32_t) {
-    to_w0("draw", [&](W0& x) { x.on_draw(c); });
+void t_draw(void* c, int32_t entry, uint32_t count, uint32_t instances) {
+    to_w0("draw", [&](W0& x) { x.on_draw(c, entry, count, instances); });
+}
+int32_t t_copy(void* c, const SqvfrCopyCall* call) {
+    bool replaced = false;
+    to_w0("copy", [&](W0& x) { replaced = x.on_copy(c, call); });
+    return replaced ? 1 : 0;
+}
+int32_t t_resolve_replace(void* c, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format) {
+    bool replaced = false;
+    to_w0("resolve_replace", [&](W0& x) { replaced = x.on_resolve_replace(c, dst, dstSub, src, srcSub, format); });
+    return replaced ? 1 : 0;
 }
 void t_draw_after(void* c, int32_t entry, uint32_t count, uint32_t, uint32_t start) {
     to_w0("draw_after", [&](W0& x) { x.on_draw_after(c, entry, count, start); });
@@ -104,7 +114,10 @@ uint32_t hooks_wanted(bool w0, bool probe) {
              bit(SQVFR_D3D11_DRAW_INSTANCED_INDIRECT) | bit(SQVFR_D3D11_DRAW_AUTO) | bit(SQVFR_D3D11_RS_SET_VIEWPORTS) |
              bit(SQVFR_D3D11_CLEAR_DEPTH_STENCIL_VIEW) | bit(SQVFR_D3D11_CLEAR_STATE) |
              bit(SQVFR_D3D11_RESOLVE_SUBRESOURCE) |
-             bit(SQVFR_D3D11_CLEAR_RENDER_TARGET_VIEW);  // a clear of an asked-size copy's source makes it stale
+             bit(SQVFR_D3D11_CLEAR_RENDER_TARGET_VIEW) |  // a clear of an asked-size copy's source makes it stale
+             // The game's copies (W0 replaces one between a widened texture and one of the asked size).
+             bit(SQVFR_D3D11_COPY_RESOURCE) | bit(SQVFR_D3D11_COPY_SUBRESOURCE_REGION) |
+             bit(SQVFR_D3D11_COPY_SUBRESOURCE_REGION1);
     if (probe)
         w |= bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS) | bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS) |
              bit(SQVFR_D3D11_DRAW_INDEXED) | bit(SQVFR_D3D11_DRAW) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED) |
@@ -137,6 +150,8 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.bind = t_bind;
     o.clear_target = t_clear_target;
     o.clear_depth = t_clear_depth;
+    o.copy = w0 ? t_copy : nullptr;
+    o.resolve_replace = w0 ? t_resolve_replace : nullptr;
     if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr), &o) != 1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);

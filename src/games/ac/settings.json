@@ -42,6 +42,22 @@
       "enable_if": { "key": "ac_widen", "equals": true }
     },
     {
+      "key": "ac_widen_any_bind",
+      "type": "toggle",
+      "label": "Widen every multisampled scene buffer",
+      "help": "Also the game's read-only copies of the scene buffers (Custom Shaders Patch keeps one of the depth). Off: only the buffers the game draws into, as in 0.3.3, for comparison.",
+      "default": true,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
+      "key": "ac_copy_fix",
+      "type": "toggle",
+      "label": "Copy between widened and game-size buffers",
+      "help": "A copy the game makes between a widened buffer and one of the game's size, which Direct3D drops, is done by Sim-QVFR on the eye's part. Off: only logged, for comparison.",
+      "default": true,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",
@@ -55,7 +71,7 @@
       "key": "ac_save",
       "type": "toggle",
       "label": "Save the left eye's picture",
-      "help": "At the two described frames, the left eye's final picture is saved as an image in the captures folder.",
+      "help": "At the two described frames, the left eye's final picture is saved as an image in the captures folder; at four later frames (the 1800th to the 3600th with the eyes drawn) also the left eye's depth and the game's copy of it, as grey images.",
       "default": false
     },
     {

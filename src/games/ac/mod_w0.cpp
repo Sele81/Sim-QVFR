@@ -33,6 +33,11 @@ constexpr const char* kMidTag = "ac W0 mid-scene depth copy (A the MSAA depth's 
 constexpr const char* kNegativeTag = "ac W0 mid-scene negative control (A the MSAA depth's sample 0 at the eye, B the "
                                      "game's draw again without W0's change)";
 constexpr uint32_t kSaidMax = 16;  // unseen readers and skipped views said per session
+constexpr uint32_t kCopySaidMax = 32;  // distinct copy / resolve lines said per session
+// ac_save's dust frames (the process's scene frames; the tester drives a donut in the sand from about 20 s in): eye 0's
+// final, the mid-scene depth copy's output and W0's own read of the eye's depth, each saved (3 files a frame, 12 in all,
+// besides the final at the ac_probe_at frames).
+constexpr uint64_t kDustSaveAt[] = {1800, 2400, 3000, 3600};
 // cbCamera's fields W0 reads (mod_probe_logic.h has the layout): its near and far planes, the screen size, the four
 // floats at +304 (an alternate camera position and a threshold, the review's reading).
 constexpr uint32_t kNearOffset = 208, kFarOffset = 212, kAltOffset = 304;
@@ -67,7 +72,30 @@ Texture2DMS<float> ms : register(t0);
 float4 FromMs(float4 p : SV_Position) : SV_Target { float d = ms.Load(int2(p.xy), 0); return float4(d, d, d, 1); }
 Texture2D<float> flat : register(t0);
 float4 FromFlat(float4 p : SV_Position) : SV_Target { float d = flat.Load(int3(p.xy, 0)); return float4(d, d, d, 1); }
+// For save_region (which tonemaps float colour x / (1 + x) before sRGB-encoding): x = v / (1 - v), so the PNG's linear
+// grey is the raw value v itself (clamped to 0..0.9995: 0 black, 1 and past it white), then sRGB-encoded.
+float4 Grey(float d) { float v = clamp(d, 0, 0.9995); float x = v / (1 - v); return float4(x, x, x, 1); }
+float4 SaveMs(float4 p : SV_Position) : SV_Target { return Grey(ms.Load(int2(p.xy), 0)); }
+float4 SaveFlat(float4 p : SV_Position) : SV_Target { return Grey(flat.Load(int3(p.xy, 0))); }
 )";
+
+// A multisampled depth texture's shader-readable format (its depth plane).
+DXGI_FORMAT depth_read_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool is_dust_frame(uint64_t n) {
+    for (uint64_t at : kDustSaveAt)
+        if (n == at)
+            return true;
+    return false;
+}
 
 bool compile(const char* entry, const char* profile, ID3DBlob** out) {
     ID3DBlob* errors = nullptr;
@@ -103,16 +131,20 @@ std::string W0::offered(uint32_t width, uint32_t height) {
     rule.minSamples = 2;
     rule.width = width;
     rule.height = height;
-    rule.bindAny = D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL;
+    // Any bind flags (0xFFFFFFFF): CSP keeps a shader-read-only multisampled copy of the eye's depth (bind 0x8, refreshed
+    // by CopyResource): left at the asked size, the copy from the widened depth is dropped by D3D11 and stays stale.
+    rule.bindAny = settings_.anyBind ? 0xFFFFFFFFu : D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL;
     rule.extraWidth = room_.width;
     rule.extraHeight = room_.height;
     rule.reportAskedDesc = settings_.reportAsked ? 1 : 0;
     const bool ok = sqvfr::texture_widen(host_, &rule);
     armed_.store(ok);
-    return printf_string("the eye-size multisampled textures (%ux%u, 2+ samples, render target or depth) made %u wider "
+    return printf_string("the eye-size multisampled textures (%ux%u, 2+ samples, %s) made %u wider "
                          "and %u taller (%ux%u: ac_room_percent %u%% of the eye, the focus view %ux%u at the launch's "
                          "layout needing %u beside it with the margin), GetDesc answering %s: %s",
-                         width, height, room_.width, room_.height, width + room_.width, height + room_.height,
+                         width, height,
+                         settings_.anyBind ? "any bind flags" : "render target or depth only (ac_widen_any_bind 0)",
+                         room_.width, room_.height, width + room_.width, height + room_.height,
                          settings_.roomPercent, room_.focusW, room_.focusH, room_.neededW,
                          settings_.reportAsked ? "the asked size" : "the real size",
                          ok ? "armed" : "REFUSED by the core (its log says why): the session runs stock");
@@ -144,6 +176,9 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     skippedSaid_.clear();
     check_ = Check::None;
     midDone_ = postDone_ = false;
+    dustPending_ = midSave_ = false;
+    copySaid_.clear();
+    copyNotSaid_ = 0;
     counts_ = sinceSummary_ = Counts();
     verdictSaid_ = false;
     cameraRead_ = false;
@@ -194,6 +229,11 @@ void W0::detach() {
     release(checkVs_);
     release(checkMs_);
     release(checkFlat_);
+    release(saveMs_);
+    release(saveFlat_);
+    release(depthSrv_);
+    depthViewOf_ = nullptr;
+    depthSrvTried_ = false;
     release(deferred_);
     checkTried_ = false;
     release(context_);
@@ -314,12 +354,21 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
 
 void W0::finish_frame() {
     tracker_.end_frame();
+    if (dustPending_) {
+        dustPending_ = false;
+        if (!midDone_)
+            log(printf_string("ac_save (scene frame %llu): no mid-scene depth copy seen in eye 0 (the first side pass in "
+                              "its scene part drawing a full-screen draw into an eye-size R32_FLOAT x1 target): its "
+                              "output and the eye's depth not saved",
+                              static_cast<unsigned long long>(sceneFramesTotal_ + 1)));
+    }
     if (selfCheckPending_) {  // a check frame: a check whose pass wasn't seen is said
         selfCheckPending_ = false;
         const auto u = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
         if (!midDone_)
-            log(printf_string("self-check (scene frame %llu): no mid-scene depth copy seen in eye 0 (an eye-size R32_FLOAT "
-                              "x1 side pass reading the widened multisampled depth): not compared",
+            log(printf_string("self-check (scene frame %llu): no mid-scene depth copy seen in eye 0 (the first side pass "
+                              "in its scene part drawing a full-screen draw into an eye-size R32_FLOAT x1 target): not "
+                              "compared",
                               u));
         if (!postDone_)
             log(printf_string("self-check (scene frame %llu): no post depth copy seen in eye 0 (an eye-size R32_FLOAT x1 "
@@ -360,6 +409,9 @@ W0Tally W0::tally() const {
     t.sceneDraws = counts_.sceneDraws;
     t.sceneDrawsVsTwin = counts_.sceneDrawsVsTwin;
     t.resolvesWidened = counts_.resolvesWidened;
+    t.copiesThrough = counts_.gameCopiesThrough + counts_.gameCopiesStockFail;
+    t.copiesReplaced = counts_.gameCopiesReplaced;
+    t.copiesFailed = counts_.gameCopiesFailed;
     t.cameraRead = cameraRead_;
     t.cameraScreen[0] = cameraScreen_[0];
     t.cameraScreen[1] = cameraScreen_[1];
@@ -437,8 +489,11 @@ void W0::summary() {
     const Counts& s = sinceSummary_;
     log(printf_string("summary frame %llu (session %u): %.1f fps over %llu frames (%llu with the eyes drawn); offered %ux%u; "
                       "widened: %llu textures, +%.1f MB (the process's); the scene target %s, the depth %s; eye-scene "
-                      "viewports %llu, not 0,0 WxH %llu%s%s; ResolveSubresource on a widened texture %llu (copies: the SDK "
-                      "observes none); dims twin on %llu draws (%.2f a frame%s%s); draws reading a widened texture's size "
+                      "viewports %llu, not 0,0 WxH %llu%s%s; ResolveSubresource on a widened texture %llu; the game's "
+                      "copies and resolves on a widened texture %llu (%.2f a frame): %llu through with matching sizes, "
+                      "%llu through as D3D11 refuses them at any size, %llu replaced by W0's, %llu DROPPED; between "
+                      "eye-size multisampled textures not widened %llu; the copy observer's own time %.3f ms a frame; "
+                      "dims twin on %llu draws (%.2f a frame%s%s); draws reading a widened texture's size "
                       "without a twin %llu; the draw observer's own time %.3f ms a frame",
                       u(current_), sessions_, seconds > 0 ? frames / seconds : 0.0, u(frames), u(s.sceneFrames),
                       offeredW_.load(), offeredH_.load(), u(count(host_, SQVFR_MVS_COUNT_TEXTURES_WIDENED)),
@@ -451,7 +506,9 @@ void W0::summary() {
                                          : "NOT widened",
                       u(s.sceneViewports), u(s.sceneViewportsOther), s.lastOtherViewport.empty() ? "" : " (the last: ",
                       s.lastOtherViewport.empty() ? "" : (s.lastOtherViewport + ")").c_str(), u(s.resolvesWidened),
-                      u(s.dimsDraws),
+                      u(s.gameCopies), s.sceneFrames ? static_cast<double>(s.gameCopies) / s.sceneFrames : 0.0,
+                      u(s.gameCopiesThrough), u(s.gameCopiesStockFail), u(s.gameCopiesReplaced), u(s.gameCopiesFailed),
+                      u(s.gameCopiesUnwidened), frames ? s.gameCopyMs / frames : 0.0, u(s.dimsDraws),
                       s.sceneFrames ? static_cast<double>(s.dimsDraws) / s.sceneFrames : 0.0,
                       s.dimsPasses.empty() ? "" : "; in ", s.dimsPasses.c_str(), u(s.unhandled),
                       frames ? s.checkMs / frames : 0.0));
@@ -596,6 +653,7 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         selfCheckPending_ = false;
         for (uint64_t at : kSelfCheckAt)
             selfCheckPending_ = selfCheckPending_ || sceneFramesTotal_ + 1 == at;
+        dustPending_ = settings_.save && is_dust_frame(sceneFramesTotal_ + 1);
         midDone_ = postDone_ = false;
         cameraWanted_ = cameraReads_.size() < 8 && (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
     }
@@ -639,11 +697,12 @@ void W0::note_writes(uint32_t count, void* const* rtvs, void* dsv) {
     }
 }
 
-void W0::on_draw(void* c) {
+void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     tick(context);
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
+    unseenDraw_ = false;
     if (!drawnSinceBind_) {
         drawnSinceBind_ = true;
         if (finalPending_) {
@@ -701,6 +760,8 @@ void W0::on_draw(void* c) {
     }
     if (sceneWide_.widened || depthWide_.widened)
         dims_check(context);
+    if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
+        mid_check_before(context, entry, drawCount, instances);
     const double ms = ms_since(start);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;
@@ -712,11 +773,13 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
         return;
     if (check_ != Check::None)
         self_check(context);  // the pass's output as the draw left it
+    if (check_ == Check::Mid && midSave_)
+        save_mid(context);
     if (swapped_)
         restore(context);
     if (!unseenSwaps_.empty())
         restore_unseen(context);
-    if (check_ == Check::Mid && checkChanged_)
+    if (check_ == Check::Mid && checkChanged_ && selfCheckPending_)
         negative_control(context, entry, count, start);  // the game's own state again: the draw as it was
     release(checkSrv_);
     check_ = Check::None;
@@ -1008,6 +1071,7 @@ void W0::unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
     }
     for (ID3D11ShaderResourceView*& srv : srvs)
         release(srv);
+    unseenDraw_ = any;
     if (any) {
         ++counts_.unseenDraws;
         ++sinceSummary_.unseenDraws;
@@ -1036,22 +1100,173 @@ void W0::check_before(ID3D11ShaderResourceView* midDepth) {
     if (!boundRtv_ || boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != tracker_.width() ||
         boundH_ != tracker_.height())
         return;
-    if (tracker_.phase() == Phase::Scene && boundKind_ != BindKind::Scene && !midDone_) {
-        ID3D11ShaderResourceView* d = midDepth ? midDepth : swapped_ ? swapDepthSrv_ : nullptr;
-        if (!d)
-            return;
-        midDone_ = true;
-        check_ = Check::Mid;
-        checkSrv_ = d;
-        checkSrv_->AddRef();
-        checkChanged_ = swapped_ || !unseenSwaps_.empty();
-    } else if (tracker_.phase() == Phase::Post && swapped_ && swapDepthSrv_ && !postDone_) {
+    (void)midDepth;  // the mid-scene copy is found by what it writes (mid_check_before), whatever it reads
+    if (tracker_.phase() == Phase::Post && swapped_ && swapDepthSrv_ && !postDone_) {
         postDone_ = true;
         check_ = Check::Post;
         checkSrv_ = swapDepthSrv_;
         checkSrv_->AddRef();
         checkChanged_ = true;
     }
+}
+
+ID3D11ShaderResourceView* W0::own_depth_view() {
+    if (depthViewOf_ != depthResource_) {
+        release(depthSrv_);
+        depthViewOf_ = depthResource_;
+        depthSrvTried_ = false;
+    }
+    if (depthSrv_ || depthSrvTried_ || !depthResource_)
+        return depthSrv_;
+    depthSrvTried_ = true;
+    auto* res = static_cast<ID3D11Resource*>(depthResource_);
+    ID3D11Texture2D* t = nullptr;
+    if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+        return nullptr;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d);
+    t->Release();
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = depth_read_format(d.Format);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    if (sd.Format == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count < 2 || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
+        FAILED(device_->CreateShaderResourceView(res, &sd, &depthSrv_))) {
+        depthSrv_ = nullptr;
+        log(printf_string("self-check: the eye's depth (format %u x%u, bind 0x%x) can't be read by a shader of W0's: A "
+                          "is the mid-scene pass's own multisampled depth read",
+                          static_cast<unsigned>(d.Format), d.SampleDesc.Count, d.BindFlags));
+    }
+    return depthSrv_;
+}
+
+// The mid-scene depth copy by what it writes (see mod_w0.h); its multisampled reads said in its line.
+void W0::mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
+    if (tracker_.eye() != 0 || tracker_.phase() != Phase::Scene || boundKind_ == BindKind::Scene || !boundRtv_ ||
+        boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != tracker_.width() ||
+        boundH_ != tracker_.height())
+        return;
+    const bool fullScreenCount = count == 3 || count == 4 || count == 6;
+    const bool plain = entry == SQVFR_D3D11_DRAW || entry == SQVFR_D3D11_DRAW_INDEXED ||
+                       ((entry == SQVFR_D3D11_DRAW_INSTANCED || entry == SQVFR_D3D11_DRAW_INDEXED_INSTANCED) &&
+                        instances == 1);
+    const bool covers = lastVpCount_ >= 1 && lastVp_[0] == 0 && lastVp_[1] == 0 &&
+                        lastVp_[2] == static_cast<float>(tracker_.width()) &&
+                        lastVp_[3] == static_cast<float>(tracker_.height());
+    if (!plain || !fullScreenCount || !covers)
+        return;
+    // What it reads: its multisampled views (as bound now: W0's asked-size copy where it swapped one in).
+    constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* srvs[kSlots] = {};
+    context->PSGetShaderResources(0, kSlots, srvs);
+    midReads_.clear();
+    ID3D11ShaderResourceView* fallback = nullptr;
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+        ID3D11ShaderResourceView* srv = srvs[slot];
+        if (!srv)
+            continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        srv->GetDesc(&sd);
+        if (sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS) {
+            ID3D11Resource* res = nullptr;
+            srv->GetResource(&res);
+            const CopySide s = side_of(res);
+            if (midReads_.size() < 300)
+                midReads_ += printf_string("%st%u %s view of %s", midReads_.empty() ? "" : ", ", slot,
+                                           format_name(sd.Format).c_str(), side_text(s).c_str());
+            if (!fallback && (sd.Format == DXGI_FORMAT_R32_FLOAT || sd.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS)) {
+                fallback = srv;
+                fallback->AddRef();
+            }
+            release(res);
+        }
+        release(srvs[slot]);
+    }
+    if (midReads_.empty())
+        midReads_ = "no multisampled texture";
+    ID3D11ShaderResourceView* a = own_depth_view();
+    midOwnDepth_ = a != nullptr;
+    if (!a)
+        a = fallback;
+    if (!a) {
+        midDone_ = true;
+        log(printf_string("self-check (scene frame %llu): the mid-scene depth copy found (eye 0, reads %s) but neither "
+                          "W0's view of the eye's depth nor a multisampled depth it reads: not compared",
+                          static_cast<unsigned long long>(sceneFramesTotal_ + 1), midReads_.c_str()));
+        return;
+    }
+    midDone_ = true;
+    check_ = Check::Mid;
+    release(checkSrv_);
+    checkSrv_ = a;
+    checkSrv_->AddRef();
+    release(fallback);
+    checkChanged_ = swapped_ || !unseenSwaps_.empty();
+    midSave_ = dustPending_;
+}
+
+void W0::save_mid(ID3D11DeviceContext* context) {
+    midSave_ = false;
+    const uint32_t W = tracker_.width(), H = tracker_.height();
+    const auto n = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
+    ID3D11Resource* copy = nullptr;
+    if (boundRtv_)
+        static_cast<ID3D11View*>(boundRtv_)->GetResource(&copy);
+    if (!copy || !checkSrv_ || !make_check_tools() || !check_textures()) {
+        release(copy);
+        log(printf_string("ac_save (scene frame %llu): the mid-scene copy or the eye's depth couldn't be drawn for saving",
+                          n));
+        return;
+    }
+    if (!saveMs_) {
+        ID3DBlob *ms = nullptr, *flat = nullptr;
+        if (compile("SaveMs", "ps_4_1", &ms) && compile("SaveFlat", "ps_4_1", &flat)) {
+            device_->CreatePixelShader(ms->GetBufferPointer(), ms->GetBufferSize(), nullptr, &saveMs_);
+            device_->CreatePixelShader(flat->GetBufferPointer(), flat->GetBufferSize(), nullptr, &saveFlat_);
+        }
+        release(ms);
+        release(flat);
+    }
+    ID3D11ShaderResourceView* flatSrv = nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    const bool viewOk = SUCCEEDED(device_->CreateShaderResourceView(copy, &sd, &flatSrv));
+    release(copy);
+    if (!saveMs_ || !saveFlat_ || !viewOk) {
+        release(flatSrv);
+        log(printf_string("ac_save (scene frame %llu): the save's shaders or the copy's view couldn't be made", n));
+        return;
+    }
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+    deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_->VSSetShader(checkVs_, nullptr, 0);
+    deferred_->RSSetViewports(1, &vp);
+    deferred_->OMSetRenderTargets(1, &checkArtv_, nullptr);
+    deferred_->PSSetShader(saveMs_, nullptr, 0);
+    deferred_->PSSetShaderResources(0, 1, &checkSrv_);
+    deferred_->Draw(3, 0);
+    deferred_->OMSetRenderTargets(1, &checkBrtv_, nullptr);
+    deferred_->PSSetShader(saveFlat_, nullptr, 0);
+    deferred_->PSSetShaderResources(0, 1, &flatSrv);
+    deferred_->Draw(3, 0);
+    ID3D11CommandList* list = nullptr;
+    bool a = false, b = false;
+    if (SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list) {
+        context->ExecuteCommandList(list, TRUE);  // the game's state as it was
+        list->Release();
+        const int32_t rect[4] = {0, 0, static_cast<int32_t>(W), static_cast<int32_t>(H)};
+        const std::string ta = printf_string("ac-W0-eye-depth-sample0-eye0-scene-frame%llu", n);
+        const std::string tb = printf_string("ac-W0-mid-scene-depth-copy-eye0-scene-frame%llu", n);
+        a = sqvfr::save_region(host_, context, checkA_, rect, ta.c_str());
+        b = sqvfr::save_region(host_, context, checkB_, rect, tb.c_str());
+    }
+    release(flatSrv);
+    log(printf_string("ac_save (scene frame %llu, a dust frame): the eye's depth (%s, sample 0) %s, the mid-scene depth "
+                      "copy's output (reads %s) %s; grey = the raw value (0 black, 1 white, sRGB-encoded; the \"save\" "
+                      "lines name the files, in the captures folder)",
+                      n, midOwnDepth_ ? "W0's own read" : "the pass's own multisampled read", a ? "queued" : "NOT queued",
+                      midReads_.c_str(), b ? "queued" : "NOT queued"));
 }
 
 void W0::restore(ID3D11DeviceContext* context) {
@@ -1096,6 +1311,205 @@ void W0::on_resolve(void* c, void* dst, void* src) {
     }
 }
 
+// ---- The game's copies and resolves around widened textures ----
+
+CopySide W0::side_of(void* resource) const {
+    CopySide s;
+    auto* r = static_cast<ID3D11Resource*>(resource);
+    if (!r)
+        return s;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    r->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return s;
+    ID3D11Texture2D* t = nullptr;
+    if (FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+        return s;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d);  // a widened texture's asked size (GetDesc answering it): the real one from its record below
+    t->Release();
+    s.texture = true;
+    s.format = d.Format;
+    s.samples = d.SampleDesc.Count;
+    s.width = s.askedW = d.Width;
+    s.height = s.askedH = d.Height;
+    s.bind = d.BindFlags;
+    s.usage = d.Usage;
+    s.layers = d.ArraySize;
+    SqvfrTextureWidened w;
+    if (sqvfr::texture_widened(host_, resource, w)) {
+        s.widened = true;
+        s.askedW = w.askedWidth;
+        s.askedH = w.askedHeight;
+        s.width = w.width;
+        s.height = w.height;
+    }
+    return s;
+}
+
+std::string W0::side_text(const CopySide& s) const {
+    if (!s.texture)
+        return "not a 2D texture";
+    return printf_string("%s x%u %ux%u (%s, bind 0x%x%s)", format_name(s.format).c_str(), s.samples, s.width, s.height,
+                         s.widened ? "widened" : "as asked", s.bind,
+                         s.usage ? printf_string(", usage %u", s.usage).c_str() : "");
+}
+
+std::string W0::place_text() const {
+    const int e = tracker_.eye();
+    if (e < 0)
+        return "outside the eyes";
+    if (tracker_.phase() == Phase::Post)
+        return printf_string("eye %d post", e);
+    if (boundKind_ == BindKind::Scene)
+        return printf_string("eye %d scene group %u", e, tracker_.group());
+    return printf_string("eye %d scene after group %u", e, tracker_.group());
+}
+
+void W0::copy_seen(const char* kind, const CopySide& src, const CopySide& dst, CopyPlan plan, bool replacedOk,
+                   const std::string& note) {
+    const bool touchesWidened = src.widened || dst.widened;
+    const char* word = "";
+    std::string outcome;
+    switch (plan) {
+        case CopyPlan::Through:
+            word = touchesWidened ? "through" : "through-unwidened";
+            outcome = touchesWidened ? "through (sizes match)" : "through (neither widened)";
+            break;
+        case CopyPlan::ThroughStockFails:
+            word = "stock-fails";
+            outcome = "through (D3D11 refuses it at any size: " + note + ")";
+            break;
+        case CopyPlan::Replace:
+            word = replacedOk ? "replaced" : "replace-failed";
+            outcome = replacedOk ? "REPLACED (" + note + ")"
+                                 : "FAILED: W0's own copy couldn't be made (" + note + "): let through, D3D11 drops it";
+            break;
+        case CopyPlan::Cannot:
+            word = "cannot";
+            outcome = "CANNOT be copied: " + note + " (let through, D3D11 drops it)";
+            break;
+        case CopyPlan::Fails:
+            word = "fails";
+            outcome = "DROPPED by D3D11 (sizes differ; ac_copy_fix 0: let through)";
+            break;
+    }
+    Counts* both[2] = {&counts_, &sinceSummary_};
+    for (Counts* c : both) {
+        if (!touchesWidened) {
+            ++c->gameCopiesUnwidened;
+            continue;
+        }
+        ++c->gameCopies;
+        if (plan == CopyPlan::Through)
+            ++c->gameCopiesThrough;
+        else if (plan == CopyPlan::ThroughStockFails)
+            ++c->gameCopiesStockFail;
+        else if (plan == CopyPlan::Replace && replacedOk)
+            ++c->gameCopiesReplaced;
+        else
+            ++c->gameCopiesFailed;
+    }
+    const std::string key = printf_string("%s|%u/%u/%ux%u/%d/%x|%u/%u/%ux%u/%d/%x|%s", kind, src.format, src.samples,
+                                          src.width, src.height, src.widened ? 1 : 0, src.bind, dst.format, dst.samples,
+                                          dst.width, dst.height, dst.widened ? 1 : 0, dst.bind, word);
+    if (std::find(copySaid_.begin(), copySaid_.end(), key) != copySaid_.end())
+        return;
+    if (copySaid_.size() >= kCopySaidMax) {
+        if (copyNotSaid_++ == 0)
+            log(printf_string("session %u: copy: more than %u distinct copies or resolves: the rest only counted", sessions_,
+                              kCopySaidMax));
+        return;
+    }
+    copySaid_.push_back(key);
+    log(printf_string("copy: %s %s -> %s in %s: %s", kind, side_text(src).c_str(), side_text(dst).c_str(),
+                      place_text().c_str(), outcome.c_str()));
+}
+
+bool W0::on_copy(void* c, const SqvfrCopyCall* call) {
+    auto* context = static_cast<ID3D11DeviceContext*>(c);
+    tick(context);
+    if (!call || !call->dst || !call->src)
+        return false;
+    copies_.written(call->dst);  // an asked-size copy of the destination is stale
+    LARGE_INTEGER start;
+    QueryPerformanceCounter(&start);
+    const CopySide src = side_of(call->src), dst = side_of(call->dst);
+    const uint32_t W = offeredW_.load(), H = offeredH_.load();
+    const auto eyeMs = [&](const CopySide& s) { return s.samples > 1 && s.askedW == W && s.askedH == H; };
+    bool replaced = false;
+    if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src) || eyeMs(dst))) {
+        const bool region = call->entry != SQVFR_D3D11_COPY_RESOURCE &&
+                            (call->box || call->dstX || call->dstY || call->dstZ || call->dstSub || call->srcSub);
+        const char* kind = call->entry == SQVFR_D3D11_COPY_RESOURCE           ? "CopyResource"
+                           : call->entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION ? "CopySubresourceRegion"
+                                                                                : "CopySubresourceRegion1";
+        const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) &&
+                              (dst.bind & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL));
+        const CopyPlan plan = plan_copy(src, dst, region, settings_.copyFix, drawable);
+        std::string note;
+        if (plan == CopyPlan::ThroughStockFails)
+            note = src.samples != dst.samples ? "the sample counts differ"
+                   : region                   ? "a region of a multisampled texture: only whole ones are copied"
+                                              : "the game's own sizes differ";
+        else if (plan == CopyPlan::Cannot)
+            note = !(src.bind & D3D11_BIND_SHADER_RESOURCE)
+                       ? printf_string("the source has bind 0x%x (no shader can read it), widen the destination too",
+                                       src.bind)
+                       : printf_string("destination has bind 0x%x, widen it", dst.bind);
+        if (plan == CopyPlan::Replace) {
+            const uint32_t w = std::min(src.askedW, dst.askedW), h = std::min(src.askedH, dst.askedH);
+            std::string why;
+            replaced = copies_.copy_part(context, static_cast<ID3D11Resource*>(call->dst),
+                                         static_cast<ID3D11Resource*>(call->src), w, h, why);
+            note = replaced ? printf_string("W0 copied the eye's part 0,0 %ux%u, every sample", w, h) : why;
+        }
+        copy_seen(kind, src, dst, plan, replaced, note);
+    }
+    const double ms = ms_since(start);
+    counts_.gameCopyMs += ms;
+    sinceSummary_.gameCopyMs += ms;
+    return replaced;
+}
+
+bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes, uint32_t srcSub, uint32_t format) {
+    auto* context = static_cast<ID3D11DeviceContext*>(c);
+    tick(context);
+    if (!dstRes || !srcRes)
+        return false;
+    LARGE_INTEGER start;
+    QueryPerformanceCounter(&start);
+    const CopySide src = side_of(srcRes), dst = side_of(dstRes);
+    const uint32_t W = offeredW_.load(), H = offeredH_.load();
+    const auto eyeMs = [&](const CopySide& s) { return s.samples > 1 && s.askedW == W && s.askedH == H; };
+    bool replaced = false;
+    if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src))) {
+        const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) && (dst.bind & D3D11_BIND_RENDER_TARGET);
+        const CopyPlan plan = plan_resolve(src, dst, settings_.copyFix, drawable);
+        std::string note;
+        if (plan == CopyPlan::ThroughStockFails)
+            note = "the game's own sizes or sample counts differ";
+        else if (plan == CopyPlan::Cannot)
+            note = !(src.bind & D3D11_BIND_SHADER_RESOURCE)
+                       ? printf_string("the source has bind 0x%x (no shader can read it)", src.bind)
+                       : printf_string("destination has bind 0x%x (no render target)", dst.bind);
+        if (plan == CopyPlan::Replace) {
+            const uint32_t w = std::min(src.askedW, dst.askedW), h = std::min(src.askedH, dst.askedH);
+            std::string why;
+            replaced = copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
+                                            static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
+            note = replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
+                                            format_name(format).c_str())
+                            : why;
+        }
+        copy_seen("ResolveSubresource", src, dst, plan, replaced, note);
+    }
+    const double ms = ms_since(start);
+    counts_.gameCopyMs += ms;
+    sinceSummary_.gameCopyMs += ms;
+    return replaced;
+}
+
 // ---- The self-checks: the game's depth copies against the multisampled depth's eye part ----
 
 bool W0::make_check_tools() {
@@ -1118,28 +1532,33 @@ bool W0::make_check_tools() {
     return ok;
 }
 
+bool W0::check_textures() {
+    if (checkA_)
+        return true;
+    const uint32_t W = tracker_.width(), H = tracker_.height();
+    D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &checkA_)) || FAILED(device_->CreateTexture2D(&td, nullptr, &checkB_)) ||
+        FAILED(device_->CreateRenderTargetView(checkA_, nullptr, &checkArtv_)) ||
+        FAILED(device_->CreateRenderTargetView(checkB_, nullptr, &checkBrtv_))) {
+        log("self-check: its textures couldn't be made");
+        release(checkArtv_);
+        release(checkBrtv_);
+        release(checkA_);
+        release(checkB_);
+        return false;
+    }
+    return true;
+}
+
 // A = the widened multisampled depth `msDepth`'s sample 0 over 0,0 WxH, B = the eye-size R32F `flat` (the pass's output),
 // each as grey into an RGBA16F of the mod's own (recorded on a deferred context, executed restoring the immediate
 // context's state), then compared under `tag`. True when queued.
 bool W0::compare_copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* msDepth, ID3D11Resource* flat,
                       const char* tag) {
     const uint32_t W = tracker_.width(), H = tracker_.height();
-    if (!msDepth || !flat || !make_check_tools())
+    if (!msDepth || !flat || !make_check_tools() || !check_textures())
         return false;
-    if (!checkA_) {
-        D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
-                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
-        if (FAILED(device_->CreateTexture2D(&td, nullptr, &checkA_)) || FAILED(device_->CreateTexture2D(&td, nullptr, &checkB_)) ||
-            FAILED(device_->CreateRenderTargetView(checkA_, nullptr, &checkArtv_)) ||
-            FAILED(device_->CreateRenderTargetView(checkB_, nullptr, &checkBrtv_))) {
-            log("self-check: its textures couldn't be made");
-            release(checkArtv_);
-            release(checkBrtv_);
-            release(checkA_);
-            release(checkB_);
-            return false;
-        }
-    }
     ID3D11ShaderResourceView* flatSrv = nullptr;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
     sd.Format = DXGI_FORMAT_R32_FLOAT;
@@ -1175,26 +1594,34 @@ bool W0::compare_copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* ms
 
 // Right after the checked draw in eye 0 (check_before): its output against the multisampled depth's eye part.
 void W0::self_check(ID3D11DeviceContext* context) {
+    const bool mid = check_ == Check::Mid;
+    if (mid && !selfCheckPending_)
+        return;  // an ac_save dust frame alone: saved, not compared
     ID3D11Resource* copy = nullptr;
     if (boundRtv_)
         static_cast<ID3D11View*>(boundRtv_)->GetResource(&copy);
-    const bool mid = check_ == Check::Mid;
     const bool queued = copy && compare_copy(context, checkSrv_, copy, mid ? kMidTag : kPostTag);
     release(copy);
     ++selfChecks_;
     const char* how = !mid                     ? "drawn by its MS-dims twin"
                       : swapped_               ? "drawn by its MS-dims twin"
                       : !unseenSwaps_.empty()  ? "its shader never seen made, reading W0's asked-size copy"
+                      : !unseenDraw_           ? "W0 changed nothing it reads"
                       : settings_.unseenCopy   ? "its shader never seen made, reading the widened depth as it is (NOT "
                                                  "copied)"
                                                : "its shader never seen made, reading the widened depth as it is "
                                                  "(ac_unseen_copy 0)";
-    log(printf_string("self-check %u (scene frame %llu): the %s (eye 0, %s) against the multisampled depth's sample 0 at "
-                      "0,0 %ux%u, both raw depth: compare %s (its \"compare %s\" line follows; expected: brightness and "
-                      "cell median 1.0000)",
+    std::string against = "the multisampled depth it reads";
+    if (mid && midOwnDepth_)
+        against = "W0's own read of the eye's multisampled depth (" +
+                  side_text(side_of(depthResource_)) + ")";
+    log(printf_string("self-check %u (scene frame %llu): the %s (eye 0, %s)%s against %s, its sample 0 at 0,0 %ux%u, both "
+                      "raw depth (B / A: brightness and cell median within 0.001 of 1, best alignment 0,0): compare %s "
+                      "(its \"compare %s\" line follows; expected: brightness and cell median 1.0000)",
                       selfChecks_, static_cast<unsigned long long>(sceneFramesTotal_ + 1),
                       mid ? "mid-scene depth copy (the side pass the soft particles read)" : "post's depth copy", how,
-                      tracker_.width(), tracker_.height(), queued ? "queued" : "NOT queued", mid ? kMidTag : kPostTag));
+                      mid ? (" reading " + midReads_ + ",").c_str() : "", against.c_str(), tracker_.width(),
+                      tracker_.height(), queued ? "queued" : "NOT queued", mid ? kMidTag : kPostTag));
 }
 
 // The negative control, right after the mid-scene check's draw and its restore: the same draw (a plain Draw: its count
@@ -1279,7 +1706,7 @@ void W0::eye0_final_done(ID3D11DeviceContext* context) {
     if (!settings_.save || !finalResource_)
         return;
     const uint64_t n = sceneFramesTotal_ + 1;
-    if (std::find(saveAt_.begin(), saveAt_.end(), n) == saveAt_.end())
+    if (std::find(saveAt_.begin(), saveAt_.end(), n) == saveAt_.end() && !is_dust_frame(n))
         return;
     const int32_t rect[4] = {0, 0, static_cast<int32_t>(tracker_.width()), static_cast<int32_t>(tracker_.height())};
     const std::string tag = printf_string("ac-W0-final-eye0-scene-frame%llu", static_cast<unsigned long long>(n));

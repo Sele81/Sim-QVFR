@@ -8,7 +8,12 @@
 // size in its constant buffer row (MultiViewPixelConstants at pixel slot 9), and put back after the draw. A pixel shader
 // the service never saw made (no kMultiViewShaderSeen: made before the game's device was adopted, so no twin can exist)
 // that reads a widened multisampled texture reads an asked-size copy of it instead (mod_asked_copy.h; ac_unseen_copy),
-// the game's view put back after the draw. Everything else observes and logs: the live eye tracker (mod_tracker.h) says
+// the game's view put back after the draw. Every eye-size multisampled texture is widened, whatever its bind flags
+// (ac_widen_any_bind: CSP's shader-read-only copy of the depth, refreshed by CopyResource, too). The game's copies and
+// resolves are observed (SqvfrD3D11Observers::copy, resolve_replace): one between a widened texture and one of the asked
+// size, which D3D11 drops, is done by W0 on the eye's part (mod_asked_copy.h copy_part / resolve_part; ac_copy_fix), or
+// said as one that can't be (a destination no draw can write); each distinct one said once, counted in the summary and
+// the verdict. Everything else observes and logs: the live eye tracker (mod_tracker.h) says
 // where the eyes' scene parts, side passes and posts are; the log says what was widened, that the eyes' viewports stayed
 // the game's, the twins' share of the scene draws, the unseen readers and their copies, cbCamera's screen size, and once
 // per session the verdict; self-checks compare the game's depth copies (the mid-scene one the soft particles read, the
@@ -78,7 +83,12 @@ public:
     void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
     void on_clear_depth(void* context, void* dsv, uint32_t flags);
     void on_clear_target(void* context, void* rtv);
-    void on_draw(void* context);
+    // `entry` (SQVFR_D3D11_*), `count` and `instances`: the draw's (the mid-scene check knows a full-screen pass by them).
+    void on_draw(void* context, int32_t entry = SQVFR_D3D11_DRAW, uint32_t count = 0, uint32_t instances = 1);
+    // The game's copies (SqvfrD3D11Observers::copy) and resolves (resolve_replace): true when W0 did it itself on the
+    // eye's part (a copy or resolve between a widened texture and one of the asked size, which D3D11 drops).
+    bool on_copy(void* context, const SqvfrCopyCall* call);
+    bool on_resolve_replace(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
     // `entry` (SQVFR_D3D11_*), `count` and `start`: a plain Draw's own (the negative control draws it again).
     void on_draw_after(void* context, int32_t entry, uint32_t count, uint32_t start);
     void on_clear_state(void* context);
@@ -136,11 +146,26 @@ private:
     // The self-checks: the pass's eye-size R32F copy just drawn (B) against the widened multisampled depth `msDepth`'s
     // sample 0 at the eye (A), each as grey in a texture of the mod's own, compared under `tag`.
     void check_before(ID3D11ShaderResourceView* midDepth);
+    // The mid-scene depth copy, known by what it writes: eye 0's first side pass in its scene part drawing a full-screen
+    // draw into an eye-size single-sampled R32_FLOAT target (on a check frame or an ac_save dust frame). `fallback`: a
+    // multisampled depth view the pass reads, for A when W0's own view of the eye's depth can't be made.
+    void mid_check_before(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    // W0's own shader view of the eye's multisampled depth (depthResource_), made at need; null when it can't be read.
+    ID3D11ShaderResourceView* own_depth_view();
+    // The ac_save dust frames: the eye's depth (A) and the mid-scene copy (B) as grey, saved.
+    void save_mid(ID3D11DeviceContext* context);
+    CopySide side_of(void* resource) const;
+    std::string side_text(const CopySide& s) const;
+    std::string place_text() const;
+    // One line per distinct copy (kind, both sides, outcome) a session, and the counts.
+    void copy_seen(const char* kind, const CopySide& src, const CopySide& dst, CopyPlan plan, bool replacedOk,
+                   const std::string& note);
     bool compare_copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* msDepth, ID3D11Resource* flat,
                       const char* tag);
     void self_check(ID3D11DeviceContext* context);
     void negative_control(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t start);
     bool make_check_tools();
+    bool check_textures();  // checkA_ / checkB_ (RGBA16F, the eye's size) and their targets, made at need
     void camera_copy(ID3D11DeviceContext* context);
     void read_cameras(ID3D11DeviceContext* context);
     void collect_results(ID3D11DeviceContext* context);
@@ -213,6 +238,19 @@ private:
     ID3D11ShaderResourceView* checkSrv_ = nullptr;
     bool checkChanged_ = false;
     bool midDone_ = false, postDone_ = false;  // this check frame's
+    bool unseenDraw_ = false;                  // the draw in flight is an unseen reader of a widened texture
+    bool dustPending_ = false;                // this frame is an ac_save dust frame (the mid-scene pass saved)
+    bool midSave_ = false;                     // the checked draw's output saved after it (save_mid)
+    std::string midReads_;                     // what the mid-scene pass reads (its multisampled views), for its line
+    bool midOwnDepth_ = false;                 // A is W0's own view of the eye's depth (else the pass's own read)
+    void* depthViewOf_ = nullptr;              // the depth resource depthSrv_ views (compared only)
+    ID3D11ShaderResourceView* depthSrv_ = nullptr;
+    bool depthSrvTried_ = false;
+    ID3D11PixelShader* saveMs_ = nullptr;      // the dust saves' grey shaders (raw depth mapped for save_region)
+    ID3D11PixelShader* saveFlat_ = nullptr;
+    // The copies and resolves seen this session (each distinct one said once).
+    std::vector<std::string> copySaid_;
+    uint64_t copyNotSaid_ = 0;
     // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
     std::unordered_map<const void*, PsInfo> psInfo_;
     std::unordered_map<const void*, VsInfo> vsInfo_;
@@ -245,6 +283,12 @@ private:
         uint64_t framesNoEyes = 0;
         // Unseen readers: their draws, the copies made, reused, skipped (a view not copied), not copied (ac_unseen_copy 0).
         uint64_t unseenDraws = 0, copies = 0, copiesReused = 0, copiesSkipped = 0, notCopied = 0;
+        // The game's copies and resolves touching a widened texture: all, through with matching sizes, through as
+        // D3D11 refuses them at any size (not the widening's doing), replaced, dropped; and those between eye-size
+        // multisampled textures neither of them widened (through).
+        uint64_t gameCopies = 0, gameCopiesThrough = 0, gameCopiesStockFail = 0, gameCopiesReplaced = 0,
+                 gameCopiesFailed = 0, gameCopiesUnwidened = 0;
+        double gameCopyMs = 0;  // the copy observer's own time (the replacements' issue included)
         double copyIssueMs = 0;  // the copies' CPU time (record, execute), inside checkMs
         double checkMs = 0;  // the draw observer's own time (the PS look-up, the swap, the copies)
         std::string lastOtherViewport, dimsPasses;

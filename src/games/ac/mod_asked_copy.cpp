@@ -34,6 +34,15 @@ float4 VS(uint id : SV_VertexID) : SV_Position {
 Texture2DMS<float4> source : register(t0);
 float4 Colour(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target { return source.Load(int2(p.xy), s); }
 float Depth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth { return source.Load(int2(p.xy), s).x; }
+// ResolveSubresource's work: the pixel's samples averaged (the sample count asked of the texture).
+float4 Average(float4 p : SV_Position) : SV_Target {
+    uint w, h, n;
+    source.GetDimensions(w, h, n);
+    float4 sum = 0;
+    for (uint i = 0; i < n; ++i)
+        sum += source.Load(int2(p.xy), i);
+    return sum / n;
+}
 )";
 
 bool compile(const char* entry, const char* profile, ID3DBlob** out) {
@@ -76,6 +85,56 @@ DXGI_FORMAT depth_view_format(DXGI_FORMAT texture, DXGI_FORMAT view) {
     }
 }
 
+// A texture format as a shader reads and a render target writes it (typeless: its float / unorm member; a depth format:
+// its depth plane as R*); UNKNOWN for an integer-only or block format, or one not listed.
+DXGI_FORMAT typed_of(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        default: break;
+    }
+    return integer_view(f) ? DXGI_FORMAT_UNKNOWN : f;  // a typed float / unorm / snorm format as it is
+}
+
+// A depth-stencil texture's depth-stencil view format (UNKNOWN: not a depth format).
+DXGI_FORMAT dsv_of(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_D32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_D16_UNORM;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool texture_desc(ID3D11Resource* r, D3D11_TEXTURE2D_DESC& d) {
+    ID3D11Texture2D* t = nullptr;
+    if (!r || FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+        return false;
+    t->GetDesc(&d);  // (a widened texture's asked size with GetDesc answering it: only formats, samples, binds read here)
+    t->Release();
+    return true;
+}
+
 double ms_since(const LARGE_INTEGER& from) {
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
@@ -98,23 +157,26 @@ bool AskedCopies::tools(std::string& why) {
         return toolsOk_;
     }
     toolsTried_ = true;
-    ID3DBlob *vs = nullptr, *colour = nullptr, *depth = nullptr;
+    ID3DBlob *vs = nullptr, *colour = nullptr, *depth = nullptr, *average = nullptr;
     D3D11_DEPTH_STENCIL_DESC dd = {};
     dd.DepthEnable = TRUE;
     dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
     dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
     toolsOk_ = device_ && compile("VS", "vs_4_1", &vs) && compile("Colour", "ps_4_1", &colour) &&
-               compile("Depth", "ps_4_1", &depth) &&
+               compile("Depth", "ps_4_1", &depth) && compile("Average", "ps_4_1", &average) &&
                SUCCEEDED(device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) &&
                SUCCEEDED(device_->CreatePixelShader(colour->GetBufferPointer(), colour->GetBufferSize(), nullptr,
                                                     &colourPs_)) &&
                SUCCEEDED(device_->CreatePixelShader(depth->GetBufferPointer(), depth->GetBufferSize(), nullptr,
                                                     &depthPs_)) &&
+               SUCCEEDED(device_->CreatePixelShader(average->GetBufferPointer(), average->GetBufferSize(), nullptr,
+                                                    &averagePs_)) &&
                SUCCEEDED(device_->CreateDepthStencilState(&dd, &depthAlways_)) &&
                SUCCEEDED(device_->CreateDeferredContext(0, &deferred_));
     let_go(vs);
     let_go(colour);
     let_go(depth);
+    let_go(average);
     if (!toolsOk_)
         toolsWhy_ = "the copy's shaders, state or deferred context couldn't be made";
     why = toolsWhy_;
@@ -238,6 +300,168 @@ bool AskedCopies::draw(ID3D11DeviceContext* context, Copy& c, ID3D11ShaderResour
         timings_.push_back(t);
     }
     return true;
+}
+
+bool AskedCopies::pass(ID3D11DeviceContext* context, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv,
+                       ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, uint32_t w, uint32_t h) {
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+    deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_->VSSetShader(vs_, nullptr, 0);
+    deferred_->PSSetShader(ps, nullptr, 0);
+    deferred_->PSSetShaderResources(0, 1, &srv);
+    deferred_->RSSetViewports(1, &vp);
+    if (dsv) {
+        deferred_->OMSetRenderTargets(0, nullptr, dsv);
+        deferred_->OMSetDepthStencilState(depthAlways_, 0);
+    } else {
+        deferred_->OMSetRenderTargets(1, &rtv, nullptr);
+    }
+    deferred_->Draw(3, 0);
+    ID3D11CommandList* list = nullptr;
+    if (FAILED(deferred_->FinishCommandList(FALSE, &list)) || !list)
+        return false;
+    context->ExecuteCommandList(list, TRUE);  // the game's state as it was
+    list->Release();
+    return true;
+}
+
+bool AskedCopies::copy_part(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Resource* src, uint32_t w,
+                            uint32_t h, std::string& why) {
+    why.clear();
+    D3D11_TEXTURE2D_DESC sd = {}, dd = {};
+    if (!device_ || !context || !w || !h || !texture_desc(src, sd) || !texture_desc(dst, dd)) {
+        why = "not two 2D textures";
+        return false;
+    }
+    char line[160];
+    if (sd.SampleDesc.Count != dd.SampleDesc.Count || sd.ArraySize != 1 || dd.ArraySize != 1) {
+        std::snprintf(line, sizeof(line), "samples x%u -> x%u, layers %u -> %u (only single-layer textures of one sample "
+                                          "count are copied)",
+                      sd.SampleDesc.Count, dd.SampleDesc.Count, sd.ArraySize, dd.ArraySize);
+        why = line;
+        return false;
+    }
+    if (!(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+        std::snprintf(line, sizeof(line), "the source can't be read by a shader (bind 0x%x)", sd.BindFlags);
+        why = line;
+        return false;
+    }
+    const bool depth = (dd.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+    if (!depth && !(dd.BindFlags & D3D11_BIND_RENDER_TARGET)) {
+        std::snprintf(line, sizeof(line), "destination has bind 0x%x (neither render target nor depth: no draw can write "
+                                          "it), widen it",
+                      dd.BindFlags);
+        why = line;
+        return false;
+    }
+    const DXGI_FORMAT srvFormat = typed_of(sd.Format);
+    const DXGI_FORMAT outFormat = depth ? dsv_of(dd.Format) : typed_of(dd.Format);
+    if (srvFormat == DXGI_FORMAT_UNKNOWN || outFormat == DXGI_FORMAT_UNKNOWN) {
+        std::snprintf(line, sizeof(line), "formats %u -> %u not handled (an integer or block format)",
+                      static_cast<unsigned>(sd.Format), static_cast<unsigned>(dd.Format));
+        why = line;
+        return false;
+    }
+    if (!tools(why))
+        return false;
+    const bool ms = sd.SampleDesc.Count > 1;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srd = {};
+    srd.Format = srvFormat;
+    srd.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+    srd.Texture2D.MipLevels = 1;
+    if (!ms) {
+        why = "single-sampled textures aren't copied here";
+        return false;
+    }
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    bool ok = SUCCEEDED(device_->CreateShaderResourceView(src, &srd, &srv));
+    if (ok && depth) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC v = {};
+        v.Format = outFormat;
+        v.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        ok = SUCCEEDED(device_->CreateDepthStencilView(dst, &v, &dsv));
+    } else if (ok) {
+        D3D11_RENDER_TARGET_VIEW_DESC v = {};
+        v.Format = outFormat;
+        v.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+        ok = SUCCEEDED(device_->CreateRenderTargetView(dst, &v, &rtv));
+    }
+    if (!ok)
+        why = "D3D11 refused a view of the source or the destination";
+    else if (!pass(context, depth ? depthPs_ : colourPs_, srv, rtv, dsv, w, h)) {
+        ok = false;
+        why = "the copy's command list couldn't be made";
+    }
+    let_go(srv);
+    let_go(rtv);
+    let_go(dsv);
+    return ok;
+}
+
+bool AskedCopies::resolve_part(ID3D11DeviceContext* context, ID3D11Resource* dst, uint32_t dstSub, ID3D11Resource* src,
+                               uint32_t srcSub, uint32_t format, uint32_t w, uint32_t h, std::string& why) {
+    why.clear();
+    D3D11_TEXTURE2D_DESC sd = {}, dd = {};
+    if (!device_ || !context || !w || !h || !texture_desc(src, sd) || !texture_desc(dst, dd)) {
+        why = "not two 2D textures";
+        return false;
+    }
+    char line[160];
+    if (sd.SampleDesc.Count < 2 || dd.SampleDesc.Count != 1 || sd.ArraySize != 1 || srcSub != 0 ||
+        dstSub % std::max(1u, dd.MipLevels) != 0) {
+        std::snprintf(line, sizeof(line), "x%u sub %u -> x%u sub %u (only a single-layer multisampled source into a "
+                                          "single-sampled destination's mip 0)",
+                      sd.SampleDesc.Count, srcSub, dd.SampleDesc.Count, dstSub);
+        why = line;
+        return false;
+    }
+    if (!(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+        std::snprintf(line, sizeof(line), "the source can't be read by a shader (bind 0x%x)", sd.BindFlags);
+        why = line;
+        return false;
+    }
+    if (!(dd.BindFlags & D3D11_BIND_RENDER_TARGET)) {
+        std::snprintf(line, sizeof(line), "destination has bind 0x%x (no render target: no draw can write it)",
+                      dd.BindFlags);
+        why = line;
+        return false;
+    }
+    const auto f = static_cast<DXGI_FORMAT>(format);
+    if (integer_view(f) || typed_of(f) != f) {
+        std::snprintf(line, sizeof(line), "format %u not resolved here (integer, typeless or depth)", format);
+        why = line;
+        return false;
+    }
+    if (!tools(why))
+        return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srd = {};
+    srd.Format = f;
+    srd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+    rd.Format = f;
+    const uint32_t slice = dstSub / std::max(1u, dd.MipLevels);
+    if (dd.ArraySize > 1) {
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rd.Texture2DArray.FirstArraySlice = slice;
+        rd.Texture2DArray.ArraySize = 1;
+    } else {
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    }
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    bool ok = SUCCEEDED(device_->CreateShaderResourceView(src, &srd, &srv)) &&
+              SUCCEEDED(device_->CreateRenderTargetView(dst, &rd, &rtv));
+    if (!ok)
+        why = "D3D11 refused a view of the source or the destination in that format";
+    else if (!pass(context, averagePs_, srv, rtv, nullptr, w, h)) {
+        ok = false;
+        why = "the resolve's command list couldn't be made";
+    }
+    let_go(srv);
+    let_go(rtv);
+    return ok;
 }
 
 ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11ShaderResourceView* gameSrv,
@@ -368,6 +592,7 @@ void AskedCopies::release() {
     let_go(vs_);
     let_go(colourPs_);
     let_go(depthPs_);
+    let_go(averagePs_);
     let_go(depthAlways_);
     toolsTried_ = toolsOk_ = false;
     toolsWhy_.clear();

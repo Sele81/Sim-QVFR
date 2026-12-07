@@ -25,12 +25,22 @@ struct W0Settings {
     bool save = false;            // ac_save: eye 0's final saved at the scene frames ac_probe_at names (a developer's)
     bool unseenCopy = true;       // ac_unseen_copy: a shader the core never saw made that reads a widened multisampled
                                   // texture reads an asked-size copy of it (0: as it is, for A/B)
+    bool anyBind = true;          // ac_widen_any_bind: every eye-size multisampled texture widened, whatever its bind
+                                  // flags (CSP's read-only copy of the depth too); 0: render targets and depths only
+                                  // (0.3.3's rule, for A/B)
+    bool copyFix = true;          // ac_copy_fix: a copy or resolve between a widened texture and one of the asked size
+                                  // (which D3D11 drops) done by W0 on the eye's part; 0: observed and logged only
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
-inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1) {
+inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1,
+                              int anyBind = -1, int copyFix = -1) {
     W0Settings s;
+    if (anyBind >= 0)
+        s.anyBind = anyBind != 0;
+    if (copyFix >= 0)
+        s.copyFix = copyFix != 0;
     if (widen >= 0)
         s.widen = widen != 0;
     if (roomPercent >= 0)
@@ -82,6 +92,49 @@ inline Room room_for(uint32_t eyeW, uint32_t eyeH, const LayoutScales& l, uint32
     return r;
 }
 
+// ---- The game's copies and resolves around widened textures ----
+
+// One side of a copy or a resolve, as W0 sees it: real size (what D3D11 holds) and the size the game asked for.
+struct CopySide {
+    bool texture = false;   // a 2D texture (a buffer or another dimension: not W0's business)
+    bool widened = false;
+    uint32_t format = 0, samples = 1, width = 0, height = 0, askedW = 0, askedH = 0, bind = 0, usage = 0, layers = 1;
+};
+
+// What W0 does with the game's call: let it through (D3D11 does it, or would refuse it at any size: not W0's doing),
+// replace it with its own copy / resolve of the eye's part, or let it through knowing D3D11 drops it (a failure W0
+// caused: `Fails`; with `fix` and a destination W0 can't draw into: `Cannot`).
+enum class CopyPlan { Through, ThroughStockFails, Replace, Cannot, Fails };
+
+// `region`: a CopySubresourceRegion with a box or an offset (D3D11 copies only whole multisampled subresources).
+// `drawable`: the destination can be drawn into (render target, or depth for a copy), and the source read by a shader.
+inline CopyPlan plan_copy(const CopySide& src, const CopySide& dst, bool region, bool fix, bool drawable) {
+    if (!src.widened && !dst.widened)
+        return CopyPlan::Through;
+    if (src.samples != dst.samples || (region && (src.samples > 1 || dst.samples > 1)))
+        return CopyPlan::ThroughStockFails;  // refused at any size (sample counts, a region of a multisampled texture)
+    if (src.width == dst.width && src.height == dst.height)
+        return CopyPlan::Through;
+    if (src.askedW != dst.askedW || src.askedH != dst.askedH)
+        return CopyPlan::ThroughStockFails;  // the game's own sizes differ
+    if (!fix)
+        return CopyPlan::Fails;
+    return drawable && src.layers == 1 && dst.layers == 1 ? CopyPlan::Replace : CopyPlan::Cannot;
+}
+
+// A resolve: `src` multisampled, `dst` single-sampled.
+inline CopyPlan plan_resolve(const CopySide& src, const CopySide& dst, bool fix, bool drawable) {
+    if (!src.widened && !dst.widened)
+        return CopyPlan::Through;
+    if (src.width == dst.width && src.height == dst.height)
+        return CopyPlan::Through;
+    if (src.askedW != dst.askedW || src.askedH != dst.askedH || src.samples < 2 || dst.samples != 1)
+        return CopyPlan::ThroughStockFails;
+    if (!fix)
+        return CopyPlan::Fails;
+    return drawable && src.layers == 1 ? CopyPlan::Replace : CopyPlan::Cannot;
+}
+
 // ---- The verdict ----
 
 struct W0Tally {
@@ -93,6 +146,10 @@ struct W0Tally {
     uint64_t unhandled = 0;           // draws with a widened texture bound where a shader asks its size, no twin
     uint64_t sceneDraws = 0, sceneDrawsVsTwin = 0;  // in the sampled frames
     uint64_t resolvesWidened = 0;     // ResolveSubresource with a widened texture on either side
+    // The game's copies and resolves with a widened texture on either side: through with matching sizes (or refused by
+    // D3D11 at any size), replaced by W0's own, and failed (dropped by D3D11 because of the widening: W0 couldn't or
+    // didn't do them).
+    uint64_t copiesThrough = 0, copiesReplaced = 0, copiesFailed = 0;
     bool cameraRead = false;
     float cameraScreen[2] = {};       // cbCamera's screen size (+224)
     uint32_t offeredW = 0, offeredH = 0;
@@ -126,9 +183,10 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
     if (t.unhandled)
         fail(printf_string("%llu draws read a widened texture's size without a twin",
                            static_cast<unsigned long long>(t.unhandled)));
-    if (t.resolvesWidened)
-        fail(printf_string("%llu ResolveSubresource calls on a widened texture",
-                           static_cast<unsigned long long>(t.resolvesWidened)));
+    if (t.copiesFailed)
+        fail(printf_string("%llu copies or resolves on a widened texture dropped (neither through with matching sizes "
+                           "nor replaced: the \"copy:\" lines say which)",
+                           static_cast<unsigned long long>(t.copiesFailed)));
     const double twins = t.sceneDraws ? 100.0 * t.sceneDrawsVsTwin / t.sceneDraws : 0.0;
     if (t.sceneDraws && twins < 90.0)
         fail(printf_string("vertex twins on %.1f%% of scene draws (the device not hooked from its creation?)", twins));
@@ -156,12 +214,15 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
                                                           "copy at that frame)"
                                                         : "";
     return printf_string("W0: %llu textures widened (+%.1f MB), eye viewports %s, dims twin on %.2f draws a frame, %llu "
-                         "unhandled size readers, unseen readers %llu (copies %.2f a frame), twins %.1f%% of scene draws "
+                         "unhandled size readers, unseen readers %llu (copies %.2f a frame), twins %.1f%% of scene draws, "
+                         "the game's copies and resolves on widened textures %llu through / %llu replaced / %llu dropped "
                          "-> %s",
                          static_cast<unsigned long long>(t.texturesWidened), t.extraBytes / (1024.0 * 1024.0),
                          t.sceneViewportsOther ? "NOT stock" : "stock", perFrame,
                          static_cast<unsigned long long>(t.unhandled), static_cast<unsigned long long>(t.unseenReaders),
-                         copiesPerFrame, twins,
+                         copiesPerFrame, twins, static_cast<unsigned long long>(t.copiesThrough),
+                         static_cast<unsigned long long>(t.copiesReplaced),
+                         static_cast<unsigned long long>(t.copiesFailed),
                          pass ? ("PASS (post copy, mid-scene copy" + negative + ")").c_str()
                               : ("CHECK (" + failed + "; checks: post copy " + check_word(t.postCheck) +
                                  ", mid-scene copy " + check_word(t.midCheck) + negative + ")")

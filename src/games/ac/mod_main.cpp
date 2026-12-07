@@ -5,7 +5,9 @@
 // eye-size multisampled textures are created wider (the room a focus view will take); the headset shows the eyes as the
 // game drew them (no atlas: nothing composed). The multi-view shader service is installed with device creation kept
 // hooked, its twins at slots 8 and 9 (counted, not bound), the MS-dims twins swapped in for the game's readers of a
-// widened texture's size, and asked-size copies for the game's shaders the service never saw made (its seen marks). The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
+// widened texture's size, asked-size copies for the game's shaders the service never saw made (its seen marks), and the
+// game's copies and resolves between a widened texture and one of the asked size done on the eye's part (D3D11 drops
+// them). The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
 // (ac_probe), two driving frames described by default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for
 // none). [mod_ac] keys: settings.json.
 #include <cmath>
@@ -21,7 +23,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.3";
+constexpr const char* kVersion = "0.3.4";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -101,9 +103,10 @@ public:
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
-                                     "ac_unseen_copy %d",
+                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d",
                                      l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
-                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0));
+                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0,
+                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0));
         });
         return ok;
     }
@@ -181,7 +184,8 @@ private:
             p.at = acmod::probe_at(at);
         probe_.configure(p);
         w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
-                                         toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy")));
+                                         toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy"),
+                                         toggle("ac_widen_any_bind"), toggle("ac_copy_fix")));
         w0_.save_at(p.at);
     }
     int toggle(const char* key) const {

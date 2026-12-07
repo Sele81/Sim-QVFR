@@ -61,6 +61,20 @@ public:
     // draw. Null when it can't (`why` says: a stencil-plane, integer or array view, a format D3D11 refuses...).
     ID3D11ShaderResourceView* get(ID3D11DeviceContext* context, ID3D11ShaderResourceView* gameSrv, uint32_t askedW,
                                   uint32_t askedH, Outcome& outcome, std::string& why);
+    // A copy or a resolve of the game's own between a widened texture and one of the asked size (W0's copy handling:
+    // D3D11 drops a CopyResource / ResolveSubresource between textures of different sizes). copy_part: the part 0,0
+    // `w` x `h` of the multisampled `src`, every sample, drawn into the same part of `dst` (the same sample count; `dst`
+    // drawn as a render target, or, a depth-stencil texture, through SV_Depth with the depth test ALWAYS: its stencil
+    // plane isn't written). resolve_part: ResolveSubresource's work on that part: the samples of `src` (subresource
+    // `srcSub`, a single-layer multisampled texture) averaged into `dst`'s subresource `dstSub` (single-sampled, mip 0;
+    // `format` both views', as ResolveSubresource's). Each recorded on the deferred context and executed restoring the
+    // game's state; the views made for the call and let go after it. False with `why` (a source no shader can read, a
+    // destination that can't be drawn into: "bind 0x..", a format pair it doesn't handle).
+    bool copy_part(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Resource* src, uint32_t w, uint32_t h,
+                   std::string& why);
+    bool resolve_part(ID3D11DeviceContext* context, ID3D11Resource* dst, uint32_t dstSub, ID3D11Resource* src,
+                      uint32_t srcSub, uint32_t format, uint32_t w, uint32_t h, std::string& why);
+
     // The source texture (any interface pointer of it, compared only) was written: its copies are stale.
     void written(const void* resource);
     void all_written();
@@ -104,6 +118,9 @@ private:
     bool make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t askedW, uint32_t askedH,
               std::string& why);
     bool draw(ID3D11DeviceContext* context, Copy& c, ID3D11ShaderResourceView* gameSrv);
+    // One full-screen pass of `ps` reading `srv` into `rtv` or `dsv` over 0,0 w x h, executed restoring the game's state.
+    bool pass(ID3D11DeviceContext* context, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv,
+              ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, uint32_t w, uint32_t h);
     static void free(Copy& c);
 
     ID3D11Device* device_ = nullptr;  // not referenced (the owner's)
@@ -113,6 +130,7 @@ private:
     ID3D11VertexShader* vs_ = nullptr;
     ID3D11PixelShader* colourPs_ = nullptr;
     ID3D11PixelShader* depthPs_ = nullptr;
+    ID3D11PixelShader* averagePs_ = nullptr;  // resolve_part's
     ID3D11DepthStencilState* depthAlways_ = nullptr;
     std::vector<Copy> copies_;
     uint64_t nextStamp_ = 1;
