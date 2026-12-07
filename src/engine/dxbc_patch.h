@@ -198,6 +198,29 @@ struct EyeTrace {
 };
 EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options = {});
 
+// add_ms_dims is for a texture made wider than the game asked (engine/texture_widen.h): a pixel shader that asks a
+// multisampled texture its size (resinfo, any return type: float, _uint, _rcpFloat, on a Texture2DMS or
+// Texture2DMSArray: HLSL's GetDimensions) and scales a coordinate by it reads the widened size and lands elsewhere
+// (Assetto Corsa's depth copy: resinfo_uint on t1, times TEXCOORD, ftoi, ldms). The twin keeps every resinfo and then
+// overwrites the components that came from the width and height with constants of the constant buffer at `cbSlot`:
+// row `firstRow + t` for texture register t holds (width, height as uint, 1 / width, 1 / height as float), each
+// return type reading its own (_uint the uints, float the uints converted, _rcpFloat the floats), through the same
+// swizzle; the other components (array size, mip count) stay as resinfo answered. sampleinfo and everything else are
+// untouched. Refused when the shader declares that constant buffer slot, or isn't a pixel shader; "no resinfo on a
+// multisampled texture" for a shader without the pattern (then `reads` 0).
+struct MsDimsOptions {
+    uint32_t cbSlot = 12;
+    uint32_t firstRow = 4;  // after the pixel-position remap's four rows (sqvfr::MultiViewPixelConstants)
+};
+struct MsDims {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int reads = 0;                  // resinfo instructions on multisampled textures (found even when refused)
+    uint32_t registers[4] = {};     // the texture registers they ask (bit t % 32 of registers[t / 32])
+    uint32_t rows = 0;              // the constant buffer's rows the twin declares (firstRow + the highest register + 1)
+};
+MsDims add_ms_dims(const uint8_t* data, size_t size, const MsDimsOptions& options = {});
+
 struct OwnPixelLoads {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;

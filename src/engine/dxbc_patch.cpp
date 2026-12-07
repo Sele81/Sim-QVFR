@@ -1740,6 +1740,146 @@ EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& 
     return r;
 }
 
+MsDims add_ms_dims(const uint8_t* data, size_t size, const MsDimsOptions& options) {
+    constexpr uint32_t kOpResinfo = 61, kOpUtof = 86;
+    constexpr uint32_t kDimTexture2DMS = 4, kDimTexture2DMSArray = 9;
+    constexpr uint32_t kResinfoFloat = 0, kResinfoRcpFloat = 1, kResinfoUint = 2;
+    MsDims r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    struct Read {
+        size_t at = 0, n = 0;          // the resinfo instruction
+        size_t destAt = 0, destLen = 0;
+        uint32_t mask = 0, type = 0, reg = 0;
+        int swz[4] = {};
+    };
+    std::vector<bool> multisampled(128, false);
+    std::vector<Read> reads;
+    size_t lastCbDcl = 0, globalFlagsEnd = 2;
+    bool slotInUse = false;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclResource) {
+            const uint32_t dim = (tokens[i] >> 11) & 0x1f;
+            Operand o;
+            if (n >= 3 && read_operand(tokens + i + 1, n - 1, o) && o.type == kResource && o.index0Immediate &&
+                o.index0 < 128 && (dim == kDimTexture2DMS || dim == kDimTexture2DMSArray))
+                multisampled[o.index0] = true;
+        } else if (op == kOpDclConstantBuffer) {
+            lastCbDcl = i + n;
+            slotInUse = slotInUse || (n >= 3 && tokens[i + 2] == options.cbSlot);
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpResinfo) {
+            // resinfo[_type] dest.mask, mip, t#.swizzle
+            if (!operands_of(tokens + i, n, ops) || ops.size() != 3) {
+                r.error = "an unreadable resinfo";
+                return r;
+            }
+            const Op& res = ops[2];
+            if (res.o.type == kResource && res.o.index0Immediate && res.o.index0 < 128 && multisampled[res.o.index0]) {
+                Read rd;
+                rd.at = i;
+                rd.n = n;
+                rd.destAt = ops[0].at;
+                rd.destLen = ops[0].len;
+                rd.mask = mask_of(ops[0]);
+                rd.type = (tokens[i] >> 11) & 3;
+                rd.reg = res.o.index0;
+                if (!swizzle_of(res, rd.swz) || ((ops[0].token >> 2) & 3) != 0) {
+                    r.error = "a resinfo with an unexpected operand selection";
+                    return r;
+                }
+                if (rd.type != kResinfoFloat && rd.type != kResinfoRcpFloat && rd.type != kResinfoUint) {
+                    r.error = "a resinfo of an unknown return type";
+                    return r;
+                }
+                reads.push_back(rd);
+                r.registers[rd.reg / 32] |= 1u << (rd.reg % 32);
+            }
+        }
+        i += n;
+    }
+    r.reads = static_cast<int>(reads.size());
+    if (reads.empty()) {
+        r.error = "no resinfo on a multisampled texture";
+        return r;
+    }
+    if (slotInUse) {
+        r.error = "the remap's constant buffer slot is in use";
+        return r;
+    }
+    uint32_t highest = 0;
+    for (const Read& rd : reads)
+        highest = std::max(highest, rd.reg);
+    r.rows = options.firstRow + highest + 1;
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, r.rows};
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    size_t next = 0;
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        const uint32_t n = length_of(tokens + i, length - i);
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (next < reads.size() && reads[next].at == i) {
+            const Read& rd = reads[next++];
+            // The components the width and height went to, and where each reads it in the row.
+            uint32_t mask = 0;
+            int pick[4] = {0, 0, 0, 0};
+            for (int c = 0; c < 4; ++c)
+                if ((rd.mask >> c) & 1 && rd.swz[c] <= 1) {
+                    mask |= 1u << c;
+                    pick[c] = rd.swz[c] + (rd.type == kResinfoRcpFloat ? 2 : 0);
+                }
+            if (mask) {
+                const uint32_t len = static_cast<uint32_t>(1 + rd.destLen + 3);
+                out.push_back(instruction(rd.type == kResinfoFloat ? kOpUtof : kOpMov, len));
+                const size_t destStart = out.size();
+                out.insert(out.end(), tokens + i + rd.destAt, tokens + i + rd.destAt + rd.destLen);
+                out[destStart] = (out[destStart] & ~(0xfu << 4)) | (mask << 4);
+                src_cb(out, options.cbSlot, options.firstRow + rd.reg, swizzle(pick[0], pick[1], pick[2], pick[3]));
+            }
+        }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
 OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
     OwnPixelLoads r;
     std::vector<Chunk> chunks;

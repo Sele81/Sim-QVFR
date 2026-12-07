@@ -50,7 +50,9 @@ namespace dxbc = simqvfr::dxbc;
 static_assert(dxbc::SecondViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
                   dxbc::InstancedViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
                   dxbc::SecondViewOptions{}.mask == 0x00020001 &&
-                  dxbc::PixelPositionRemapOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot,
+                  dxbc::PixelPositionRemapOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot &&
+                  dxbc::MsDimsOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot &&
+                  dxbc::MsDimsOptions{}.firstRow == sqvfr::kMultiViewMsDimsFirstRow,
               "the multi-view twins' defaults are the SDK's contract (src/mod_api/mod_multi_view.hpp)");
 namespace nvapi = simqvfr::nvapi;
 
@@ -130,6 +132,17 @@ std::atomic<bool> twinsMade{false};  // a game shader was examined for its twins
 // reading it remapped to the eye's screen (dxbc::add_pixel_position_remap), one per distinct bytecode, under twinMutex.
 std::atomic<bool> pixelPositionTwins{false};
 std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11PixelShader>> pixelPositionByCode;
+// A mod's MS-dims twins (SQVFR_MVS_MS_DIMS_TWINS): pixel shaders that ask a multisampled texture its size get the twin
+// answering it from the pixel slot's buffer (dxbc::add_ms_dims), one per distinct bytecode, under twinMutex; the
+// shader's texture registers so asked (none: not the pattern) and why a shader with it got no twin.
+std::atomic<bool> msDimsTwins{false};
+int msDimsLogged = 0;  // under statsMutex
+struct MsDimsEntry {
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> twin;
+    uint32_t registers[4] = {};
+    int reads = 0;
+};
+std::unordered_map<uint64_t, MsDimsEntry> msDimsByCode;
 
 dxbc::SecondViewOptions second_view_options() {
     dxbc::SecondViewOptions o;
@@ -143,6 +156,11 @@ dxbc::InstancedViewOptions instanced_view_options() {
 }
 dxbc::PixelPositionRemapOptions pixel_position_options() {
     dxbc::PixelPositionRemapOptions o;
+    o.cbSlot = pixelRemapSlot.load(std::memory_order_relaxed);
+    return o;
+}
+dxbc::MsDimsOptions ms_dims_options() {
+    dxbc::MsDimsOptions o;
     o.cbSlot = pixelRemapSlot.load(std::memory_order_relaxed);
     return o;
 }
@@ -926,6 +944,61 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
         if (!refusedWhy.empty())
             ++stats.pixelPositionRefused[refusedWhy];
     }
+    // A mod's MS-dims twins (mod_multi_view.hpp kMultiViewMsDimsTwin): a pixel shader that asks a multisampled texture
+    // its size is marked with the registers it asks and gets the twin answering them from the pixel slot's buffer, one
+    // per distinct bytecode. Off (the default): nothing but this flag's load.
+    if (msDimsTwins.load(std::memory_order_relaxed) && !inProbe && code && size) {
+        twinsMade.store(true, std::memory_order_relaxed);
+        const auto* bytes = static_cast<const uint8_t*>(code);
+        const uint64_t id = id_of(bytes, size);
+        MsDimsEntry e;
+        bool seen = false;
+        {
+            std::lock_guard guard(twinMutex);
+            if (const auto it = msDimsByCode.find(id); it != msDimsByCode.end()) {
+                e = it->second;
+                seen = true;
+            }
+        }
+        std::string refusedWhy;
+        bool failed = false;
+        if (!seen) {
+            const dxbc::MsDims m = dxbc::add_ms_dims(bytes, size, ms_dims_options());
+            e.reads = m.reads;
+            std::memcpy(e.registers, m.registers, sizeof(e.registers));
+            if (m.reads && m.bytecode.empty())
+                refusedWhy = m.error;
+            else if (!m.bytecode.empty() &&
+                     FAILED(currentHook->pixel(device, m.bytecode.data(), m.bytecode.size(), nullptr, &e.twin)))
+                failed = true;
+            if (failed)
+                e.twin.Reset();
+            std::lock_guard guard(twinMutex);
+            msDimsByCode[id] = e;
+        }
+        if (e.reads)
+            (*shader)->SetPrivateData(sqvfr::kMultiViewMsDimsRegisters, sizeof(e.registers), e.registers);
+        if (e.twin)
+            (*shader)->SetPrivateDataInterface(sqvfr::kMultiViewMsDimsTwin, e.twin.Get());
+        if (e.reads) {
+            std::lock_guard guard(statsMutex);
+            ++stats.msDimsShaders;
+            stats.msDimsTwins += e.twin ? 1 : 0;
+            stats.msDimsFailed += failed ? 1 : 0;
+            if (!refusedWhy.empty())
+                ++stats.msDimsRefused[refusedWhy];
+            if (!seen && msDimsLogged < 16) {
+                ++msDimsLogged;
+                uint32_t name[2] = {};
+                std::memcpy(name, &id, 8);
+                simqvfr::logf("lmu mvr probe: pixel shader %08x%08x asks a multisampled texture its size (%d resinfo, "
+                              "registers 0x%x): %s",
+                              name[0], name[1], e.reads, e.registers[0],
+                              e.twin ? "its MS-dims twin made" : failed ? "D3D11 refused its MS-dims twin"
+                                                                         : ("no twin: " + refusedWhy).c_str());
+            }
+        }
+    }
     // Other cars' motion vectors (lmu_car_vectors): the slot twin, and the slot twin of the mip bias twin, one each per
     // distinct bytecode, made when first seen.
     if (attach && makeSlotTwins && !inProbe && code && size) {
@@ -1243,6 +1316,7 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
 void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std::memory_order_relaxed); }
+void mvr_probe_ms_dims_twins(bool on) { msDimsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
 bool mvr_probe_keeps_device_hooks() { return keepDeviceHooks.load(std::memory_order_acquire); }
 bool mvr_probe_device_creation_hooked() {
@@ -1431,6 +1505,17 @@ void mvr_probe_frame_end() {
                       why.empty() ? "" : "; none for: ", why.c_str(),
                       static_cast<unsigned long long>(stats.pixelPositionFailed));
     }
+    if (msDimsTwins.load(std::memory_order_relaxed)) {
+        std::string why;
+        for (const auto& [reason, count] : stats.msDimsRefused)
+            why += (why.empty() ? "" : ", ") + reason + " x" + std::to_string(count);
+        simqvfr::logf("lmu mvr probe: MS-dims twins: %llu pixel shaders ask a multisampled texture its size, %llu given "
+                      "the twin (sizes at pixel slot %u, rows from %u)%s%s, %llu not created",
+                      static_cast<unsigned long long>(stats.msDimsShaders),
+                      static_cast<unsigned long long>(stats.msDimsTwins), pixelRemapSlot.load(),
+                      sqvfr::kMultiViewMsDimsFirstRow, why.empty() ? "" : "; none for: ", why.c_str(),
+                      static_cast<unsigned long long>(stats.msDimsFailed));
+    }
     if (makeSlotTwins) {
         std::string slotWhy;
         for (const auto& [why, count] : stats.slotRefused)
@@ -1523,6 +1608,15 @@ std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::str
     if (reads)
         *reads = p.reads;
     return std::move(p.bytecode);
+}
+
+std::vector<uint8_t> mvr_ms_dims_twin_code(const void* code, size_t size, std::string* why, int* reads) {
+    dxbc::MsDims m = dxbc::add_ms_dims(static_cast<const uint8_t*>(code), size, ms_dims_options());
+    if (why)
+        *why = m.error;
+    if (reads)
+        *reads = m.reads;
+    return std::move(m.bytecode);
 }
 
 bool mvr_world_matrix_place(const void* code, size_t size, unsigned& slot, unsigned& offset) {

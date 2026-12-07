@@ -137,4 +137,41 @@ inline void multi_view_pixel_remap(MultiViewPixelRemap& r, int k, const float (&
     multi_view_pixel_remap(r, k, focusViewport, onEye);
 }
 
+// ---- Added 2026-12-06: textures made wider than the game asks (SqvfrHost::texture_widen) ----
+
+// On a game ID3D11PixelShader that asks a multisampled texture its size (resinfo on a Texture2DMS or Texture2DMSArray:
+// HLSL's GetDimensions; multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1) before the game makes its pixel shaders):
+// its MS-dims twin (an ID3D11PixelShader), which answers those sizes from the pixel stage's constant buffer in the
+// pixel slot (kMultiViewPixelRemapSlot unless chosen) instead of the texture's own: bind it instead of the game's for a
+// draw whose multisampled texture was widened, with that texture's asked size in its row (MultiViewPixelConstants
+// below), and the shader reads it as the game made it. A shader without the pattern gets none.
+inline constexpr GUID kMultiViewMsDimsTwin = {0x83d2e1a7, 0x4f6b, 0x4c19, {0xb2, 0x5e, 0x7a, 0x01, 0x96, 0xd4, 0x3c, 0x6f}};
+// On every game ID3D11PixelShader with that pattern (twinned or not: a twin refused, "the remap's constant buffer slot
+// is in use"): the texture registers it asks, a 128-bit mask (four UINTs: bit t % 32 of word t / 32).
+inline constexpr GUID kMultiViewMsDimsRegisters = {0x1e5a9c40, 0x67d3, 0x4a8e, {0x91, 0x2f, 0xc8, 0x53, 0x0b, 0x7e, 0xa4, 0x16}};
+
+// One texture register's row: the size the twin answers (its uint and float forms; multi_view_ms_dims fills both).
+struct MultiViewMsDims {
+    std::uint32_t width = 0, height = 0;
+    float rcpWidth = 0, rcpHeight = 0;
+};
+static_assert(sizeof(MultiViewMsDims) == 16, "one row");
+
+// The pixel slot's whole constant buffer as the pixel twins read it: the pixel-position remap's four rows, then one row
+// per texture register t0-t127 (row 4 + t). Both twins fit one buffer: a draw that needs either binds this. Make the
+// buffer as large as the rows the twin reads (16 x (4 + the highest register asked + 1) bytes, or all of it: 2112).
+inline constexpr std::uint32_t kMultiViewMsDimsFirstRow = 4;
+struct MultiViewPixelConstants {
+    MultiViewPixelRemap remap;
+    MultiViewMsDims dims[128];
+};
+static_assert(sizeof(MultiViewPixelConstants) == 64 + 128 * 16, "four remap rows, then 128 texture rows");
+
+// Texture register `t`'s asked size.
+inline void multi_view_ms_dims(MultiViewPixelConstants& c, std::uint32_t t, std::uint32_t width, std::uint32_t height) {
+    if (t >= 128 || !width || !height)
+        return;
+    c.dims[t] = {width, height, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)};
+}
+
 }  // namespace sqvfr

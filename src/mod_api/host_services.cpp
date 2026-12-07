@@ -340,6 +340,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_CB_ROWS: simqvfr::mvs::mvr_probe_cb_rows(on != 0); break;
         case SQVFR_MVS_PIXEL_POSITION_TWINS: simqvfr::mvs::mvr_probe_pixel_position_twins(on != 0); break;
         case SQVFR_MVS_KEEP_DEVICE_HOOKS: simqvfr::mvs::mvr_probe_keep_device_hooks(on != 0); break;
+        case SQVFR_MVS_MS_DIMS_TWINS: simqvfr::mvs::mvr_probe_ms_dims_twins(on != 0); break;
         default: break;
     }
 }
@@ -375,6 +376,8 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS: return mvs::mvr_probe_stats().pixelPositionTwins;
         case SQVFR_MVS_COUNT_TEXTURES_WIDENED: return simqvfr::widen::textures_widened();
         case SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES: return simqvfr::widen::extra_bytes();
+        case SQVFR_MVS_COUNT_MS_DIMS_TWINS: return mvs::mvr_probe_stats().msDimsTwins;
+        case SQVFR_MVS_COUNT_MS_DIMS_SHADERS: return mvs::mvr_probe_stats().msDimsShaders;
         default: return 0;
     }
 }

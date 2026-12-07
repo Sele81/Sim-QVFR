@@ -49,6 +49,10 @@ struct MvrProbeStats {
     // why the others got none ("SV_Position not read" for most).
     uint64_t pixelPositionTwins = 0, pixelPositionFailed = 0;
     std::map<std::string, uint64_t> pixelPositionRefused;
+    // A mod's MS-dims twins (mvr_probe_ms_dims_twins): pixel shaders created that ask a multisampled texture its size,
+    // those given the twin, twins D3D11 refused, and why the others got none.
+    uint64_t msDimsShaders = 0, msDimsTwins = 0, msDimsFailed = 0;
+    std::map<std::string, uint64_t> msDimsRefused;
     // Pixel shaders (lmu_mvr): created, given a mip bias twin (dxbc::add_focus_mip_bias; texture sharpening), and why not.
     uint64_t pixelCreated = 0, pixelTwinned = 0, pixelRepeats = 0, pixelFailed = 0;
     std::map<std::string, uint64_t> pixelRefused;
@@ -81,6 +85,10 @@ void mvr_probe_own_pixel_loads(bool on);
 // A mod (SQVFR_MVS_PIXEL_POSITION_TWINS): pixel shaders that read SV_Position get their pixel-position twin
 // (sqvfr::kMultiViewPixelPositionTwin: dxbc::add_pixel_position_remap at the pixel remap slot) from now on. Off by default.
 void mvr_probe_pixel_position_twins(bool on);
+// A mod (SQVFR_MVS_MS_DIMS_TWINS): pixel shaders that ask a multisampled texture its size are marked
+// (sqvfr::kMultiViewMsDimsRegisters) and get their MS-dims twin (sqvfr::kMultiViewMsDimsTwin: dxbc::add_ms_dims at the
+// pixel remap slot) from now on. Off by default.
+void mvr_probe_ms_dims_twins(bool on);
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and
@@ -161,5 +169,7 @@ enum class MvrTwinKind { nvidia, instanced };
 std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind kind, std::string* why = nullptr);
 // The same for a pixel shader's pixel-position twin; `reads`: its SV_Position reads now remapped.
 std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::string* why = nullptr, int* reads = nullptr);
+// The same for a pixel shader's MS-dims twin; `reads`: its resinfo on multisampled textures.
+std::vector<uint8_t> mvr_ms_dims_twin_code(const void* code, size_t size, std::string* why = nullptr, int* reads = nullptr);
 
 }  // namespace simqvfr::mvs

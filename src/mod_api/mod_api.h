@@ -339,7 +339,13 @@ enum {
      * Corsa through OpenComposite), so that device's shaders are seen from its creation. Before the first session every
      * device is hooked as always; after it, only a device made by the game's own code (a module in the game's folder
      * that is no OpenXR runtime, API layer or OpenVR shim): the runtime's devices are left alone. */
-    SQVFR_MVS_KEEP_DEVICE_HOOKS = 5
+    SQVFR_MVS_KEEP_DEVICE_HOOKS = 5,
+    /* Appended 2026-12-06 (an older core ignores it: no such twins). Off by default. On (before the game makes its pixel
+     * shaders): every pixel shader that asks a multisampled texture its size (resinfo on a Texture2DMS: GetDimensions)
+     * carries its MS-dims twin (mod_multi_view.hpp kMultiViewMsDimsTwin), which reads those sizes from the pixel slot's
+     * constant buffer instead (MultiViewPixelConstants), for a texture widened by texture_widen whose reader must see
+     * the size the game asked for. Shaders without that pattern get none. */
+    SQVFR_MVS_MS_DIMS_TWINS = 6
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -354,7 +360,9 @@ enum {
     SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS = 7,    /* appended 2026-12-06: pixel shaders given a pixel-position twin */
     /* Appended 2026-12-06 (an older core answers 0): */
     SQVFR_MVS_COUNT_TEXTURES_WIDENED = 8,        /* textures texture_widen's rule widened (the process's) */
-    SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES = 9      /* their extra memory, bytes (formats the core doesn't know count 0) */
+    SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES = 9,     /* their extra memory, bytes (formats the core doesn't know count 0) */
+    SQVFR_MVS_COUNT_MS_DIMS_TWINS = 10,          /* pixel shaders given an MS-dims twin (SQVFR_MVS_MS_DIMS_TWINS) */
+    SQVFR_MVS_COUNT_MS_DIMS_SHADERS = 11         /* pixel shaders seen with that pattern (kMultiViewMsDimsRegisters) */
 };
 
 /* SqvfrHost::texture_widen's rule (appended 2026-12-06; sized: a side reads only what `size` covers). A creation of a

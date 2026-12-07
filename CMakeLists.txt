@@ -937,6 +937,14 @@ target_compile_definitions(texture_widen_test PRIVATE UNICODE _UNICODE WIN32_LEA
 target_compile_options(texture_widen_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(texture_widen_test PRIVATE sim_qvfr_core d3d11 d3dcompiler dxgi)
 
+# The MS-dims twin (tests/ms_dims_twin_test.cpp): dxbc::add_ms_dims on synthetic shaders and on WARP (Assetto Corsa's
+# depth copy on a widened depth reproduced exactly), the service's SQVFR_MVS_MS_DIMS_TWINS.
+sim_qvfr_test(ms_dims_twin_test tests/ms_dims_twin_test.cpp)
+target_include_directories(ms_dims_twin_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ms_dims_twin_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ms_dims_twin_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ms_dims_twin_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # A game's shaders against the twins at a chosen remap slot (tests/multi_view_census_check.cpp): not in the suite (no _test
 # suffix); its arguments are folders of a game's shader bytecode, kept local.
 sim_qvfr_test(multi_view_census_check tests/multi_view_census_check.cpp)
@@ -1710,7 +1718,7 @@ set(SIM_QVFR_GPU_TESTS
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_cut_warp_test multi_view_keep_hooks_test
-  texture_widen_test)
+  texture_widen_test ms_dims_twin_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

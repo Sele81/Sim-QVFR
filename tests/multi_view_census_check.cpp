@@ -5,7 +5,9 @@
 // instanced twin (add_instanced_view) at the chosen slot, each created on WARP, or why not; and its twins at the
 // default slot byte-identical to the service's (multi_view_shaders.h mvr_twin_code). For each pixel shader: whether it
 // reads SV_Position, its pixel-position twin (add_pixel_position_remap) at the chosen pixel slot, created on WARP, or why
-// not, and the slots 8 and 9 declared. Markdown on stdout; a folder that isn't there is skipped with a line saying so.
+// not, and the slots 8 and 9 declared; and the pixel shaders that ask a multisampled texture its size ("MS dims", which
+// read a widened texture's real size) with their MS-dims twin (add_ms_dims) at the pixel slot, created on WARP, or why
+// not. Markdown on stdout; a folder that isn't there is skipped with a line saying so.
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -145,6 +147,39 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     readers, ps.size(), twinned, psSlot);
         for (const auto& [reason, n] : why)
             std::printf("- %d: %s\n", n, reason.c_str());
+        // "MS dims": the shaders that ask a multisampled texture its size (resinfo on a Texture2DMS / MSArray), which
+        // read a widened texture's real size (engine/texture_widen.h): their MS-dims twin (dxbc::add_ms_dims) at the
+        // pixel slot, created on WARP, or why not.
+        std::printf("\n## Pixel shaders asking a multisampled texture its size (\"MS dims\"): MS-dims twins at slot %u\n\n",
+                    psSlot);
+        std::printf("| Shader | Bytes | resinfo on MS | Texture registers | Also reads SV_Position | Twin @%u | Refusal |\n",
+                    psSlot);
+        std::printf("| --- | ---: | ---: | --- | --- | --- | --- |\n");
+        int msShaders = 0, msTwinned = 0;
+        for (const auto& [name, code] : ps) {
+            dxbc::MsDimsOptions o;
+            o.cbSlot = psSlot;
+            const dxbc::MsDims m = dxbc::add_ms_dims(code.data(), code.size(), o);
+            if (!m.reads)
+                continue;
+            ++msShaders;
+            ComPtr<ID3D11PixelShader> t;
+            const bool made = !m.bytecode.empty() && device &&
+                              SUCCEEDED(device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &t));
+            msTwinned += made;
+            std::string regs;
+            for (uint32_t reg = 0; reg < 128; ++reg)
+                if ((m.registers[reg / 32] >> (reg % 32)) & 1)
+                    regs += (regs.empty() ? "t" : ", t") + std::to_string(reg);
+            const dxbc::PixelPositionRemap pr = dxbc::add_pixel_position_remap(code.data(), code.size());
+            const bool position = !(pr.error == "no SV_Position input" || pr.error == "SV_Position not read");
+            std::printf("| %s | %zu | %d | %s | %s | %s | %s |\n", name.c_str(), code.size(), m.reads, regs.c_str(),
+                        yes(position), yes(made),
+                        made ? "" : m.bytecode.empty() ? m.error.c_str() : "D3D11 refused the twin");
+        }
+        std::printf("\n%d of %zu pixel shaders ask a multisampled texture its size; %d converted to an MS-dims twin at "
+                    "slot %u (created on WARP).\n",
+                    msShaders, ps.size(), msTwinned, psSlot);
     }
     return 0;
 }
