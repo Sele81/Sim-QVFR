@@ -23,11 +23,13 @@ struct W0Settings {
                                   // view needs at the launch's layout)
     bool reportAsked = true;      // ac_widen_report_asked: a widened texture's GetDesc answers the size the game asked
     bool save = false;            // ac_save: eye 0's final saved at the scene frames ac_probe_at names (a developer's)
+    bool unseenCopy = true;       // ac_unseen_copy: a shader the core never saw made that reads a widened multisampled
+                                  // texture reads an asked-size copy of it (0: as it is, for A/B)
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
-inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save) {
+inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1) {
     W0Settings s;
     if (widen >= 0)
         s.widen = widen != 0;
@@ -38,6 +40,8 @@ inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked,
         s.reportAsked = reportAsked != 0;
     if (save >= 0)
         s.save = save != 0;
+    if (unseenCopy >= 0)
+        s.unseenCopy = unseenCopy != 0;
     return s;
 }
 
@@ -92,10 +96,24 @@ struct W0Tally {
     bool cameraRead = false;
     float cameraScreen[2] = {};       // cbCamera's screen size (+224)
     uint32_t offeredW = 0, offeredH = 0;
+    // Pixel shaders the core never saw made that read a widened multisampled texture (W0's asked-size copies).
+    uint64_t unseenReaders = 0;       // distinct shaders
+    uint64_t copies = 0;              // copies made
+    uint64_t copiesSkipped = 0;       // reads of a view that can't be copied (a stencil plane, an integer format)
+    uint64_t notCopied = 0;           // reads left as they are (ac_unseen_copy 0)
+    // The self-checks (each 0 not checked, 1 PASS, 2 FAIL): the post's depth copy, the mid-scene one (the soft
+    // particles'), and the negative control (the mid-scene draw again without what W0 changed: 1 when it FAILS, as it
+    // must for the check to tell a squeezed copy).
+    int postCheck = 0, midCheck = 0, negativeCheck = 0;
 };
 
-// "W0: N textures widened (+X MB), eye viewports stock, dims twin on K draws a frame, 0 unhandled size readers, twins V%
-// of scene draws -> PASS|CHECK (what failed)".
+inline const char* check_word(int outcome) {
+    return outcome == 1 ? "PASS" : outcome == 2 ? "FAIL" : "not checked";
+}
+
+// "W0: N textures widened (+X MB), eye viewports stock, dims twin on K draws a frame, 0 unhandled size readers, unseen
+// readers U (copies C a frame), twins V% of scene draws -> PASS (post copy, mid-scene copy)" or "-> CHECK (what failed;
+// checks: post copy PASS, mid-scene copy FAIL)". PASS needs both depth-copy checks to pass.
 inline std::string w0_verdict(const W0Tally& t, bool& pass) {
     std::string failed;
     const auto fail = [&](const std::string& why) { failed += (failed.empty() ? "" : "; ") + why; };
@@ -118,14 +136,36 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
                          std::fabs(t.cameraScreen[1] - static_cast<float>(t.offeredH)) > 0.5f))
         fail(printf_string("cbCamera's screen %gx%g, not the offered %ux%u", t.cameraScreen[0], t.cameraScreen[1],
                            t.offeredW, t.offeredH));
+    if (t.notCopied)
+        fail(printf_string("%llu reads of a widened texture by shaders the core never saw made left as they are "
+                           "(ac_unseen_copy 0)",
+                           static_cast<unsigned long long>(t.notCopied)));
+    if (t.copiesSkipped)
+        fail(printf_string("%llu reads of a widened texture by shaders the core never saw made not copied (a view W0 "
+                           "can't copy)",
+                           static_cast<unsigned long long>(t.copiesSkipped)));
+    if (t.postCheck != 1)
+        fail(std::string("the post's depth copy ") + (t.postCheck == 2 ? "isn't the eye's depth" : "wasn't checked"));
+    if (t.midCheck != 1)
+        fail(std::string("the mid-scene depth copy ") + (t.midCheck == 2 ? "isn't the eye's depth" : "wasn't checked"));
     pass = failed.empty();
     const double perFrame = t.sceneFrames ? static_cast<double>(t.dimsDraws) / t.sceneFrames : 0.0;
+    const double copiesPerFrame = t.sceneFrames ? static_cast<double>(t.copies) / t.sceneFrames : 0.0;
+    const std::string negative = t.negativeCheck == 1   ? ", negative control FAIL as it must"
+                                 : t.negativeCheck == 2 ? ", negative control PASSED (the check can't tell a squeezed "
+                                                          "copy at that frame)"
+                                                        : "";
     return printf_string("W0: %llu textures widened (+%.1f MB), eye viewports %s, dims twin on %.2f draws a frame, %llu "
-                         "unhandled size readers, twins %.1f%% of scene draws -> %s",
+                         "unhandled size readers, unseen readers %llu (copies %.2f a frame), twins %.1f%% of scene draws "
+                         "-> %s",
                          static_cast<unsigned long long>(t.texturesWidened), t.extraBytes / (1024.0 * 1024.0),
                          t.sceneViewportsOther ? "NOT stock" : "stock", perFrame,
-                         static_cast<unsigned long long>(t.unhandled), twins,
-                         pass ? "PASS" : ("CHECK (" + failed + ")").c_str());
+                         static_cast<unsigned long long>(t.unhandled), static_cast<unsigned long long>(t.unseenReaders),
+                         copiesPerFrame, twins,
+                         pass ? ("PASS (post copy, mid-scene copy" + negative + ")").c_str()
+                              : ("CHECK (" + failed + "; checks: post copy " + check_word(t.postCheck) +
+                                 ", mid-scene copy " + check_word(t.midCheck) + negative + ")")
+                                    .c_str());
 }
 
 }  // namespace acmod

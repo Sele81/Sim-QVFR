@@ -568,7 +568,7 @@ endif()
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
-  src/games/ac/mod_hooks.cpp)
+  src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1168,6 +1168,15 @@ sim_qvfr_test(ac_w0_test tests/ac_w0_test.cpp)
 target_include_directories(ac_w0_test PRIVATE src src/mod_api)
 target_compile_options(ac_w0_test PRIVATE /W4 /permissive- /utf-8)
 
+# Assetto Corsa's asked-size copies of widened multisampled textures (tests/ac_asked_copy_test.cpp, the mod's own
+# src/games/ac/mod_asked_copy.cpp) on WARP: per-sample exact (RGBA16F, R8, D32), the game's PS_361 reader from a widened
+# depth byte-identical to the asked-size run with the copy, the state restored, freshness, release.
+sim_qvfr_test(ac_asked_copy_test tests/ac_asked_copy_test.cpp src/games/ac/mod_asked_copy.cpp)
+target_include_directories(ac_asked_copy_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_asked_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_asked_copy_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_asked_copy_test PRIVATE d3d11 d3dcompiler)
+
 # Assetto Corsa's mod on a WARP device through the core's hooks (tests/ac_w0_warp_test.cpp): W0 on a frame of the game's
 # shape: the eye-size multisampled textures widened, the depth copy by its MS-dims twin, the final identical to a plain
 # lower-resolution run, the self-check and the verdict.
@@ -1752,7 +1761,7 @@ set(SIM_QVFR_GPU_TESTS
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
-  multi_view_adopt_cases_test)
+  multi_view_adopt_cases_test ac_asked_copy_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

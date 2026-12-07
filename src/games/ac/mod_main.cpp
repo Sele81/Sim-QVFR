@@ -5,7 +5,7 @@
 // eye-size multisampled textures are created wider (the room a focus view will take); the headset shows the eyes as the
 // game drew them (no atlas: nothing composed). The multi-view shader service is installed with device creation kept
 // hooked, its twins at slots 8 and 9 (counted, not bound), the MS-dims twins swapped in for the game's readers of a
-// widened texture's size. The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
+// widened texture's size, and asked-size copies for the game's shaders the service never saw made (its seen marks). The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
 // (ac_probe), two driving frames described by default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for
 // none). [mod_ac] keys: settings.json.
 #include <cmath>
@@ -21,7 +21,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.2";
+constexpr const char* kVersion = "0.3.3";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -100,9 +100,10 @@ public:
             w0_.started(l);
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
-                                     "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d",
+                                     "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
+                                     "ac_unseen_copy %d",
                                      l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
-                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0));
+                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0));
         });
         return ok;
     }
@@ -180,7 +181,7 @@ private:
             p.at = acmod::probe_at(at);
         probe_.configure(p);
         w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
-                                         toggle("ac_widen_report_asked"), toggle("ac_save")));
+                                         toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy")));
         w0_.save_at(p.at);
     }
     int toggle(const char* key) const {
@@ -193,7 +194,8 @@ private:
     // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is
     // adopted at the first call its own code makes on it (SQVFR_MVS_ADOPT_EXISTING_DEVICE); device creation kept hooked
     // past the first session for any device it makes later; the twins at slots 8 and 9, pixel-position twins and
-    // MS-dims twins on. W0 binds none of the scene twins.
+    // MS-dims twins on, and every shader it sees made marked (SQVFR_MVS_MARK_SEEN: an unmarked one was made before the
+    // adoption, W0's asked-size copies serve it). W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
         if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
             return;
@@ -204,11 +206,13 @@ private:
             host_->multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1);
         }
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
                                  "game's existing device adopted at its first call; device creation kept hooked past the "
-                                 "first session; pixel-position and MS-dims twins on); the scene twins not bound in W0",
+                                 "first session; pixel-position and MS-dims twins on, shaders seen made marked); the "
+                                 "scene twins not bound in W0",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay"));
     }

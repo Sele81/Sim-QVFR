@@ -46,8 +46,8 @@ void t_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
 void t_draw(void* c, int32_t, uint32_t, uint32_t) {
     to_w0("draw", [&](W0& x) { x.on_draw(c); });
 }
-void t_draw_after(void* c, int32_t, uint32_t, uint32_t, uint32_t) {
-    to_w0("draw_after", [&](W0& x) { x.on_draw_after(c); });
+void t_draw_after(void* c, int32_t entry, uint32_t count, uint32_t, uint32_t start) {
+    to_w0("draw_after", [&](W0& x) { x.on_draw_after(c, entry, count, start); });
 }
 void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
     to_probe("draw", [&](Probe& p) { p.on_draw(c, call); });
@@ -81,7 +81,8 @@ void t_bind(void* c, int32_t entry, uint32_t start, uint32_t count, void* const*
     to_probe("bind", [&](Probe& p) { p.on_bind(c, entry, start, count, items); });
 }
 void t_clear_target(void* c, void* rtv, const float*) {
-    w0_first(c);
+    if (g_w0.load(std::memory_order_acquire))
+        to_w0("clear_target", [&](W0& x) { x.on_clear_target(c, rtv); });  // (W0's frame moves on there too)
     to_probe("clear_target", [&](Probe& p) { p.on_clear(c, rtv, false); });
 }
 void t_clear_depth(void* c, void* dsv, uint32_t flags, float, uint32_t) {
@@ -102,7 +103,8 @@ uint32_t hooks_wanted(bool w0, bool probe) {
              bit(SQVFR_D3D11_DRAW_INSTANCED) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED_INDIRECT) |
              bit(SQVFR_D3D11_DRAW_INSTANCED_INDIRECT) | bit(SQVFR_D3D11_DRAW_AUTO) | bit(SQVFR_D3D11_RS_SET_VIEWPORTS) |
              bit(SQVFR_D3D11_CLEAR_DEPTH_STENCIL_VIEW) | bit(SQVFR_D3D11_CLEAR_STATE) |
-             bit(SQVFR_D3D11_RESOLVE_SUBRESOURCE);
+             bit(SQVFR_D3D11_RESOLVE_SUBRESOURCE) |
+             bit(SQVFR_D3D11_CLEAR_RENDER_TARGET_VIEW);  // a clear of an asked-size copy's source makes it stale
     if (probe)
         w |= bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS) | bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS) |
              bit(SQVFR_D3D11_DRAW_INDEXED) | bit(SQVFR_D3D11_DRAW) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED) |
@@ -133,7 +135,7 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.update = probe ? t_update : nullptr;
     o.resolve = t_resolve;
     o.bind = t_bind;
-    o.clear_target = probe ? t_clear_target : nullptr;
+    o.clear_target = t_clear_target;
     o.clear_depth = t_clear_depth;
     if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr), &o) != 1) {
         g_w0.store(nullptr);

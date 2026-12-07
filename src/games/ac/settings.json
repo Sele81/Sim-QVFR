@@ -34,6 +34,14 @@
       "enable_if": { "key": "ac_widen", "equals": true }
     },
     {
+      "key": "ac_unseen_copy",
+      "type": "toggle",
+      "label": "Copies for the game's start-up shaders",
+      "help": "A shader the game made before Sim-QVFR could see its device reads a copy of a widened buffer at the game's size (the soft particles' depth). Off: it reads the widened buffer as it is, for comparison.",
+      "default": true,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",

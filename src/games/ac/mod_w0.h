@@ -5,11 +5,15 @@
 //
 // What W0 does at the draws: a pixel shader that asks a widened multisampled texture its size (the game's depth copy,
 // PS_361: resinfo x TEXCOORD, ldms) is swapped for its MS-dims twin (the service's kMultiViewMsDimsTwin) with the asked
-// size in its constant buffer row (MultiViewPixelConstants at pixel slot 9), and put back after the draw. Everything else
-// observes and logs: the live eye tracker (mod_tracker.h) says where the eyes' scene parts, side passes and posts are;
-// the log says what was widened, that the eyes' viewports stayed the game's, the twins' share of the scene draws,
-// cbCamera's screen size, and once per session the verdict; a self-check compares the game's depth copy with the
-// multisampled depth's eye part; ac_save saves eye 0's final at the ac_probe_at frames.
+// size in its constant buffer row (MultiViewPixelConstants at pixel slot 9), and put back after the draw. A pixel shader
+// the service never saw made (no kMultiViewShaderSeen: made before the game's device was adopted, so no twin can exist)
+// that reads a widened multisampled texture reads an asked-size copy of it instead (mod_asked_copy.h; ac_unseen_copy),
+// the game's view put back after the draw. Everything else observes and logs: the live eye tracker (mod_tracker.h) says
+// where the eyes' scene parts, side passes and posts are; the log says what was widened, that the eyes' viewports stayed
+// the game's, the twins' share of the scene draws, the unseen readers and their copies, cbCamera's screen size, and once
+// per session the verdict; self-checks compare the game's depth copies (the mid-scene one the soft particles read, the
+// post's) with the multisampled depth's eye part, with a negative control; ac_save saves eye 0's final at the
+// ac_probe_at frames.
 //
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
@@ -24,6 +28,7 @@
 #include <vector>
 
 #include "mod_api.h"
+#include "mod_asked_copy.h"
 #include "mod_tracker.h"
 #include "mod_w0_logic.h"
 
@@ -72,14 +77,17 @@ public:
     // The observers' work (render thread).
     void on_targets(void* context, uint32_t count, void* const* rtvs, void* dsv);
     void on_clear_depth(void* context, void* dsv, uint32_t flags);
+    void on_clear_target(void* context, void* rtv);
     void on_draw(void* context);
-    void on_draw_after(void* context);
+    // `entry` (SQVFR_D3D11_*), `count` and `start`: a plain Draw's own (the negative control draws it again).
+    void on_draw_after(void* context, int32_t entry, uint32_t count, uint32_t start);
     void on_clear_state(void* context);
     void on_viewports(void* context, uint32_t count, const void* in);
     void on_resolve(void* context, void* dst, void* src);
 
 private:
     struct PsInfo {
+        bool seen = false;         // the service saw it made (kMultiViewShaderSeen)
         bool marked = false;       // asks a multisampled texture its size (kMultiViewMsDimsRegisters)
         uint32_t registers[4] = {};
         ID3D11PixelShader* twin = nullptr;  // its MS-dims twin (a reference held while cached)
@@ -87,6 +95,7 @@ private:
     };
     struct VsInfo {
         bool twin = false;  // the backend's vertex twin
+        bool seen = false;  // the service saw it made (kMultiViewShaderSeen)
     };
     struct Widened {
         bool known = false, widened = false;
@@ -96,6 +105,18 @@ private:
         ID3D11Buffer* staging = nullptr;
         uint64_t frame = 0;
     };
+    // A game view swapped for its asked-size copy for one draw (put back in on_draw_after).
+    struct UnseenSwap {
+        uint32_t slot = 0;
+        ID3D11ShaderResourceView* game = nullptr;
+        ID3D11ShaderResourceView* copy = nullptr;
+    };
+    // An unseen reader, said once a session: its pixel shader (compared only) and slot.
+    struct UnseenReader {
+        const void* ps = nullptr;
+        uint32_t slot = 0;
+    };
+    enum class Check { None, Mid, Post };
 
     void log(const std::string& line) const;
     void tick(ID3D11DeviceContext* context);
@@ -105,10 +126,20 @@ private:
     Target describe(void* view, bool depth) const;
     Widened widened_of(void* resource);
     const PsInfo& ps_info(ID3D11PixelShader* ps);
-    bool vs_twinned(ID3D11VertexShader* vs);
+    const VsInfo& vs_info(ID3D11VertexShader* vs);
     void dims_check(ID3D11DeviceContext* context);
+    void unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps);
+    void note_writes(uint32_t count, void* const* rtvs, void* dsv);
     void restore(ID3D11DeviceContext* context);
+    void restore_unseen(ID3D11DeviceContext* context);
+    std::string pass_kind() const;
+    // The self-checks: the pass's eye-size R32F copy just drawn (B) against the widened multisampled depth `msDepth`'s
+    // sample 0 at the eye (A), each as grey in a texture of the mod's own, compared under `tag`.
+    void check_before(ID3D11ShaderResourceView* midDepth);
+    bool compare_copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* msDepth, ID3D11Resource* flat,
+                      const char* tag);
     void self_check(ID3D11DeviceContext* context);
+    void negative_control(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t start);
     bool make_check_tools();
     void camera_copy(ID3D11DeviceContext* context);
     void read_cameras(ID3D11DeviceContext* context);
@@ -168,6 +199,20 @@ private:
     std::vector<uint8_t> dimsUploaded_;
     ID3D11ShaderResourceView* swapDepthSrv_ = nullptr;  // the widened depth the swapped draw reads (self-check)
     uint32_t swapRegister_ = 0;
+    // The unseen readers' asked-size copies (ac_unseen_copy), the swaps in flight, and the readers said.
+    AskedCopies copies_;
+    std::vector<UnseenSwap> unseenSwaps_;
+    std::vector<UnseenReader> unseenSaid_;    // (shader, slot) said once a session
+    std::vector<const void*> unseenShaders_;  // distinct unseen pixel shaders that read a widened texture (the session's)
+    std::string unseenKinds_;                 // their passes and resources, for the summary
+    std::vector<std::string> skippedSaid_;
+    bool marksSeen_ = false;  // the core marks the shaders it sees (SQVFR_MVS_MARK_SEEN): an unmarked one is unseen
+    // The self-check in flight (on_draw -> on_draw_after): which, the widened depth the draw reads (a reference), and
+    // whether the mod changed what the draw reads (a twin or a copy: the negative control draws it again without).
+    Check check_ = Check::None;
+    ID3D11ShaderResourceView* checkSrv_ = nullptr;
+    bool checkChanged_ = false;
+    bool midDone_ = false, postDone_ = false;  // this check frame's
     // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
     std::unordered_map<const void*, PsInfo> psInfo_;
     std::unordered_map<const void*, VsInfo> vsInfo_;
@@ -182,7 +227,12 @@ private:
     ID3D11Texture2D* checkB_ = nullptr;
     ID3D11RenderTargetView* checkArtv_ = nullptr;
     ID3D11RenderTargetView* checkBrtv_ = nullptr;
+    ID3D11Texture2D* scratch_ = nullptr;  // the negative control's R32F (the game's draw again, without the copy)
+    ID3D11RenderTargetView* scratchRtv_ = nullptr;
     bool selfCheckPending_ = false;
+    // The checks' last outcomes (the process's): 0 not checked, 1 PASS, 2 FAIL (for the negative control: 1 the compare
+    // failed as it must, 2 it passed: the check can't tell a squeezed copy there).
+    int midResult_ = 0, postResult_ = 0, negResult_ = 0;
     bool cameraWanted_ = false;
     uint32_t selfChecks_ = 0;
     std::vector<CameraRead> cameraReads_;
@@ -191,8 +241,12 @@ private:
     struct Counts {
         uint64_t sceneFrames = 0, sceneViewports = 0, sceneViewportsOther = 0, dimsDraws = 0, unhandled = 0;
         uint64_t sceneDraws = 0, sceneDrawsVsTwin = 0, sceneDrawsPsTwin = 0, sampledFrames = 0, resolvesWidened = 0;
+        uint64_t sceneDrawsPsUnseen = 0, sceneDrawsVsUnseen = 0;  // in the sampled frames: shaders the service never saw
         uint64_t framesNoEyes = 0;
-        double checkMs = 0;  // the draw observer's own time (the PS look-up and the swap)
+        // Unseen readers: their draws, the copies made, reused, skipped (a view not copied), not copied (ac_unseen_copy 0).
+        uint64_t unseenDraws = 0, copies = 0, copiesReused = 0, copiesSkipped = 0, notCopied = 0;
+        double copyIssueMs = 0;  // the copies' CPU time (record, execute), inside checkMs
+        double checkMs = 0;  // the draw observer's own time (the PS look-up, the swap, the copies)
         std::string lastOtherViewport, dimsPasses;
     } counts_, sinceSummary_;
     bool cameraRead_ = false;

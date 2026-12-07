@@ -1,6 +1,7 @@
 // Assetto Corsa's mod, W0's pure parts (src/games/ac/mod_w0_logic.h): its settings (defaults, clamps), the room beside
 // each eye from the launch's layout (this headset's built ini: periphery 50%, focus 35% -> the focus view 0.7 of the eye;
-// a focus view wider than ac_room_percent, a taller one, no layout), and the verdict line (PASS, and each CHECK reason).
+// a focus view wider than ac_room_percent, a taller one, no layout), and the verdict line (PASS with both depth-copy
+// checks, and each CHECK reason: a check failed or not run, unseen readers left as they are or not copied).
 // Also Assetto Corsa's identity for this path: no features.multiView (the layer's room beside the eye must not apply).
 #include <cstdint>
 #include <cstdio>
@@ -17,8 +18,11 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- Settings ----
     {
         const W0Settings d = w0_settings(-1, -1, -1, -1);
-        check(d.widen && d.roomPercent == 70 && d.reportAsked && !d.save,
-              "unset: widened, room 70% of the eye, GetDesc answering the asked size, nothing saved");
+        check(d.widen && d.roomPercent == 70 && d.reportAsked && !d.save && d.unseenCopy,
+              "unset: widened, room 70% of the eye, GetDesc answering the asked size, nothing saved, unseen readers "
+              "copied");
+        check(!w0_settings(-1, -1, -1, -1, 0).unseenCopy && w0_settings(-1, -1, -1, -1, 1).unseenCopy,
+              "ac_unseen_copy 0 / 1");
         const W0Settings o = w0_settings(0, 5, 0, 1), big = w0_settings(1, 999, 1, 0);
         check(!o.widen && o.roomPercent == W0Settings::kMinRoomPercent && !o.reportAsked && o.save &&
                   big.roomPercent == W0Settings::kMaxRoomPercent,
@@ -66,11 +70,44 @@ int SIM_QVFR_TEST_MAIN() {
         t.cameraScreen[1] = 2084;
         t.offeredW = 2595;
         t.offeredH = 2084;
+        t.unseenReaders = 1;
+        t.copies = 1200;
+        t.postCheck = t.midCheck = t.negativeCheck = 1;
         bool pass = false;
         std::string line = w0_verdict(t, pass);
         check(pass && line == "W0: 3 textures widened (+200.0 MB), eye viewports stock, dims twin on 2.00 draws a frame, 0 "
-                              "unhandled size readers, twins 95.0% of scene draws -> PASS",
+                              "unhandled size readers, unseen readers 1 (copies 2.00 a frame), twins 95.0% of scene draws "
+                              "-> PASS (post copy, mid-scene copy, negative control FAIL as it must)",
               ("PASS: " + line).c_str());
+        W0Tally noNegative = t;
+        noNegative.negativeCheck = 0;
+        line = w0_verdict(noNegative, pass);
+        check(pass && line.find("-> PASS (post copy, mid-scene copy)") != std::string::npos,
+              ("PASS without a negative control (not drawn again): " + line).c_str());
+        W0Tally blind = t;
+        blind.negativeCheck = 2;
+        line = w0_verdict(blind, pass);
+        check(pass && line.find("negative control PASSED (the check can't tell a squeezed copy at that frame)") !=
+                          std::string::npos,
+              ("a negative control that passed is said (the check can't tell there): " + line).c_str());
+        W0Tally mid = t;
+        mid.midCheck = 2;
+        mid.notCopied = 600;
+        line = w0_verdict(mid, pass);
+        check(!pass && line.find("the mid-scene depth copy isn't the eye's depth") != std::string::npos &&
+                  line.find("600 reads of a widened texture by shaders the core never saw made left as they are "
+                            "(ac_unseen_copy 0)") != std::string::npos &&
+                  line.find("checks: post copy PASS, mid-scene copy FAIL") != std::string::npos,
+              ("CHECK: the mid-scene copy FAIL (ac_unseen_copy 0): " + line).c_str());
+        W0Tally unchecked = t;
+        unchecked.postCheck = 0;
+        unchecked.copiesSkipped = 3;
+        line = w0_verdict(unchecked, pass);
+        check(!pass && line.find("the post's depth copy wasn't checked") != std::string::npos &&
+                  line.find("3 reads of a widened texture by shaders the core never saw made not copied") !=
+                      std::string::npos &&
+                  line.find("checks: post copy not checked, mid-scene copy PASS") != std::string::npos,
+              ("CHECK: a check not run, views not copied: " + line).c_str());
         W0Tally bad = t;
         bad.sceneWidened = false;
         bad.sceneViewportsOther = 4;

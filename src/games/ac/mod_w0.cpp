@@ -25,7 +25,14 @@ constexpr uint32_t kSampledFrames = 3;          // the first scene frames of a s
 constexpr uint64_t kCameraGiveUp = 300;
 constexpr uint32_t kPixelSlot = 9;              // the pixel twins' constant buffer (mod_main.cpp's kPixelRemapSlot)
 constexpr size_t kCacheMax = 8192;
-constexpr const char* kCheckTag = "ac W0 depth copy (A the MSAA depth's sample 0 at the eye, B the game's copy)";
+// The self-checks' compares: the post's depth copy (drawn by the MS-dims twin), the mid-scene one the soft particles read
+// (eye 0's first eye-size R32F side pass reading the widened depth: the twin or the asked-size copy), and its negative
+// control (that draw again into a texture of the mod's own, reading the widened depth as the game bound it).
+constexpr const char* kPostTag = "ac W0 post depth copy (A the MSAA depth's sample 0 at the eye, B the game's copy)";
+constexpr const char* kMidTag = "ac W0 mid-scene depth copy (A the MSAA depth's sample 0 at the eye, B the game's copy)";
+constexpr const char* kNegativeTag = "ac W0 mid-scene negative control (A the MSAA depth's sample 0 at the eye, B the "
+                                     "game's draw again without W0's change)";
+constexpr uint32_t kSaidMax = 16;  // unseen readers and skipped views said per session
 // cbCamera's fields W0 reads (mod_probe_logic.h has the layout): its near and far planes, the screen size, the four
 // floats at +304 (an alternate camera position and a threshold, the review's reading).
 constexpr uint32_t kNearOffset = 208, kFarOffset = 212, kAltOffset = 304;
@@ -130,6 +137,13 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     finalResource_ = nullptr;
     finalPending_ = false;
     swapped_ = false;
+    copies_.set_device(device);
+    unseenSaid_.clear();
+    unseenShaders_.clear();
+    unseenKinds_.clear();
+    skippedSaid_.clear();
+    check_ = Check::None;
+    midDone_ = postDone_ = false;
     counts_ = sinceSummary_ = Counts();
     verdictSaid_ = false;
     cameraRead_ = false;
@@ -158,6 +172,16 @@ void W0::detach() {
     prevInstanceCount_ = 0;
     release(prevCb_);
     release(swapDepthSrv_);
+    release(checkSrv_);
+    check_ = Check::None;
+    for (UnseenSwap& s : unseenSwaps_) {
+        release(s.game);
+        release(s.copy);
+    }
+    unseenSwaps_.clear();
+    copies_.release();
+    release(scratchRtv_);
+    release(scratch_);
     release(dimsCb_);
     dimsUploaded_.clear();
     for (CameraRead& r : cameraReads_)
@@ -174,7 +198,7 @@ void W0::detach() {
     checkTried_ = false;
     release(context_);
     release(device_);
-    log(printf_string("session %u ended: W0's objects let go", sessions_));
+    log(printf_string("session %u ended: W0's objects let go (the asked-size copies too)", sessions_));
 }
 
 void W0::frame_end() { frame_.fetch_add(1, std::memory_order_acq_rel); }
@@ -264,6 +288,11 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     finalPending_ = false;
     sqvfr::compare_regions_poll(host_, context);
     collect_results(context);
+    // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
+    marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
+    // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).
+    copies_.all_written();
+    copies_.poll(context);
     if (!cameraReads_.empty())
         read_cameras(context);
     if (frame && frame % kSummaryEvery == 0)
@@ -285,6 +314,18 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
 
 void W0::finish_frame() {
     tracker_.end_frame();
+    if (selfCheckPending_) {  // a check frame: a check whose pass wasn't seen is said
+        selfCheckPending_ = false;
+        const auto u = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
+        if (!midDone_)
+            log(printf_string("self-check (scene frame %llu): no mid-scene depth copy seen in eye 0 (an eye-size R32_FLOAT "
+                              "x1 side pass reading the widened multisampled depth): not compared",
+                              u));
+        if (!postDone_)
+            log(printf_string("self-check (scene frame %llu): no post depth copy seen in eye 0 (an eye-size R32_FLOAT x1 "
+                              "post pass drawn by an MS-dims twin): not compared",
+                              u));
+    }
     const FrameResult& r = tracker_.last();
     if (!r.hadSpan) {
         ++counts_.framesNoEyes;
@@ -324,6 +365,13 @@ W0Tally W0::tally() const {
     t.cameraScreen[1] = cameraScreen_[1];
     t.offeredW = offeredW_.load();
     t.offeredH = offeredH_.load();
+    t.unseenReaders = unseenShaders_.size();
+    t.copies = counts_.copies;
+    t.copiesSkipped = counts_.copiesSkipped;
+    t.notCopied = counts_.notCopied;
+    t.postCheck = postResult_;
+    t.midCheck = midResult_;
+    t.negativeCheck = negResult_;
     return t;
 }
 
@@ -430,6 +478,29 @@ void W0::summary() {
                                                   cameraAlt_[0], cameraAlt_[1], cameraAlt_[2], cameraAlt_[3])
                                         .c_str()
                                   : "not read yet"));
+    const auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0; };
+    const uint64_t noPositionTwin = s.sceneDraws - std::min(s.sceneDraws, s.sceneDrawsPsTwin);
+    log(printf_string("summary frame %llu: unseen readers (pixel shaders made before the multi-view service saw the device, "
+                      "reading a widened multisampled texture): %zu distinct this session%s%s; %llu draws; asked-size "
+                      "copies %llu made (%.2f a frame), %llu reused, %llu skipped, %llu left as they are (ac_unseen_copy "
+                      "%d); the copy's GPU time %s, its CPU time %.3f ms a frame; scene draws in the sampled frames with a "
+                      "shader the service never saw: pixel %.1f%%, vertex %.1f%%; without a pixel-position twin %.1f%% "
+                      "(%.1f%% unseen shaders, %.1f%% seen ones that don't read SV_Position or were refused)",
+                      u(current_), unseenShaders_.size(), unseenKinds_.empty() ? "" : ": ", unseenKinds_.c_str(),
+                      u(s.unseenDraws), u(s.copies), s.sceneFrames ? static_cast<double>(s.copies) / s.sceneFrames : 0.0,
+                      u(s.copiesReused), u(s.copiesSkipped), u(s.notCopied), settings_.unseenCopy ? 1 : 0,
+                      copies_.gpu_timings()
+                          ? printf_string("%s depth, %s colour a copy (the last of %llu sampled)",
+                                          copies_.last_gpu_ms(true) >= 0
+                                              ? printf_string("%.3f ms", copies_.last_gpu_ms(true)).c_str() : "-",
+                                          copies_.last_gpu_ms(false) >= 0
+                                              ? printf_string("%.3f ms", copies_.last_gpu_ms(false)).c_str() : "-",
+                                          u(copies_.gpu_timings())).c_str()
+                          : "not sampled yet",
+                      frames ? s.copyIssueMs / frames : 0.0, pct(s.sceneDrawsPsUnseen, s.sceneDraws),
+                      pct(s.sceneDrawsVsUnseen, s.sceneDraws), pct(noPositionTwin, s.sceneDraws),
+                      pct(s.sceneDrawsPsUnseen, s.sceneDraws),
+                      pct(noPositionTwin - std::min(noPositionTwin, s.sceneDrawsPsUnseen), s.sceneDraws)));
     sinceSummary_ = Counts();
     summaryTime_ = now;
     summaryFrame_ = current_ == UINT64_MAX ? 0 : current_;
@@ -443,6 +514,8 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     for (uint32_t i = 0; i < count && i < 8 && rtvs; ++i)
         colours += rtvs[i] != nullptr;
     const Target colour = describe(rtv0, false), depth = describe(dsv, true);
+    if (!copies_.empty())
+        note_writes(count, rtvs, dsv);
     boundRtv_ = rtv0;
     boundResource_ = const_cast<void*>(colour.resource);
     boundFormat_ = colour.format;
@@ -511,8 +584,10 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     tick(context);
     if (!(flags & D3D11_CLEAR_DEPTH) || !dsv)
         return;
+    const Target cleared = describe(dsv, true);
+    copies_.written(cleared.resource);
     const int before = tracker_.eye();
-    if (!tracker_.depth_clear(describe(dsv, true)))
+    if (!tracker_.depth_clear(cleared))
         return;
     if (before == 0 && tracker_.eye() == 1)
         eye0_final_done(context);
@@ -521,7 +596,46 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         selfCheckPending_ = false;
         for (uint64_t at : kSelfCheckAt)
             selfCheckPending_ = selfCheckPending_ || sceneFramesTotal_ + 1 == at;
+        midDone_ = postDone_ = false;
         cameraWanted_ = cameraReads_.size() < 8 && (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
+    }
+}
+
+void W0::on_clear_target(void* c, void* rtv) {
+    tick(static_cast<ID3D11DeviceContext*>(c));
+    if (copies_.empty() || !rtv)
+        return;
+    ID3D11Resource* resource = nullptr;
+    static_cast<ID3D11View*>(rtv)->GetResource(&resource);
+    copies_.written(resource);
+    release(resource);
+}
+
+// Targets bound (while copies exist): every multisampled one is about to be written, so a copy of it is stale (a
+// read-only depth isn't written). Conservative: a bind that draws nothing only costs a copy made again.
+void W0::note_writes(uint32_t count, void* const* rtvs, void* dsv) {
+    for (uint32_t i = 0; rtvs && i < count && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        auto* rtv = static_cast<ID3D11RenderTargetView*>(rtvs[i]);
+        if (!rtv)
+            continue;
+        D3D11_RENDER_TARGET_VIEW_DESC d = {};
+        rtv->GetDesc(&d);
+        if (d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2DMS && d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY)
+            continue;
+        ID3D11Resource* resource = nullptr;
+        rtv->GetResource(&resource);
+        copies_.written(resource);
+        release(resource);
+    }
+    if (auto* view = static_cast<ID3D11DepthStencilView*>(dsv)) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC d = {};
+        view->GetDesc(&d);
+        if (!(d.Flags & D3D11_DSV_READ_ONLY_DEPTH)) {
+            ID3D11Resource* resource = nullptr;
+            view->GetResource(&resource);
+            copies_.written(resource);
+            release(resource);
+        }
     }
 }
 
@@ -568,14 +682,20 @@ void W0::on_draw(void* c) {
         context->VSGetShader(&vs, nullptr, nullptr);
         ID3D11PixelShader* ps = nullptr;
         context->PSGetShader(&ps, nullptr, nullptr);
-        const bool vsTwin = vs && vs_twinned(vs);
-        const bool psTwin = ps && ps_info(ps).positionTwin;
+        const VsInfo vsi = vs ? vs_info(vs) : VsInfo();
+        const PsInfo psi = ps ? ps_info(ps) : PsInfo();
+        const bool vsTwin = vsi.twin, psTwin = psi.positionTwin;
+        const bool vsUnseen = vs && marksSeen_ && !vsi.seen, psUnseen = ps && marksSeen_ && !psi.seen;
         ++counts_.sceneDraws;
         ++sinceSummary_.sceneDraws;
         counts_.sceneDrawsVsTwin += vsTwin ? 1 : 0;
         sinceSummary_.sceneDrawsVsTwin += vsTwin ? 1 : 0;
         counts_.sceneDrawsPsTwin += psTwin ? 1 : 0;
         sinceSummary_.sceneDrawsPsTwin += psTwin ? 1 : 0;
+        counts_.sceneDrawsVsUnseen += vsUnseen ? 1 : 0;
+        sinceSummary_.sceneDrawsVsUnseen += vsUnseen ? 1 : 0;
+        counts_.sceneDrawsPsUnseen += psUnseen ? 1 : 0;
+        sinceSummary_.sceneDrawsPsUnseen += psUnseen ? 1 : 0;
         release(vs);
         release(ps);
     }
@@ -586,19 +706,28 @@ void W0::on_draw(void* c) {
     sinceSummary_.checkMs += ms;
 }
 
-void W0::on_draw_after(void* c) {
+void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    if (!swapped_)
+    if (check_ == Check::None && !swapped_ && unseenSwaps_.empty())
         return;
-    if (selfCheckPending_ && tracker_.eye() == 0)
-        self_check(context);
-    restore(context);
+    if (check_ != Check::None)
+        self_check(context);  // the pass's output as the draw left it
+    if (swapped_)
+        restore(context);
+    if (!unseenSwaps_.empty())
+        restore_unseen(context);
+    if (check_ == Check::Mid && checkChanged_)
+        negative_control(context, entry, count, start);  // the game's own state again: the draw as it was
+    release(checkSrv_);
+    check_ = Check::None;
 }
 
 const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
     if (const auto it = psInfo_.find(ps); it != psInfo_.end())
         return it->second;
     PsInfo info;
+    UINT seen = 0, seenSize = sizeof(seen);
+    info.seen = SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewShaderSeen, &seenSize, &seen)) && seen == 1;
     UINT size = sizeof(info.registers);
     info.marked = SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewMsDimsRegisters, &size, info.registers)) &&
                   size == sizeof(info.registers);
@@ -620,9 +749,9 @@ const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
     return psInfo_.emplace(ps, info).first->second;
 }
 
-bool W0::vs_twinned(ID3D11VertexShader* vs) {
+const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
     if (const auto it = vsInfo_.find(vs); it != vsInfo_.end())
-        return it->second.twin;
+        return it->second;
     const int32_t backend = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_backend) + sizeof(void*) &&
                                     host_->multi_view_shaders_backend
                                 ? host_->multi_view_shaders_backend()
@@ -636,14 +765,18 @@ bool W0::vs_twinned(ID3D11VertexShader* vs) {
         t;
     if (t)
         t->Release();
+    UINT seen = 0, seenSize = sizeof(seen);
+    VsInfo info;
+    info.twin = twin;
+    info.seen = SUCCEEDED(vs->GetPrivateData(sqvfr::kMultiViewShaderSeen, &seenSize, &seen)) && seen == 1;
     if (vsInfo_.size() >= kCacheMax)
         vsInfo_.clear();
-    vsInfo_[vs] = {twin};
-    return twin;
+    return vsInfo_[vs] = info;
 }
 
 // The draw about to go on: a pixel shader that asks a widened multisampled texture its size draws with its MS-dims
-// twin, the asked size in its row; put back in on_draw_after.
+// twin, the asked size in its row; put back in on_draw_after. A pixel shader the service never saw made (no seen mark,
+// with a core that marks them) reads asked-size copies of the widened multisampled textures it reads (unseen_reader).
 void W0::dims_check(ID3D11DeviceContext* context) {
     ID3D11PixelShader* ps = nullptr;
     ID3D11ClassInstance* instances[16] = {};
@@ -655,6 +788,13 @@ void W0::dims_check(ID3D11DeviceContext* context) {
         return;
     }
     const PsInfo& info = ps_info(ps);
+    if (marksSeen_ && !info.seen) {
+        unseen_reader(context, ps);
+        release(ps);
+        for (UINT i = 0; i < n && i < 16; ++i)
+            release(instances[i]);
+        return;
+    }
     if (!info.marked) {
         release(ps);
         for (UINT i = 0; i < n && i < 16; ++i)
@@ -755,6 +895,163 @@ void W0::dims_check(ID3D11DeviceContext* context) {
                                                                                                          : "other-size");
     if (sinceSummary_.dimsPasses.find(where) == std::string::npos && sinceSummary_.dimsPasses.size() < 400)
         sinceSummary_.dimsPasses += (sinceSummary_.dimsPasses.empty() ? "" : "; ") + where;
+    check_before(nullptr);
+}
+
+std::string W0::pass_kind() const {
+    const int e = tracker_.eye();
+    if (e < 0)
+        return "no eye";
+    if (tracker_.phase() == Phase::Post)
+        return printf_string("eye %d post", e);
+    return printf_string(boundKind_ == BindKind::Scene ? "eye %d scene" : "eye %d side pass", e);
+}
+
+// A draw whose pixel shader the service never saw made: each widened multisampled texture it has bound is swapped for its
+// asked-size copy (made or refreshed now, the game's state restored; ac_unseen_copy), the game's view put back in
+// on_draw_after. The shader's bytecode isn't known, so every widened multisampled view bound counts as read.
+void W0::unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
+    constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView* srvs[kSlots] = {};
+    context->PSGetShaderResources(0, kSlots, srvs);
+    ID3D11ShaderResourceView* midDepth = nullptr;
+    bool any = false;
+    const bool timed = counts_.sceneFrames < kSampledFrames || current_ % kSummaryEvery == kSummaryEvery - 2;
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+        ID3D11ShaderResourceView* srv = srvs[slot];
+        if (!srv)
+            continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        srv->GetDesc(&sd);
+        if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMS && sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY)
+            continue;
+        ID3D11Resource* res = nullptr;
+        srv->GetResource(&res);
+        const Widened w = widened_of(res);
+        bool depth = false;
+        if (w.widened) {
+            ID3D11Texture2D* t = nullptr;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t) {
+                D3D11_TEXTURE2D_DESC d = {};
+                t->GetDesc(&d);
+                depth = (d.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+                t->Release();
+            }
+        }
+        release(res);
+        if (!w.widened)
+            continue;
+        any = true;
+        if (std::find(unseenShaders_.begin(), unseenShaders_.end(), ps) == unseenShaders_.end() &&
+            unseenShaders_.size() < 256) {
+            unseenShaders_.push_back(ps);
+            const std::string kind = printf_string("%s reads the %s %s", pass_kind().c_str(), depth ? "depth" : "colour",
+                                                   format_name(sd.Format).c_str());
+            if (unseenKinds_.find(kind) == std::string::npos && unseenKinds_.size() < 400)
+                unseenKinds_ += (unseenKinds_.empty() ? "" : "; ") + kind;
+        }
+        const bool said = std::any_of(unseenSaid_.begin(), unseenSaid_.end(),
+                                      [&](const UnseenReader& r) { return r.ps == ps && r.slot == slot; });
+        if (!said && unseenSaid_.size() < kSaidMax) {
+            unseenSaid_.push_back({ps, slot});
+            log(printf_string("session %u: unseen reader: pixel shader %p (no seen mark: made before the multi-view "
+                              "service saw the device, so no twin) reads a widened multisampled %s, view %s x%u (asked "
+                              "%ux%u, made %ux%u), at t%u in %s, drawing into %s x%u %ux%u: %s",
+                              sessions_, static_cast<const void*>(ps), depth ? "depth" : "colour",
+                              format_name(sd.Format).c_str(), w.samples, w.askedW, w.askedH, w.w, w.h, slot,
+                              pass_kind().c_str(), boundRtv_ ? format_name(boundFormat_).c_str() : "no colour",
+                              boundSamples_, boundW_, boundH_,
+                              settings_.unseenCopy ? "its asked-size copy bound for its draws"
+                                                   : "left as it is (ac_unseen_copy 0)"));
+        }
+        if (depth && !midDepth) {
+            midDepth = srv;
+            midDepth->AddRef();
+        }
+        if (!settings_.unseenCopy) {
+            ++counts_.notCopied;
+            ++sinceSummary_.notCopied;
+            continue;
+        }
+        if (timed)
+            copies_.time_next();
+        LARGE_INTEGER t0;
+        QueryPerformanceCounter(&t0);
+        AskedCopies::Outcome outcome = AskedCopies::Outcome::Skipped;
+        std::string why;
+        ID3D11ShaderResourceView* copy = copies_.get(context, srv, w.askedW, w.askedH, outcome, why);
+        const double ms = ms_since(t0);
+        counts_.copyIssueMs += ms;
+        sinceSummary_.copyIssueMs += ms;
+        if (!copy) {
+            ++counts_.copiesSkipped;
+            ++sinceSummary_.copiesSkipped;
+            if (std::find(skippedSaid_.begin(), skippedSaid_.end(), why) == skippedSaid_.end() &&
+                skippedSaid_.size() < kSaidMax) {
+                skippedSaid_.push_back(why);
+                log(printf_string("session %u: an unseen reader's widened view at t%u NOT copied (%s): the draw reads it "
+                                  "as it is",
+                                  sessions_, slot, why.c_str()));
+            }
+            continue;
+        }
+        if (outcome == AskedCopies::Outcome::Copied) {
+            ++counts_.copies;
+            ++sinceSummary_.copies;
+        } else {
+            ++counts_.copiesReused;
+            ++sinceSummary_.copiesReused;
+        }
+        context->PSSetShaderResources(slot, 1, &copy);
+        unseenSwaps_.push_back({slot, srv, copy});  // the game's view's reference kept until it goes back
+        srvs[slot] = nullptr;
+    }
+    for (ID3D11ShaderResourceView*& srv : srvs)
+        release(srv);
+    if (any) {
+        ++counts_.unseenDraws;
+        ++sinceSummary_.unseenDraws;
+    }
+    check_before(midDepth);
+    release(midDepth);
+}
+
+void W0::restore_unseen(ID3D11DeviceContext* context) {
+    for (UnseenSwap& s : unseenSwaps_) {
+        context->PSSetShaderResources(s.slot, 1, &s.game);
+        release(s.game);
+        release(s.copy);
+    }
+    unseenSwaps_.clear();
+}
+
+// Whether the draw about to go on is one a self-check frame compares (eye 0's): the mid-scene depth copy (the first
+// eye-size R32F side pass in its scene part reading the widened multisampled depth, `midDepth` from the unseen path or
+// the twin's), or the post's (the first eye-size R32F post pass drawn by an MS-dims twin).
+void W0::check_before(ID3D11ShaderResourceView* midDepth) {
+    check_ = Check::None;
+    checkChanged_ = false;
+    if (!selfCheckPending_ || tracker_.eye() != 0)
+        return;
+    if (!boundRtv_ || boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != tracker_.width() ||
+        boundH_ != tracker_.height())
+        return;
+    if (tracker_.phase() == Phase::Scene && boundKind_ != BindKind::Scene && !midDone_) {
+        ID3D11ShaderResourceView* d = midDepth ? midDepth : swapped_ ? swapDepthSrv_ : nullptr;
+        if (!d)
+            return;
+        midDone_ = true;
+        check_ = Check::Mid;
+        checkSrv_ = d;
+        checkSrv_->AddRef();
+        checkChanged_ = swapped_ || !unseenSwaps_.empty();
+    } else if (tracker_.phase() == Phase::Post && swapped_ && swapDepthSrv_ && !postDone_) {
+        postDone_ = true;
+        check_ = Check::Post;
+        checkSrv_ = swapDepthSrv_;
+        checkSrv_->AddRef();
+        checkChanged_ = true;
+    }
 }
 
 void W0::restore(ID3D11DeviceContext* context) {
@@ -792,13 +1089,14 @@ void W0::on_viewports(void* c, uint32_t count, const void* in) {
 
 void W0::on_resolve(void* c, void* dst, void* src) {
     tick(static_cast<ID3D11DeviceContext*>(c));
+    copies_.written(dst);
     if (widened_of(dst).widened || widened_of(src).widened) {
         ++counts_.resolvesWidened;
         ++sinceSummary_.resolvesWidened;
     }
 }
 
-// ---- The self-check: the game's depth copy against the multisampled depth's eye part ----
+// ---- The self-checks: the game's depth copies against the multisampled depth's eye part ----
 
 bool W0::make_check_tools() {
     if (checkTried_)
@@ -820,20 +1118,14 @@ bool W0::make_check_tools() {
     return ok;
 }
 
-// Right after the swapped draw in eye 0 (the game's depth copy, drawn by the twin): A = the widened multisampled depth's
-// sample 0 over 0,0 WxH, B = the game's eye-size copy (the target just drawn), each as grey into an RGBA16F of the mod's
-// own (recorded on a deferred context, executed restoring the immediate context's state), then compared.
-void W0::self_check(ID3D11DeviceContext* context) {
-    selfCheckPending_ = false;
+// A = the widened multisampled depth `msDepth`'s sample 0 over 0,0 WxH, B = the eye-size R32F `flat` (the pass's output),
+// each as grey into an RGBA16F of the mod's own (recorded on a deferred context, executed restoring the immediate
+// context's state), then compared under `tag`. True when queued.
+bool W0::compare_copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* msDepth, ID3D11Resource* flat,
+                      const char* tag) {
     const uint32_t W = tracker_.width(), H = tracker_.height();
-    if (!boundRtv_ || !swapDepthSrv_ || boundFormat_ != DXGI_FORMAT_R32_FLOAT || boundSamples_ > 1 || boundW_ != W ||
-        boundH_ != H || !make_check_tools()) {
-        log(printf_string("self-check (scene frame %llu): the swapped draw wasn't the eye-size R32_FLOAT depth copy (%s x%u "
-                          "%ux%u): not compared",
-                          static_cast<unsigned long long>(sceneFramesTotal_ + 1), format_name(boundFormat_).c_str(),
-                          boundSamples_, boundW_, boundH_));
-        return;
-    }
+    if (!msDepth || !flat || !make_check_tools())
+        return false;
     if (!checkA_) {
         D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
@@ -841,20 +1133,21 @@ void W0::self_check(ID3D11DeviceContext* context) {
             FAILED(device_->CreateRenderTargetView(checkA_, nullptr, &checkArtv_)) ||
             FAILED(device_->CreateRenderTargetView(checkB_, nullptr, &checkBrtv_))) {
             log("self-check: its textures couldn't be made");
-            return;
+            release(checkArtv_);
+            release(checkBrtv_);
+            release(checkA_);
+            release(checkB_);
+            return false;
         }
     }
-    ID3D11Resource* copy = nullptr;
-    static_cast<ID3D11View*>(boundRtv_)->GetResource(&copy);
-    ID3D11ShaderResourceView* copySrv = nullptr;
+    ID3D11ShaderResourceView* flatSrv = nullptr;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
     sd.Format = DXGI_FORMAT_R32_FLOAT;
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
-    if (!copy || FAILED(device_->CreateShaderResourceView(copy, &sd, &copySrv))) {
-        log("self-check: the game's depth copy can't be read by a shader (no shader-resource bind?): not compared");
-        release(copy);
-        return;
+    if (FAILED(device_->CreateShaderResourceView(flat, &sd, &flatSrv))) {
+        log("self-check: the pass's copy can't be read by a shader (no shader-resource bind?): not compared");
+        return false;
     }
     const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
     deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -862,39 +1155,122 @@ void W0::self_check(ID3D11DeviceContext* context) {
     deferred_->RSSetViewports(1, &vp);
     deferred_->OMSetRenderTargets(1, &checkArtv_, nullptr);
     deferred_->PSSetShader(checkMs_, nullptr, 0);
-    deferred_->PSSetShaderResources(0, 1, &swapDepthSrv_);
+    deferred_->PSSetShaderResources(0, 1, &msDepth);
     deferred_->Draw(3, 0);
     deferred_->OMSetRenderTargets(1, &checkBrtv_, nullptr);
     deferred_->PSSetShader(checkFlat_, nullptr, 0);
-    deferred_->PSSetShaderResources(0, 1, &copySrv);
+    deferred_->PSSetShaderResources(0, 1, &flatSrv);
     deferred_->Draw(3, 0);
     ID3D11CommandList* list = nullptr;
+    bool queued = false;
     if (SUCCEEDED(deferred_->FinishCommandList(FALSE, &list)) && list) {
         context->ExecuteCommandList(list, TRUE);  // the game's state as it was
         list->Release();
         const int32_t rect[4] = {0, 0, static_cast<int32_t>(W), static_cast<int32_t>(H)};
-        const bool queued = sqvfr::compare_regions(host_, context, checkA_, rect, checkB_, rect, kCheckTag);
-        ++selfChecks_;
-        log(printf_string("self-check %u (scene frame %llu): the game's depth copy (t%u read by the twin, eye 0) against "
-                          "the multisampled depth's sample 0 at 0,0 %ux%u, both raw depth: compare %s (its \"compare %s\" "
-                          "line follows; expected: brightness and cell median 1.0000)",
-                          selfChecks_, static_cast<unsigned long long>(sceneFramesTotal_ + 1), swapRegister_, W, H,
-                          queued ? "queued" : "NOT queued", kCheckTag));
+        queued = sqvfr::compare_regions(host_, context, checkA_, rect, checkB_, rect, tag);
     }
-    release(copySrv);
+    release(flatSrv);
+    return queued;
+}
+
+// Right after the checked draw in eye 0 (check_before): its output against the multisampled depth's eye part.
+void W0::self_check(ID3D11DeviceContext* context) {
+    ID3D11Resource* copy = nullptr;
+    if (boundRtv_)
+        static_cast<ID3D11View*>(boundRtv_)->GetResource(&copy);
+    const bool mid = check_ == Check::Mid;
+    const bool queued = copy && compare_copy(context, checkSrv_, copy, mid ? kMidTag : kPostTag);
     release(copy);
+    ++selfChecks_;
+    const char* how = !mid                     ? "drawn by its MS-dims twin"
+                      : swapped_               ? "drawn by its MS-dims twin"
+                      : !unseenSwaps_.empty()  ? "its shader never seen made, reading W0's asked-size copy"
+                      : settings_.unseenCopy   ? "its shader never seen made, reading the widened depth as it is (NOT "
+                                                 "copied)"
+                                               : "its shader never seen made, reading the widened depth as it is "
+                                                 "(ac_unseen_copy 0)";
+    log(printf_string("self-check %u (scene frame %llu): the %s (eye 0, %s) against the multisampled depth's sample 0 at "
+                      "0,0 %ux%u, both raw depth: compare %s (its \"compare %s\" line follows; expected: brightness and "
+                      "cell median 1.0000)",
+                      selfChecks_, static_cast<unsigned long long>(sceneFramesTotal_ + 1),
+                      mid ? "mid-scene depth copy (the side pass the soft particles read)" : "post's depth copy", how,
+                      tracker_.width(), tracker_.height(), queued ? "queued" : "NOT queued", mid ? kMidTag : kPostTag));
+}
+
+// The negative control, right after the mid-scene check's draw and its restore: the same draw (a plain Draw: its count
+// and start known) again, the game's own state as it bound it (its shader, the widened depth) but into a texture of the
+// mod's own, then compared like the check: it must FAIL (the depth read squeezed), or the check can't tell. The game's
+// targets are put back at once; a pass with UAVs bound isn't drawn again.
+void W0::negative_control(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t start) {
+    const auto frame = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
+    if (entry != SQVFR_D3D11_DRAW) {
+        log(printf_string("self-check %u negative control (scene frame %llu): the mid-scene draw isn't a plain Draw "
+                          "(entry %d): not drawn again",
+                          selfChecks_, frame, entry));
+        return;
+    }
+    const uint32_t W = tracker_.width(), H = tracker_.height();
+    if (!scratch_) {
+        D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &scratch_)) ||
+            FAILED(device_->CreateRenderTargetView(scratch_, nullptr, &scratchRtv_))) {
+            release(scratchRtv_);
+            release(scratch_);
+            log("self-check negative control: its texture couldn't be made");
+            return;
+        }
+    }
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+    ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+    context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
+    bool hasUav = false;
+    for (ID3D11UnorderedAccessView*& u : uavs) {
+        hasUav = hasUav || u;
+        release(u);
+    }
+    if (!hasUav) {
+        context->OMSetRenderTargets(1, &scratchRtv_, nullptr);
+        context->Draw(count, start);
+        context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);  // the game's, as they were
+    }
+    for (ID3D11RenderTargetView*& r : rtvs)
+        release(r);
+    release(dsv);
+    if (hasUav) {
+        log(printf_string("self-check %u negative control (scene frame %llu): the pass has UAVs bound: not drawn again",
+                          selfChecks_, frame));
+        return;
+    }
+    const bool queued = compare_copy(context, checkSrv_, scratch_, kNegativeTag);
+    log(printf_string("self-check %u negative control (scene frame %llu): the mid-scene draw again into a texture of W0's "
+                      "own, the game's shader reading the widened depth as the game bound it: compare %s (its \"compare "
+                      "%s\" line follows; expected to FAIL: the depth read squeezed)",
+                      selfChecks_, frame, queued ? "queued" : "NOT queued", kNegativeTag));
 }
 
 void W0::collect_results(ID3D11DeviceContext* context) {
-    SqvfrCompareResult r;
-    while (sqvfr::compare_result(host_, context, kCheckTag, r)) {
-        const bool pass = r.brightness > 0.999 && r.brightness < 1.001 && r.cellMedian > 0.999 && r.cellMedian < 1.001;
-        log(printf_string("self-check result: the depth copy B / the MSAA depth's eye part A: brightness %.5f, cell median "
-                          "%.5f, differing %.2f%% of the cells, best alignment %d,%d -> %s",
-                          r.brightness, r.cellMedian, r.differingPct, r.dx, r.dy,
-                          pass && r.dx == 0 && r.dy == 0 ? "PASS (the copy is the eye's own depth)"
-                                                         : "CHECK (the copy isn't the eye's depth at its scale)"));
-    }
+    const auto take = [&](const char* tag, const char* what, int& outcome, bool negative) {
+        SqvfrCompareResult r;
+        while (sqvfr::compare_result(host_, context, tag, r)) {
+            const bool same = r.brightness > 0.999 && r.brightness < 1.001 && r.cellMedian > 0.999 &&
+                              r.cellMedian < 1.001 && r.dx == 0 && r.dy == 0;
+            outcome = negative ? (same ? 2 : 1) : (same ? 1 : 2);
+            log(printf_string("self-check result (%s): B / A (the MSAA depth's eye part): brightness %.5f, cell median "
+                              "%.5f, differing %.2f%% of the cells, best alignment %d,%d -> %s",
+                              what, r.brightness, r.cellMedian, r.differingPct, r.dx, r.dy,
+                              negative ? (same ? "SAME (the check can't tell a squeezed copy in this picture)"
+                                               : "FAIL as it must (read as the game bound it, the depth comes out "
+                                                 "squeezed: the check tells)")
+                                       : (same ? "PASS (the copy is the eye's own depth)"
+                                               : "FAIL (the copy isn't the eye's depth at its scale)")));
+        }
+    };
+    take(kPostTag, "post depth copy", postResult_, false);
+    take(kMidTag, "mid-scene depth copy", midResult_, false);
+    take(kNegativeTag, "mid-scene negative control", negResult_, true);
 }
 
 // ---- Eye 0's final, saved (ac_save) ----

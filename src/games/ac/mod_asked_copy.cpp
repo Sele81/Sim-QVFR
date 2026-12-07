@@ -1,0 +1,378 @@
+// Assetto Corsa's mod: asked-size copies of widened multisampled textures (mod_asked_copy.h). Direct3D 11 only: every call
+// here goes straight to D3D11 (made inside the core's observers, or by a test).
+#include "mod_asked_copy.h"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace acmod {
+
+namespace {
+
+// The mod's stamp on a source texture (8 bytes): which texture a copy was made of, without a reference on it.
+constexpr GUID kCopyStamp = {0x6e3b9a14, 0x2d7c, 0x4f58, {0xa1, 0x09, 0x3c, 0xe4, 0x7b, 0x52, 0x91, 0xd6}};
+constexpr size_t kMaxCopies = 16;
+constexpr size_t kMaxTimings = 4;
+
+template <class T> void let_go(T*& p) {
+    if (p)
+        p->Release();
+    p = nullptr;
+}
+
+// A full-screen triangle; the game's view's sample loaded at the pixel, at sample frequency, as colour or as depth.
+constexpr char kShaders[] = R"(
+float4 VS(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+}
+Texture2DMS<float4> source : register(t0);
+float4 Colour(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Target { return source.Load(int2(p.xy), s); }
+float Depth(float4 p : SV_Position, uint s : SV_SampleIndex) : SV_Depth { return source.Load(int2(p.xy), s).x; }
+)";
+
+bool compile(const char* entry, const char* profile, ID3DBlob** out) {
+    ID3DBlob* errors = nullptr;
+    const HRESULT hr = D3DCompile(kShaders, sizeof(kShaders) - 1, "ac_asked_copy", nullptr, nullptr, entry, profile, 0, 0,
+                                  out, &errors);
+    let_go(errors);
+    return SUCCEEDED(hr) && *out;
+}
+
+bool integer_view(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_UINT:
+        case DXGI_FORMAT_R32G32B32_SINT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+        case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R8G8_UINT:
+        case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_UINT:
+        case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_X24_TYPELESS_G8_UINT: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+            return true;
+        default: return false;
+    }
+}
+
+// A depth-stencil texture's depth-stencil view format, from its (typeless or typed) format and the game's view of it:
+// UNKNOWN when the view reads the stencil plane, or the pair isn't one D3D11 has.
+DXGI_FORMAT depth_view_format(DXGI_FORMAT texture, DXGI_FORMAT view) {
+    switch (texture) {
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT: return view == DXGI_FORMAT_R32_FLOAT ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return view == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return view == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM: return view == DXGI_FORMAT_R16_UNORM ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_UNKNOWN;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+double ms_since(const LARGE_INTEGER& from) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return static_cast<double>(now.QuadPart - from.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+}  // namespace
+
+void AskedCopies::set_device(ID3D11Device* device) {
+    if (device == device_)
+        return;
+    release();
+    device_ = device;
+}
+
+bool AskedCopies::tools(std::string& why) {
+    if (toolsTried_) {
+        why = toolsWhy_;
+        return toolsOk_;
+    }
+    toolsTried_ = true;
+    ID3DBlob *vs = nullptr, *colour = nullptr, *depth = nullptr;
+    D3D11_DEPTH_STENCIL_DESC dd = {};
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    toolsOk_ = device_ && compile("VS", "vs_4_1", &vs) && compile("Colour", "ps_4_1", &colour) &&
+               compile("Depth", "ps_4_1", &depth) &&
+               SUCCEEDED(device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) &&
+               SUCCEEDED(device_->CreatePixelShader(colour->GetBufferPointer(), colour->GetBufferSize(), nullptr,
+                                                    &colourPs_)) &&
+               SUCCEEDED(device_->CreatePixelShader(depth->GetBufferPointer(), depth->GetBufferSize(), nullptr,
+                                                    &depthPs_)) &&
+               SUCCEEDED(device_->CreateDepthStencilState(&dd, &depthAlways_)) &&
+               SUCCEEDED(device_->CreateDeferredContext(0, &deferred_));
+    let_go(vs);
+    let_go(colour);
+    let_go(depth);
+    if (!toolsOk_)
+        toolsWhy_ = "the copy's shaders, state or deferred context couldn't be made";
+    why = toolsWhy_;
+    return toolsOk_;
+}
+
+void AskedCopies::free(Copy& c) {
+    let_go(c.srv);
+    let_go(c.rtv);
+    let_go(c.dsv);
+    let_go(c.texture);
+}
+
+bool AskedCopies::make(Copy& c, ID3D11Resource* source, ID3D11ShaderResourceView* gameSrv, uint32_t askedW,
+                       uint32_t askedH, std::string& why) {
+    ID3D11Texture2D* texture = nullptr;
+    if (FAILED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture))) || !texture) {
+        why = "not a 2D texture";
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td = {};
+    texture->GetDesc(&td);  // its format, samples and binds as made (the size: the asked one, given)
+    texture->Release();
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    gameSrv->GetDesc(&sd);
+    const bool depth = (td.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+    DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+    if (depth) {
+        dsvFormat = depth_view_format(td.Format, sd.Format);
+        if (dsvFormat == DXGI_FORMAT_UNKNOWN) {
+            char line[96];
+            std::snprintf(line, sizeof(line), "a depth texture (format %u) read through view format %u (its stencil "
+                                              "plane, or a pair not copied)",
+                          static_cast<unsigned>(td.Format), static_cast<unsigned>(sd.Format));
+            why = line;
+            return false;
+        }
+    }
+    D3D11_TEXTURE2D_DESC cd = {};
+    cd.Width = askedW;
+    cd.Height = askedH;
+    cd.MipLevels = 1;
+    cd.ArraySize = 1;
+    cd.Format = td.Format;
+    cd.SampleDesc = td.SampleDesc;
+    cd.Usage = D3D11_USAGE_DEFAULT;
+    cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET);
+    if (FAILED(device_->CreateTexture2D(&cd, nullptr, &c.texture)) ||
+        FAILED(device_->CreateShaderResourceView(c.texture, &sd, &c.srv))) {
+        free(c);
+        why = "D3D11 refused the copy's texture or its view";
+        return false;
+    }
+    if (depth) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+        dd.Format = dsvFormat;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        if (FAILED(device_->CreateDepthStencilView(c.texture, &dd, &c.dsv))) {
+            free(c);
+            why = "D3D11 refused the copy's depth-stencil view";
+            return false;
+        }
+    } else {
+        D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+        rd.Format = sd.Format;
+        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+        if (FAILED(device_->CreateRenderTargetView(c.texture, &rd, &c.rtv))) {
+            free(c);
+            why = "D3D11 refused the copy's render target view (the view format can't be drawn into)";
+            return false;
+        }
+    }
+    c.width = askedW;
+    c.height = askedH;
+    c.samples = td.SampleDesc.Count;
+    c.depth = depth;
+    c.viewFormat = sd.Format;
+    c.dirty = true;
+    return true;
+}
+
+bool AskedCopies::draw(ID3D11DeviceContext* context, Copy& c, ID3D11ShaderResourceView* gameSrv) {
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(c.width), static_cast<float>(c.height), 0, 1};
+    deferred_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_->VSSetShader(vs_, nullptr, 0);
+    deferred_->PSSetShader(c.depth ? depthPs_ : colourPs_, nullptr, 0);
+    deferred_->PSSetShaderResources(0, 1, &gameSrv);
+    deferred_->RSSetViewports(1, &vp);
+    if (c.depth) {
+        deferred_->OMSetRenderTargets(0, nullptr, c.dsv);
+        deferred_->OMSetDepthStencilState(depthAlways_, 0);
+    } else {
+        deferred_->OMSetRenderTargets(1, &c.rtv, nullptr);
+    }
+    deferred_->Draw(3, 0);
+    ID3D11CommandList* list = nullptr;
+    if (FAILED(deferred_->FinishCommandList(FALSE, &list)) || !list)
+        return false;
+    Timing t;
+    if (timeNext_ && timings_.size() < kMaxTimings) {
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC qt = {D3D11_QUERY_TIMESTAMP, 0};
+        if (FAILED(device_->CreateQuery(&qd, &t.disjoint)) || FAILED(device_->CreateQuery(&qt, &t.begin)) ||
+            FAILED(device_->CreateQuery(&qt, &t.end))) {
+            let_go(t.disjoint);
+            let_go(t.begin);
+            let_go(t.end);
+        }
+    }
+    timeNext_ = false;
+    if (t.disjoint) {
+        context->Begin(t.disjoint);
+        context->End(t.begin);
+    }
+    context->ExecuteCommandList(list, TRUE);  // the game's state as it was
+    list->Release();
+    if (t.disjoint) {
+        context->End(t.end);
+        context->End(t.disjoint);
+        t.depth = c.depth;
+        timings_.push_back(t);
+    }
+    return true;
+}
+
+ID3D11ShaderResourceView* AskedCopies::get(ID3D11DeviceContext* context, ID3D11ShaderResourceView* gameSrv,
+                                           uint32_t askedW, uint32_t askedH, Outcome& outcome, std::string& why) {
+    outcome = Outcome::Skipped;
+    why.clear();
+    if (!device_ || !context || !gameSrv || !askedW || !askedH) {
+        why = "nothing to copy";
+        return nullptr;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    gameSrv->GetDesc(&sd);
+    if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DMS) {
+        why = "not a single-layer multisampled view (an array view isn't copied)";
+        return nullptr;
+    }
+    if (integer_view(sd.Format)) {
+        why = "an integer or stencil view (not copied)";
+        return nullptr;
+    }
+    if (!tools(why))
+        return nullptr;
+    ID3D11Resource* source = nullptr;
+    gameSrv->GetResource(&source);
+    if (!source) {
+        why = "a view without a resource";
+        return nullptr;
+    }
+    LARGE_INTEGER start;
+    QueryPerformanceCounter(&start);
+    // The source's stamp: which texture sits at this address now.
+    uint64_t stamp = 0;
+    UINT size = sizeof(stamp);
+    if (FAILED(source->GetPrivateData(kCopyStamp, &size, &stamp)) || size != sizeof(stamp))
+        stamp = 0;
+    auto it = std::find_if(copies_.begin(), copies_.end(), [&](const Copy& c) {
+        return c.source == source && c.viewFormat == static_cast<uint32_t>(sd.Format);
+    });
+    if (it != copies_.end() && (it->stamp != stamp || !stamp || it->width != askedW || it->height != askedH)) {
+        free(*it);  // another texture at the same address (or the asked size changed): made again
+        copies_.erase(it);
+        it = copies_.end();
+    }
+    if (it == copies_.end()) {
+        if (copies_.size() >= kMaxCopies) {
+            free(copies_.front());
+            copies_.erase(copies_.begin());
+        }
+        Copy c;
+        if (!make(c, source, gameSrv, askedW, askedH, why)) {
+            source->Release();
+            return nullptr;
+        }
+        if (!stamp) {
+            stamp = nextStamp_++;
+            source->SetPrivateData(kCopyStamp, sizeof(stamp), &stamp);
+        }
+        c.source = source;
+        c.stamp = stamp;
+        copies_.push_back(c);
+        it = copies_.end() - 1;
+    }
+    source->Release();  // compared only from here
+    if (it->dirty) {
+        if (!draw(context, *it, gameSrv)) {
+            why = "the copy's command list couldn't be made";
+            return nullptr;
+        }
+        it->dirty = false;
+        outcome = Outcome::Copied;
+        issueMs_ = ms_since(start);
+    } else {
+        outcome = Outcome::Reused;
+    }
+    it->srv->AddRef();
+    return it->srv;
+}
+
+void AskedCopies::written(const void* resource) {
+    if (!resource)
+        return;
+    for (Copy& c : copies_)
+        if (c.source == resource)
+            c.dirty = true;
+}
+
+void AskedCopies::all_written() {
+    for (Copy& c : copies_)
+        c.dirty = true;
+}
+
+bool AskedCopies::tracks(const void* resource) const {
+    return resource && std::any_of(copies_.begin(), copies_.end(), [&](const Copy& c) { return c.source == resource; });
+}
+
+void AskedCopies::poll(ID3D11DeviceContext* context) {
+    for (auto it = timings_.begin(); it != timings_.end();) {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d = {};
+        if (context->GetData(it->disjoint, &d, sizeof(d), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            ++it;
+            continue;
+        }
+        UINT64 a = 0, b = 0;
+        if (!d.Disjoint && d.Frequency && context->GetData(it->begin, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            context->GetData(it->end, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && b >= a) {
+            gpuMs_ = static_cast<double>(b - a) * 1000.0 / static_cast<double>(d.Frequency);
+            (it->depth ? gpuMsDepth_ : gpuMsColour_) = gpuMs_;
+            ++gpuTimings_;
+        }
+        let_go(it->disjoint);
+        let_go(it->begin);
+        let_go(it->end);
+        it = timings_.erase(it);
+    }
+}
+
+void AskedCopies::release() {
+    for (Copy& c : copies_)
+        free(c);
+    copies_.clear();
+    for (Timing& t : timings_) {
+        let_go(t.disjoint);
+        let_go(t.begin);
+        let_go(t.end);
+    }
+    timings_.clear();
+    let_go(deferred_);
+    let_go(vs_);
+    let_go(colourPs_);
+    let_go(depthPs_);
+    let_go(depthAlways_);
+    toolsTried_ = toolsOk_ = false;
+    toolsWhy_.clear();
+    timeNext_ = false;
+    device_ = nullptr;
+}
+
+}  // namespace acmod
