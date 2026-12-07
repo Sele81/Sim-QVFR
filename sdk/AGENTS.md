@@ -196,7 +196,24 @@ pass and switches them in. What each side does:
   twin. `multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1)` before `multi_view_shaders_install` keeps device
   creation hooked for the process's life: after the first session a device is hooked from its creation when the
   game's own code made it (a module in the game's folder that isn't an OpenXR runtime, API layer or OpenVR shim);
-  the runtime's and other tools' devices are left alone. An older core ignores the option (hooked late, as before).
+  the runtime's and other tools' devices are left alone (a device made from inside D3D11 itself is judged by its
+  caller on the stack). An older core ignores the option (hooked late, as before).
+- **Room in the game's own targets** (appended after ABI 1 froze; nothing happens until you ask). A mod that draws its
+  focus views into the game's multisampled scene targets beside each eye: `sqvfr::texture_widen(host, &rule)` (a sized
+  `SqvfrTextureWidenRule`: at least `minSamples` samples, exactly `width` x `height` or 0, 0 for the size offered at
+  `views_offered`, any of the `bindAny` bind flags, one mip and layer) makes every matching texture the game creates
+  from then on `extraWidth` wider and `extraHeight` taller, on the devices the service hooked (so with
+  `SQVFR_MVS_KEEP_DEVICE_HOOKS` and the service installed; refused otherwise, the log says why). The game draws and
+  reads at the size it asked for (its viewports; `Load` at integer pixels doesn't move); with `reportAskedDesc` the
+  texture's `GetDesc` answers that size too. `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
+  made before the rule, or on a device not hooked, stay as asked: check the targets you see. Null clears the rule.
+- **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
+  multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
+  `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
+  shader carries `sqvfr::kMultiViewMsDimsRegisters` (the texture registers it asks) and its twin
+  `sqvfr::kMultiViewMsDimsTwin`, which answers those sizes from the pixel slot's constant buffer: bind
+  `sqvfr::MultiViewPixelConstants` there (the pixel-position remap's four rows, then one row per texture register,
+  `sqvfr::multi_view_ms_dims`) with the asked size and swap the twin in for that draw.
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
@@ -496,6 +513,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `view_rect_in_image` | Appended after ABI 1 froze. Separate views with room beside each eye (`qvfr_separate_views` with the multi-view layout): where each view sits inside its own eye's image, the eye at the top-left and its focus view beside it, at the launch's or the live sizes (`sqvfr::view_rect_in_image`; false for any other layout, or from an older core). |
 | `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
 | `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
+| `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |
