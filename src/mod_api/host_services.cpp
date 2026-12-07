@@ -338,6 +338,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_TINT_ROWS: simqvfr::mvs::mvr_probe_tint_rows(on != 0); break;
         case SQVFR_MVS_CB_ROWS: simqvfr::mvs::mvr_probe_cb_rows(on != 0); break;
         case SQVFR_MVS_PIXEL_POSITION_TWINS: simqvfr::mvs::mvr_probe_pixel_position_twins(on != 0); break;
+        case SQVFR_MVS_KEEP_DEVICE_HOOKS: simqvfr::mvs::mvr_probe_keep_device_hooks(on != 0); break;
         default: break;
     }
 }
@@ -801,6 +802,21 @@ int32_t host_compare_regions(void* context, void* textureA, const int32_t rectA[
     }
 }
 
+int32_t host_compare_result(void* context, const char* tag, SqvfrCompareResult* out) {
+    try {
+        return compare_result(context, tag, out);
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t host_save_region(void* context, void* texture, const int32_t rect[4], const char* tag) {
+    try {
+        return save_region(context, texture, rect, tag);
+    } catch (...) {
+        return 0;
+    }
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -847,6 +863,8 @@ const SqvfrHost& host_table() {
         h.multi_view_shaders_slots = host_mvs_slots;
         h.view_rect_in_image = host_view_rect_in_image;
         h.compare_regions = host_compare_regions;
+        h.compare_result = host_compare_result;
+        h.save_region = host_save_region;
         return h;
     }();
     return host;

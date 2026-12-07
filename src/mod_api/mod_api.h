@@ -300,6 +300,21 @@ typedef struct SqvfrGpuLoad {
     double busy, game;
 } SqvfrGpuLoad;
 
+/* A compare's numbers (SqvfrHost::compare_result; appended 2026-12-06). B / A ratios as in compare_regions' line; the
+ * luminance measures linear Rec. 709 over each region as compared (A's size). Doubles; booleans none. */
+typedef struct SqvfrCompareResult {
+    uint32_t size;
+    int32_t width, height;        /* the compared size */
+    int32_t dx, dy;               /* the best alignment */
+    double brightness;            /* mean luminance B / A */
+    double cellMedian;            /* median of the 16 x 16 cells' B / A */
+    double differingPct;          /* cells off the brightness ratio by more than `tolerance`, percent */
+    double tolerance;             /* 0.10 */
+    double meanA, meanB;          /* luminance means */
+    double p10A, p50A, p90A;      /* A's luminance percentiles */
+    double p10B, p50B, p90B;      /* B's */
+} SqvfrCompareResult;
+
 /* What NVAPI's multi-view supports on a device (SqvfrHost::nvapi_query). */
 typedef struct SqvfrNvapiSupport {
     uint32_t size;
@@ -317,7 +332,14 @@ enum {
      * pixel shaders): every pixel shader that reads SV_Position carries its pixel-position twin
      * (mod_multi_view.hpp kMultiViewPixelPositionTwin), which reads the remap at the pixel slot
      * (multi_view_shaders_slots; 12 by default). */
-    SQVFR_MVS_PIXEL_POSITION_TWINS = 4
+    SQVFR_MVS_PIXEL_POSITION_TWINS = 4,
+    /* Appended 2026-12-06 (an older core ignores it: the hooks go at the first xrCreateSession as before). Off by
+     * default. On (before multi_view_shaders_install): D3D11's device creation stays hooked past xrCreateSession for
+     * the process's life, for a game that makes the device it renders with after its first OpenXR session (Assetto
+     * Corsa through OpenComposite), so that device's shaders are seen from its creation. Before the first session every
+     * device is hooked as always; after it, only a device made by the game's own code (a module in the game's folder
+     * that is no OpenXR runtime, API layer or OpenVR shim): the runtime's devices are left alone. */
+    SQVFR_MVS_KEEP_DEVICE_HOOKS = 5
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -684,6 +706,27 @@ typedef struct SqvfrHost {
      * sqvfr::compare_regions_poll (mod.hpp) wrap it. */
     int32_t (*compare_regions)(void* context, void* textureA, const int32_t rectA[4], void* textureB,
                                const int32_t rectB[4], const char* tag);
+
+    /* ---- Appended to ABI 1 (2026-12-06): a compare's numbers back, and a region saved to look at ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer false). */
+
+    /* The oldest compare_regions result for `tag` that came back and wasn't taken yet, into `out` (an out struct: its
+     * `size` set by the mod; filled as far as it reaches), and taken: 1; 0 when none (not back yet, never queued, or a
+     * null tag). The service keeps the last 64 results of all tags (older ones dropped). The compare's line also gives,
+     * after the measures above, the luminance mean and 10th/50th/90th percentiles of each region as compared (linear
+     * Rec. 709, B at A's size): an exposure change reads as a clean ratio of those where the cells don't. Call on the
+     * thread that draws with the hooked context `context`, e.g. after the poll. sqvfr::compare_result (mod.hpp) wraps it. */
+    int32_t (*compare_result)(void* context, const char* tag, struct SqvfrCompareResult* out);
+    /* A diagnostic for a developer's switch only, never on by default (the project makes no captures by itself): region
+     * `rect` (x, y, width, height) of `texture` (as compare_regions reads it: multisampled resolved) saved as a PNG in
+     * captures_dir, at most 1024 pixels on its longer side (box-filtered), without stalling the frame: copied now, read
+     * back and written at a later compare_regions poll. 8-bit colour is written as it is (decoded for the filter,
+     * sRGB-encoded again); float colour tonemapped simply: each channel x / (1 + x), then sRGB-encoded. The file is
+     * "<tag>-<n>.png" (the tag's characters other than letters, digits, '-' and '_' as '_'; n counts the process's
+     * saves); one line in the log names it. At most 4 saves wait at once and 64 files are written per process. 1 queued;
+     * 0 not (as compare_regions refuses, or past those bounds: logged). sqvfr::save_region (mod.hpp) wraps it. */
+    int32_t (*save_region)(void* context, void* texture, const int32_t rect[4], const char* tag);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

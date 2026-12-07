@@ -184,6 +184,79 @@ int SIM_QVFR_TEST_MAIN() {
               line_for("sizes").find("B 512x400 of 512x400") != std::string::npos,
           "the line names each region, its texture's size and format");
 
+    // The numbers back (compare_result): the oldest per tag, taken; the luminance percentiles beside the line's measures.
+    {
+        SqvfrCompareResult r;
+        const bool got = sqvfr::compare_result(&host, c, "dimmed", r);
+        std::snprintf(what, sizeof(what),
+                      "compare_result(dimmed): brightness %.4f, cell median %.4f, mean B / A %.4f, p10 %.4f, p50 %.4f, "
+                      "p90 %.4f, size %u",
+                      r.brightness, r.cellMedian, r.meanA > 0 ? r.meanB / r.meanA : 0, r.p10A > 0 ? r.p10B / r.p10A : 0,
+                      r.p50A > 0 ? r.p50B / r.p50A : 0, r.p90A > 0 ? r.p90B / r.p90A : 0, r.size);
+        check(got && r.size == sizeof(SqvfrCompareResult) && r.width == 256 && r.height == 200 &&
+                  close_to(r.brightness, 0.8, 0.002) && close_to(r.meanB / r.meanA, 0.8, 0.002) &&
+                  close_to(r.p10B / r.p10A, 0.8, 0.01) && close_to(r.p50B / r.p50A, 0.8, 0.01) &&
+                  close_to(r.p90B / r.p90A, 0.8, 0.01) && r.p10A < r.p50A && r.p50A < r.p90A &&
+                  close_to(r.tolerance, 0.10, 1e-9),
+              what);
+        check(!sqvfr::compare_result(&host, c, "dimmed", r), "taken: the same tag again gives none");
+        check(!sqvfr::compare_result(&host, c, "never queued", r) && host.compare_result(c, nullptr, &r) == 0,
+              "a tag never compared, or none: nothing");
+        SqvfrCompareResult shorter = {};
+        shorter.size = static_cast<uint32_t>(offsetof(SqvfrCompareResult, tolerance));
+        shorter.differingPct = -1;
+        check(host.compare_result(c, "same8", &shorter) == 1 && shorter.size == offsetof(SqvfrCompareResult, tolerance) &&
+                  close_to(shorter.brightness, 1.0, 1e-4) && shorter.differingPct == 0,
+              "an older mod's shorter struct: filled as far as it reaches");
+        check(line_for("dimmed").find("luminance A mean") != std::string::npos &&
+                  line_for("dimmed").find("B / A mean 0.8") != std::string::npos,
+              "the line gives the luminance mean and percentiles of each region and their ratios");
+        SqvfrHost oldCore = host;
+        oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, compare_result));
+        check(!sqvfr::compare_result(&oldCore, c, "shifted", r) &&
+                  !sqvfr::save_region(&oldCore, c, t.Get(), whole, "old"),
+              "a core without the entries: mod.hpp's helpers say no");
+    }
+
+    // A region saved as a PNG (save_region): 8-bit as it is, float tonemapped; written at a later poll, named in the log.
+    {
+        const size_t logStart = read_text(simqvfr::log_file()).size();  // (the log goes on from earlier runs)
+        const int32_t corner[4] = {0, 0, 128, 100};
+        check(sqvfr::save_region(&host, c, t.Get(), corner, "save test/8bit") &&
+                  sqvfr::save_region(&host, c, ms.Get(), whole, "save-test-float"),
+              "two saves queued (8-bit, 4x MSAA float)");
+        check(!sqvfr::save_region(&host, deferred.Get(), t.Get(), corner, "other"), "another context: not queued");
+        const std::wstring dir = simqvfr::captures_directory();
+        bool written = false;
+        for (int i = 0; i < 50 && !written; ++i) {
+            c->Flush();
+            sqvfr::compare_regions_poll(&host, c);
+            const std::string log = read_text(simqvfr::log_file()).substr(logStart);
+            written = log.find("save save test/8bit: written") != std::string::npos &&
+                      log.find("save save-test-float: written") != std::string::npos;
+            Sleep(5);
+        }
+        check(written, "both written, each named in the log");
+        WIN32_FIND_DATAW f = {};
+        int files = 0;
+        const HANDLE h = FindFirstFileW((dir + L"\\save*test*.png").c_str(), &f);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                ++files;
+                DeleteFileW((dir + L"\\" + f.cFileName).c_str());
+            } while (FindNextFileW(h, &f));
+            FindClose(h);
+        }
+        std::snprintf(what, sizeof(what), "two PNG files in the captures folder (removed again): %d found in %ls", files,
+                      dir.c_str());
+        check(files == 2, what);
+        const std::string log = read_text(simqvfr::log_file()).substr(logStart);
+        check(log.find("save_test_8bit-") != std::string::npos && log.find("(128x100,") != std::string::npos &&
+                  log.find("8-bit as it is") != std::string::npos &&
+                  log.find("float, tonemapped x / (1 + x)") != std::string::npos,
+              "the file's name made safe, the 8-bit at its size, the float tonemapped");
+    }
+
     // The queue's bound: 8 waiting, the 9th refused with a counted line.
     int accepted = 0;
     for (int i = 0; i < 9; ++i)

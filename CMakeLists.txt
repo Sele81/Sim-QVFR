@@ -921,6 +921,14 @@ target_compile_definitions(multi_view_slots_test PRIVATE UNICODE _UNICODE WIN32_
 target_compile_options(multi_view_slots_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(multi_view_slots_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# SQVFR_MVS_KEEP_DEVICE_HOOKS (tests/multi_view_keep_hooks_test.cpp): device creation kept hooked past the first session,
+# the game's later device hooked from its creation, the runtime's left alone (WARP).
+sim_qvfr_test(multi_view_keep_hooks_test tests/multi_view_keep_hooks_test.cpp)
+target_include_directories(multi_view_keep_hooks_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_keep_hooks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_keep_hooks_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_keep_hooks_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # A game's shaders against the twins at a chosen remap slot (tests/multi_view_census_check.cpp): not in the suite (no _test
 # suffix); its arguments are folders of a game's shader bytecode, kept local.
 sim_qvfr_test(multi_view_census_check tests/multi_view_census_check.cpp)
@@ -1693,7 +1701,7 @@ set(SIM_QVFR_GPU_TESTS
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
-  sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_cut_warp_test)
+  sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_cut_warp_test multi_view_keep_hooks_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

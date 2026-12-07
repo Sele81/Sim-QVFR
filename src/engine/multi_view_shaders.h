@@ -81,6 +81,18 @@ void mvr_probe_own_pixel_loads(bool on);
 // A mod (SQVFR_MVS_PIXEL_POSITION_TWINS): pixel shaders that read SV_Position get their pixel-position twin
 // (sqvfr::kMultiViewPixelPositionTwin: dxbc::add_pixel_position_remap at the pixel remap slot) from now on. Off by default.
 void mvr_probe_pixel_position_twins(bool on);
+// A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
+// (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
+// code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and
+// isn't Sim-QVFR's), from its creation. Off by default: the hooks go at the first session as always.
+void mvr_probe_keep_device_hooks(bool on);
+bool mvr_probe_keeps_device_hooks();
+// D3D11 device creation is hooked now.
+bool mvr_probe_device_creation_hooked();
+// The tests: the module taken as a device's creator after the first session (`given` false: the real caller again).
+void mvr_probe_test_creator(bool given, void* module);  // an HMODULE
+// Whether a device made by `module` after the first session is the game's own (why not, in `why`).
+bool mvr_probe_creator_is_game(void* module, std::string* why = nullptr);  // an HMODULE
 // The SCS games: vertex and pixel shaders that read a constant row as a colour get kCb0TintRowsGuid from now on.
 void mvr_probe_tint_rows(bool on);
 // The SCS mirror diagnostic (dev builds): every shader tagged with its id (kShaderIdGuid, DXBC checksum words 0-1)

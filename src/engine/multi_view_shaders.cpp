@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <intrin.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -77,6 +78,7 @@ struct HookedDevice {
     CreateInputLayoutFn layout = nullptr;
     CreateVertexShaderFn vertex = nullptr;
     CreatePixelShaderFn pixel = nullptr;
+    bool late = false;  // hooked at xrCreateSession, not at its creation: the shaders made before not seen
 };
 constexpr int kMaxHookedDevices = 8;
 HookedDevice hookedDevices[kMaxHookedDevices];
@@ -549,6 +551,84 @@ int hookedCount = 0;                  // under hookMutex
 std::mutex hookMutex;
 HookedDevice* sessionHook = nullptr;  // the session's device's, once known (xrCreateSession)
 void* deviceCreation[2] = {};          // D3D11CreateDevice, D3D11CreateDeviceAndSwapChain while hooked
+// SQVFR_MVS_KEEP_DEVICE_HOOKS (a mod's opt-in, off by default): device creation stays hooked past xrCreateSession, and
+// after the first session a device is hooked only when the game's own code made it (creator_is_game).
+std::atomic<bool> keepDeviceHooks{false};
+std::atomic<bool> pastFirstSession{false};
+std::atomic<bool> callerOverride{false};    // the tests: the creating module given (mvr_probe_test_creator)
+std::atomic<HMODULE> callerModule{nullptr};
+std::mutex skippedMutex;
+std::vector<HMODULE> skippedSaid;  // the modules whose devices were left alone, logged once each
+
+std::wstring module_path(HMODULE m) {
+    wchar_t path[MAX_PATH];
+    const DWORD n = m ? GetModuleFileNameW(m, path, MAX_PATH) : 0;
+    return n && n < MAX_PATH ? std::wstring(path, n) : std::wstring();
+}
+
+std::wstring lower(std::wstring s) {
+    for (wchar_t& c : s)
+        c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+// The module that made a device after the first session is the game's own: the exe, or a module in the game's folder
+// (the exe's, or under it) that isn't this one and exporting none of an OpenXR runtime's, an API layer's or an OpenVR shim's (OpenComposite's
+// openvr_api.dll sits in the game's folder) entry points. Anything else (the runtime's compositor, a layer, an overlay,
+// d3d11.dll itself) is left as it is: its device isn't hooked.
+bool creator_is_game(HMODULE m, std::string* why) {
+    const auto say = [&](const char* w) {
+        if (why)
+            *why = w;
+        return false;
+    };
+    if (!m)
+        return say("made from code outside any module");
+    if (m == GetModuleHandleW(nullptr))
+        return true;  // the game's exe itself
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&creator_is_game), &self);
+    if (m == self)
+        return say("Sim-QVFR's own");
+    for (const char* name : {"xrNegotiateLoaderRuntimeInterface", "xrNegotiateLoaderApiLayerInterface", "VR_InitInternal",
+                             "VR_InitInternal2"})
+        if (GetProcAddress(m, name))
+            return say("an OpenXR runtime, API layer or OpenVR shim");
+    const std::wstring exe = lower(module_path(GetModuleHandleW(nullptr)));
+    const std::wstring path = lower(module_path(m));
+    const size_t slash = exe.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || path.size() <= slash + 1 || path.compare(0, slash + 1, exe, 0, slash + 1) != 0)
+        return say("a module outside the game's folder");
+    return true;
+}
+
+// At a device's creation (`returnAddress` its creator's call): hooked before the first session (as always), after it
+// only with the option and when the game's own code made it.
+bool hook_at_creation(void* returnAddress) {
+    if (!pastFirstSession.load(std::memory_order_acquire))
+        return true;
+    if (!keepDeviceHooks.load(std::memory_order_acquire))
+        return false;  // (not reached: the hooks went at the session)
+    HMODULE m = nullptr;
+    if (callerOverride.load(std::memory_order_acquire))
+        m = callerModule.load(std::memory_order_acquire);
+    else
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(returnAddress), &m);
+    std::string why;
+    if (creator_is_game(m, &why))
+        return true;
+    std::lock_guard guard(skippedMutex);
+    if (std::find(skippedSaid.begin(), skippedSaid.end(), m) == skippedSaid.end() && skippedSaid.size() < 16) {
+        skippedSaid.push_back(m);
+        const std::wstring path = module_path(m);
+        simqvfr::logf("lmu mvr probe: a D3D11 device made after the first session by %ls (%s): not hooked (only the "
+                      "game's own devices are, SQVFR_MVS_KEEP_DEVICE_HOOKS)",
+                      path.empty() ? L"?" : path.c_str(), why.c_str());
+    }
+    return false;
+}
 
 HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void* code, SIZE_T size,
                                                ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
@@ -971,6 +1051,7 @@ HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = f
                                       {kCreatePixelShaderSlot, kPixelEntries[hookedCount], reinterpret_cast<void**>(&h.pixel)}});
     if (ok) {
         h.device = device;
+        h.late = late;
         ++hookedCount;
     }
     if (ok && late)  // its layouts made before now aren't marked: doubled draws look at the bound one
@@ -997,9 +1078,10 @@ void unhook_device_creation() {
 HRESULT WINAPI create_device(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
                              const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk, ID3D11Device** device,
                              D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
+    void* const caller = _ReturnAddress();
     const HRESULT hr = originalCreateDevice(adapter, type, software, flags, levels, count, sdk, device, level, context);
-    if (SUCCEEDED(hr) && device && *device)
-        hook_shaders(*device, "at D3D11CreateDevice");
+    if (SUCCEEDED(hr) && device && *device && hook_at_creation(caller))
+        hook_shaders(*device, pastFirstSession.load() ? "at D3D11CreateDevice, after the first session" : "at D3D11CreateDevice");
     return hr;
 }
 
@@ -1008,10 +1090,12 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
                                             const DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swapChain,
                                             ID3D11Device** device, D3D_FEATURE_LEVEL* level,
                                             ID3D11DeviceContext** context) {
+    void* const caller = _ReturnAddress();
     const HRESULT hr = originalCreateDeviceAndSwapChain(adapter, type, software, flags, levels, count, sdk, desc,
                                                         swapChain, device, level, context);
-    if (SUCCEEDED(hr) && device && *device)
-        hook_shaders(*device, "at D3D11CreateDeviceAndSwapChain");
+    if (SUCCEEDED(hr) && device && *device && hook_at_creation(caller))
+        hook_shaders(*device, pastFirstSession.load() ? "at D3D11CreateDeviceAndSwapChain, after the first session"
+                                                      : "at D3D11CreateDeviceAndSwapChain");
     return hr;
 }
 
@@ -1020,6 +1104,19 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
 void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std::memory_order_relaxed); }
+void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
+bool mvr_probe_keeps_device_hooks() { return keepDeviceHooks.load(std::memory_order_acquire); }
+bool mvr_probe_device_creation_hooked() {
+    for (void* target : deviceCreation)
+        if (target)
+            return true;
+    return false;
+}
+void mvr_probe_test_creator(bool given, void* module) {
+    callerModule.store(static_cast<HMODULE>(module), std::memory_order_release);
+    callerOverride.store(given, std::memory_order_release);
+}
+bool mvr_probe_creator_is_game(void* module, std::string* why) { return creator_is_game(static_cast<HMODULE>(module), why); }
 void mvr_probe_tint_rows(bool on) { tintRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }
@@ -1075,7 +1172,19 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
 }
 
 void mvr_probe_device(ID3D11Device* device) {
-    unhook_device_creation();
+    // The default: device creation unhooked at the first session (the game's device is known from here; any device
+    // made later, the runtime's among them, is left alone). With SQVFR_MVS_KEEP_DEVICE_HOOKS it stays, and only the
+    // game's own devices are hooked from here (hook_at_creation).
+    const bool keep = keepDeviceHooks.load(std::memory_order_acquire) && mvr_probe_device_creation_hooked();
+    if (keep) {
+        if (!pastFirstSession.load())
+            simqvfr::log_line("lmu mvr probe: device creation stays hooked past this session (SQVFR_MVS_KEEP_DEVICE_HOOKS): "
+                              "a device the game's own code makes later is seen from its creation; the runtime's and "
+                              "other tools' devices made from now on are left alone");
+    } else {
+        unhook_device_creation();
+    }
+    pastFirstSession.store(true, std::memory_order_release);
     log_support(device, "xrCreateSession");
     int before = 0, index = -1;
     {
@@ -1087,7 +1196,11 @@ void mvr_probe_device(ID3D11Device* device) {
     }
     if (index >= 0) {
         sessionHook = &hookedDevices[index];
-        if (before > 1)
+        if (hookedDevices[index].late)
+            simqvfr::logf("lmu mvr probe: the session's device is number %d of the %d hooked, hooked late at "
+                          "xrCreateSession: shaders made before aren't seen",
+                          index + 1, before);
+        else if (before > 1)
             simqvfr::logf("lmu mvr probe: the session's device is number %d of the %d created (another tool's made "
                           "before or beside it): its shaders seen from its creation",
                           index + 1, before);

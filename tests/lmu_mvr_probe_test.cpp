@@ -154,6 +154,8 @@ int SIM_QVFR_TEST_MAIN() {
     simqvfr::mvs::mvr_probe_device(device.Get());
     check(exportCode && std::memcmp(exportBefore, exportCode, sizeof(exportBefore)) == 0,
           "device creation unhooked at the session: D3D11CreateDevice's code as it was");
+    check(!simqvfr::mvs::mvr_probe_keeps_device_hooks() && !simqvfr::mvs::mvr_probe_device_creation_hooked(),
+          "the default (SQVFR_MVS_KEEP_DEVICE_HOOKS off): device creation no longer hooked after the first session");
     ComPtr<ID3D11VertexShader> c;
     check(SUCCEEDED(device->CreateVertexShader(plain.data(), plain.size(), nullptr, &c)) && c &&
               simqvfr::mvs::mvr_probe_stats().created == 3,

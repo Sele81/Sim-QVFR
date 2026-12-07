@@ -190,6 +190,13 @@ pass and switches them in. What each side does:
   `sqvfr::multi_view_pixel_remap` fills an area from the viewports and edges) in pixel slot 12
   (`kMultiViewPixelRemapSlot`, or the `pixelSlot` you chose) and swap the twin in for those draws. An older core
   ignores the option (no twins: `GetPrivateData` finds none).
+- **A device made after the first session** (appended after ABI 1 froze; off by default). The service hooks D3D11's
+  device creation until the first `xrCreateSession`; a game that makes the device it renders with later (Assetto Corsa
+  through OpenComposite) gets that device hooked only at its own session, and its shaders made before then get no
+  twin. `multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1)` before `multi_view_shaders_install` keeps device
+  creation hooked for the process's life: after the first session a device is hooked from its creation when the
+  game's own code made it (a module in the game's folder that isn't an OpenXR runtime, API layer or OpenVR shim);
+  the runtime's and other tools' devices are left alone. An older core ignores the option (hooked late, as before).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
@@ -488,6 +495,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `view_rect` | Where each of the four views sits in your target (`sqvfr::view_rect`). |
 | `view_rect_in_image` | Appended after ABI 1 froze. Separate views with room beside each eye (`qvfr_separate_views` with the multi-view layout): where each view sits inside its own eye's image, the eye at the top-left and its focus view beside it, at the launch's or the live sizes (`sqvfr::view_rect_in_image`; false for any other layout, or from an older core). |
 | `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
+| `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |

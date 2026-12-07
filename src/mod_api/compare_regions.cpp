@@ -7,9 +7,11 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "../engine/context_hooks.h"
 #include "../engine/image_compare.h"
 #include "../log.h"
+#include "../probe/d3d11_capture.h"
 
 namespace simqvfr::mod_api {
 
@@ -133,6 +136,13 @@ struct Waiting {
     int width = 0, height = 0;
     ComPtr<ID3D11Texture2D> staging[2];
     int calls = 0;
+    bool save = false;    // save_region's: staging[0] only, written as a PNG
+    bool decoded = false; // (a save) the source was gamma-encoded 8-bit, decoded in the shader: encoded back as it is
+};
+
+struct Result {
+    std::string tag;
+    SqvfrCompareResult r = {};
 };
 
 struct State {
@@ -146,7 +156,9 @@ struct State {
     ComPtr<ID3D11SamplerState> sampler;
     bool failed = false;  // the objects couldn't be made on this device (logged)
     std::deque<Waiting> waiting;
+    std::deque<Result> results;  // compare_result's, the last kCompareResultsKept
     uint64_t dropped = 0, lost = 0, logged = 0;
+    uint32_t saves = 0;  // save_region's files written or queued, the process's
     std::vector<std::string> refusedSaid;  // the refusals logged once each
 };
 
@@ -174,6 +186,7 @@ std::vector<uint8_t> compile(const char* entry, const char* profile, bool ms) {
 
 void release_locked(State& s) {
     s.waiting.clear();
+    s.results.clear();
     s.deferred.Reset();
     s.vs.Reset();
     s.ps.Reset();
@@ -228,7 +241,7 @@ bool ready_locked(State& s, ID3D11DeviceContext* context) {
 // Region `r` of `texture` drawn into a new outW x outH RGBA16F texture of ours (recorded on the deferred context), copied
 // to `staging`. False: `why` says what it can't read.
 bool record_region(State& s, ID3D11Texture2D* texture, const int32_t r[4], int outW, int outH,
-                   ComPtr<ID3D11Texture2D>& staging, std::string& label, std::string& why) {
+                   ComPtr<ID3D11Texture2D>& staging, std::string& label, std::string& why, bool* decoded = nullptr) {
     D3D11_TEXTURE2D_DESC d = {};
     texture->GetDesc(&d);
     char text[128];
@@ -237,6 +250,9 @@ bool record_region(State& s, ID3D11Texture2D* texture, const int32_t r[4], int o
     label = text;
     bool decode = false;
     const DXGI_FORMAT viewFormat = view_format(d.Format, decode);
+    if (decoded)  // decoded by the shader, or by an _SRGB view
+        *decoded = decode || viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                   viewFormat == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
     if (r[0] < 0 || r[1] < 0 || r[2] <= 0 || r[3] <= 0 || static_cast<int64_t>(r[0]) + r[2] > d.Width ||
         static_cast<int64_t>(r[1]) + r[3] > d.Height) {
         why = "a region outside its texture (" + label + ")";
@@ -352,6 +368,63 @@ bool read_halves(ID3D11DeviceContext* context, ID3D11Texture2D* staging, int w, 
     return true;
 }
 
+// The luminance's mean and its 10th, 50th and 90th percentiles.
+void luminance_stats(const std::vector<float>& l, double& mean, double& p10, double& p50, double& p90) {
+    mean = p10 = p50 = p90 = 0;
+    if (l.empty())
+        return;
+    std::vector<float> v(l);
+    double sum = 0;
+    for (float x : v)
+        sum += x;
+    mean = sum / static_cast<double>(v.size());
+    const auto at = [&](double q) {
+        const size_t k = std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size() - 1) + 0.5));
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+        return static_cast<double>(v[k]);
+    };
+    p10 = at(0.10);
+    p50 = at(0.50);
+    p90 = at(0.90);
+}
+
+uint8_t to_srgb8(float linear) {
+    const double c = std::clamp(static_cast<double>(linear), 0.0, 1.0);
+    const double e = c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1 / 2.4) - 0.055;
+    return static_cast<uint8_t>(std::clamp(std::lround(e * 255.0), 0L, 255L));
+}
+
+std::string file_safe(const std::string& tag) {
+    std::string out;
+    for (char ch : tag)
+        out += (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_') ? ch : '_';
+    return out.empty() ? std::string("region") : out.substr(0, 96);
+}
+
+// A save's read-back, as a PNG in the captures folder (logged).
+void write_save(const Waiting& w, const std::vector<uint16_t>& px, uint32_t n) {
+    std::vector<uint8_t> bgra(static_cast<size_t>(w.width) * w.height * 4);
+    for (size_t i = 0; i < static_cast<size_t>(w.width) * w.height; ++i) {
+        float c[3];
+        for (int k = 0; k < 3; ++k) {
+            float v = std::max(0.0f, compare_half_to_float(px[i * 4 + k]));
+            if (!w.decoded)
+                v = v / (1.0f + v);  // float colour: tonemapped simply
+            c[k] = v;
+        }
+        bgra[i * 4 + 0] = to_srgb8(c[2]);
+        bgra[i * 4 + 1] = to_srgb8(c[1]);
+        bgra[i * 4 + 2] = to_srgb8(c[0]);
+        bgra[i * 4 + 3] = 255;
+    }
+    const std::wstring dir = captures_directory();
+    const std::string name = file_safe(w.tag) + "-" + std::to_string(n) + ".png";
+    const std::filesystem::path path = std::filesystem::path(dir) / std::filesystem::path(name);
+    const bool ok = write_png_bgra(path.wstring(), bgra, static_cast<unsigned>(w.width), static_cast<unsigned>(w.height));
+    logf("save %s: %s %ls (%dx%d, from %s; %s)", w.tag.c_str(), ok ? "written" : "NOT written", path.c_str(), w.width,
+         w.height, w.sources.c_str(), w.decoded ? "8-bit as it is" : "float, tonemapped x / (1 + x)");
+}
+
 int poll_locked(State& s, ID3D11DeviceContext* context) {
     int logged = 0;
     for (auto it = s.waiting.begin(); it != s.waiting.end();) {
@@ -363,7 +436,7 @@ int poll_locked(State& s, ID3D11DeviceContext* context) {
         std::vector<uint16_t> a, b;
         HRESULT ha = S_OK, hb = S_OK;
         const bool gotA = read_halves(context, w.staging[0].Get(), w.width, w.height, a, ha);
-        const bool gotB = gotA && read_halves(context, w.staging[1].Get(), w.width, w.height, b, hb);
+        const bool gotB = gotA && (w.save || read_halves(context, w.staging[1].Get(), w.width, w.height, b, hb));
         if (!gotA || !gotB) {
             const HRESULT hr = gotA ? hb : ha;
             if ((hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == S_OK) && w.calls < kCompareGiveUpAfter) {
@@ -371,8 +444,13 @@ int poll_locked(State& s, ID3D11DeviceContext* context) {
                 continue;
             }
             ++s.lost;
-            logf("compare %s: not read back (%s after %d calls): dropped", w.tag.c_str(),
+            logf("%s %s: not read back (%s after %d calls): dropped", w.save ? "save" : "compare", w.tag.c_str(),
                  hr == DXGI_ERROR_WAS_STILL_DRAWING ? "still drawing" : "the read failed", w.calls);
+            it = s.waiting.erase(it);
+            continue;
+        }
+        if (w.save) {
+            write_save(w, a, ++s.saves);
             it = s.waiting.erase(it);
             continue;
         }
@@ -381,12 +459,34 @@ int poll_locked(State& s, ID3D11DeviceContext* context) {
         CellDiffering cells;
         const ImageComparison c = compare_luminance_levelled(la, lb, static_cast<unsigned>(w.width),
                                                              static_cast<unsigned>(w.height), 4, kCompareCellTolerance, cells);
-        if (c.ok)
+        Result res;
+        res.tag = w.tag;
+        SqvfrCompareResult& r = res.r;
+        r.size = sizeof(r);
+        r.width = w.width;
+        r.height = w.height;
+        luminance_stats(la, r.meanA, r.p10A, r.p50A, r.p90A);
+        luminance_stats(lb, r.meanB, r.p10B, r.p50B, r.p90B);
+        r.tolerance = kCompareCellTolerance;
+        const auto ratio = [](double b, double a) { return a > 1e-9 ? b / a : 0.0; };
+        if (c.ok) {
+            r.dx = c.shiftX;
+            r.dy = c.shiftY;
+            r.brightness = c.brightness;
+            r.cellMedian = c.cellMedian;
+            r.differingPct = cells.pct;
             logf("compare %s: %dx%d (%s), best alignment %+d,%+d, brightness ratio %.4f, cell median ratio %.4f, "
-                 "differing %.1f%% of %d cells (cells whose B / A is off the brightness ratio by more than %.0f%%)",
+                 "differing %.1f%% of %d cells (cells whose B / A is off the brightness ratio by more than %.0f%%); "
+                 "luminance A mean %.4g p10 %.4g p50 %.4g p90 %.4g, B mean %.4g p10 %.4g p50 %.4g p90 %.4g; B / A mean "
+                 "%.4f p10 %.4f p50 %.4f p90 %.4f",
                  w.tag.c_str(), w.width, w.height, w.sources.c_str(), c.shiftX, c.shiftY, c.brightness, c.cellMedian,
-                 cells.pct, cells.cells, kCompareCellTolerance * 100);
-        else
+                 cells.pct, cells.cells, kCompareCellTolerance * 100, r.meanA, r.p10A, r.p50A, r.p90A, r.meanB, r.p10B,
+                 r.p50B, r.p90B, ratio(r.meanB, r.meanA), ratio(r.p10B, r.p10A), ratio(r.p50B, r.p50A),
+                 ratio(r.p90B, r.p90A));
+            if (s.results.size() >= static_cast<size_t>(kCompareResultsKept))
+                s.results.pop_front();
+            s.results.push_back(std::move(res));
+        } else
             logf("compare %s: %dx%d (%s): too small to compare (64 x 64 at least)", w.tag.c_str(), w.width, w.height,
                  w.sources.c_str());
         ++s.logged;
@@ -394,6 +494,13 @@ int poll_locked(State& s, ID3D11DeviceContext* context) {
         it = s.waiting.erase(it);
     }
     return logged;
+}
+
+size_t count_waiting(const State& s, bool saves) {
+    size_t n = 0;
+    for (const Waiting& w : s.waiting)
+        n += w.save == saves ? 1 : 0;
+    return n;
 }
 
 }  // namespace
@@ -423,7 +530,7 @@ int32_t compare_regions(void* contextPointer, void* textureA, const int32_t rect
         return 0;
     if (!ready_locked(s, context))
         return 0;
-    if (s.waiting.size() >= static_cast<size_t>(kCompareMaxWaiting)) {
+    if (count_waiting(s, false) >= static_cast<size_t>(kCompareMaxWaiting)) {
         ++s.dropped;
         if (s.dropped <= 3 || s.dropped % 100 == 0)
             logf("compare %s: not queued: %d compares already waiting to be read back (%llu dropped so far)", name.c_str(),
@@ -457,6 +564,76 @@ int32_t compare_regions(void* contextPointer, void* textureA, const int32_t rect
         context->ExecuteCommandList(list.Get(), TRUE);  // the game's state as it was
     }
     w.sources = "A " + labelA + ", B " + labelB;
+    s.waiting.push_back(std::move(w));
+    return 1;
+}
+
+int32_t compare_result(void* contextPointer, const char* tag, SqvfrCompareResult* out) {
+    if (!contextPointer || !tag || !out || out->size < sizeof(uint32_t))
+        return 0;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    for (auto it = s.results.begin(); it != s.results.end(); ++it) {
+        if (it->tag != tag)
+            continue;
+        const uint32_t size = std::min<uint32_t>(out->size, static_cast<uint32_t>(sizeof(SqvfrCompareResult)));
+        SqvfrCompareResult r = it->r;
+        r.size = size;
+        std::memcpy(out, &r, size);
+        s.results.erase(it);
+        return 1;
+    }
+    return 0;
+}
+
+int32_t save_region(void* contextPointer, void* texture, const int32_t rect[4], const char* tag) {
+    auto* context = static_cast<ID3D11DeviceContext*>(contextPointer);
+    if (!context || !texture || !rect || context != ch::observed_context() || !ch::installed())
+        return 0;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const std::string name = tag && *tag ? tag : "region";
+    if (s.saves + count_waiting(s, true) >= static_cast<uint32_t>(kSaveMaxFiles)) {
+        say_once(s, "save: not queued: " + std::to_string(kSaveMaxFiles) + " files already written this launch");
+        return 0;
+    }
+    if (count_waiting(s, true) >= static_cast<size_t>(kSaveMaxWaiting)) {
+        logf("save %s: not queued: %d saves already waiting to be read back", name.c_str(), kSaveMaxWaiting);
+        return 0;
+    }
+    if (!ready_locked(s, context))
+        return 0;
+    ComPtr<ID3D11Texture2D> t;
+    if (FAILED(static_cast<IUnknown*>(texture)->QueryInterface(IID_PPV_ARGS(&t)))) {
+        say_once(s, "save " + name + ": not queued: a resource that isn't a 2D texture");
+        return 0;
+    }
+    Waiting w;
+    w.tag = name;
+    w.save = true;
+    {
+        const int longer = std::max(rect[2], rect[3]);
+        const double scale = longer > kSaveMaxSide ? static_cast<double>(kSaveMaxSide) / longer : 1.0;
+        w.width = std::max(1, static_cast<int>(std::lround(rect[2] * scale)));
+        w.height = std::max(1, static_cast<int>(std::lround(rect[3] * scale)));
+    }
+    std::string label, why;
+    if (!record_region(s, t.Get(), rect, w.width, w.height, w.staging[0], label, why, &w.decoded)) {
+        ComPtr<ID3D11CommandList> discard;
+        s.deferred->FinishCommandList(FALSE, &discard);
+        say_once(s, "save " + name + ": not queued: " + why);
+        return 0;
+    }
+    ComPtr<ID3D11CommandList> list;
+    if (FAILED(s.deferred->FinishCommandList(FALSE, &list)) || !list) {
+        say_once(s, "save " + name + ": not queued: the command list couldn't be finished");
+        return 0;
+    }
+    {
+        const ch::Bypass ours;
+        context->ExecuteCommandList(list.Get(), TRUE);
+    }
+    w.sources = label;
     s.waiting.push_back(std::move(w));
     return 1;
 }

@@ -142,6 +142,21 @@ inline int32_t compare_regions_poll(const SqvfrHost* host, void* context) {
         return 0;
     return host->compare_regions(context, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
+// The oldest compare result for `tag` that came back (SqvfrHost::compare_result), taken: false when none, or from a core
+// without the entry.
+inline bool compare_result(const SqvfrHost* host, void* context, const char* tag, SqvfrCompareResult& out) {
+    out = sized<SqvfrCompareResult>();
+    if (!host || host->size < offsetof(SqvfrHost, compare_result) + sizeof(host->compare_result) || !host->compare_result)
+        return false;
+    return host->compare_result(context, tag, &out) > 0;
+}
+// A region of a game texture saved as a PNG in the captures folder (SqvfrHost::save_region): a developer's diagnostic,
+// never on by default. False when not queued, or from a core without the entry.
+inline bool save_region(const SqvfrHost* host, void* context, void* texture, const int32_t (&rect)[4], const char* tag) {
+    if (!host || host->size < offsetof(SqvfrHost, save_region) + sizeof(host->save_region) || !host->save_region)
+        return false;
+    return host->save_region(context, texture, rect, tag) > 0;
+}
 
 // The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
 // multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
