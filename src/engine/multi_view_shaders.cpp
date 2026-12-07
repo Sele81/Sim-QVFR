@@ -104,10 +104,31 @@ thread_local const HookedDevice* currentHook = nullptr;
 // serving a call): every D3D11 creation it makes underneath (the original it calls, the twins, NVAPI's) reaches the
 // function hooks with this set, and they pass it straight on. One call is served once, by one path.
 thread_local int serving = 0;
+// SQVFR_MVS_ADOPT_EXISTING_DEVICE's function hooks are in: a service reached inside another service on this thread (a
+// wrapper device on a copy whose method calls its inner device, on a copy too) passes straight on, so the outer one is
+// the call's only service. Off (the default): every copy's entry serves, as before.
+std::atomic<bool> nestedPassOn{false};
+bool nested_service() { return serving > 0 && nestedPassOn.load(std::memory_order_relaxed); }
+// SQVFR_MVS_ADOPT_EXISTING_DEVICE's function hooks' originals (MinHook's trampolines: d3d11's own code; null with the
+// option off). A call the function hooks serve goes on through them, not through the device's vtable entry: an entry
+// another hooker overwrote leads to its code, which already ran before the call reached d3d11's function.
+CreateInputLayoutFn realLayout = nullptr;
+CreateVertexShaderFn realVertex = nullptr;
+CreatePixelShaderFn realPixel = nullptr;
+thread_local bool viaFunction = false;  // the service on this thread came from a function hook (FunctionScope)
+struct FunctionScope {
+    const bool was;
+    FunctionScope() : was(viaFunction) { viaFunction = true; }
+    ~FunctionScope() { viaFunction = was; }
+};
 struct Serving {
     Serving() { ++serving; }
     ~Serving() { --serving; }
 };
+// The original a service calls: the device's own vtable entry (through its copy), or d3d11's code (a function hook's).
+CreateInputLayoutFn layout_original() { return viaFunction && realLayout ? realLayout : currentHook->layout; }
+CreateVertexShaderFn vertex_original() { return viaFunction && realVertex ? realVertex : currentHook->vertex; }
+CreatePixelShaderFn pixel_original() { return viaFunction && realPixel ? realPixel : currentHook->pixel; }
 std::atomic<bool> supportLogged{false};
 bool dump = false;
 bool attach = false;  // lmu_mvr=1: each game shader gets its converted twin as private data (kMvrTwinGuid)
@@ -474,7 +495,7 @@ Microsoft::WRL::ComPtr<ID3D11VertexShader> make_instanced(ID3D11Device* device, 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> twin;
     HRESULT hr = E_FAIL;
     if (!iv.bytecode.empty())
-        hr = currentHook->vertex(device, iv.bytecode.data(), iv.bytecode.size(), nullptr, &twin);
+        hr = vertex_original()(device, iv.bytecode.data(), iv.bytecode.size(), nullptr, &twin);
     const double ms = ms_since(start);
     std::lock_guard guard(statsMutex);
     stats.instancedMs += ms;
@@ -683,7 +704,7 @@ bool hook_at_creation(void* returnAddress) {
 
 HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void* code, SIZE_T size,
                                                ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
-    const HRESULT hr = currentHook->vertex(device, code, size, linkage, shader);
+    const HRESULT hr = vertex_original()(device, code, size, linkage, shader);
     if (SUCCEEDED(hr) && code && size && shader && *shader && dxbc::checksum_ok(static_cast<const uint8_t*>(code), size)) {
         const UINT vectors = dxbc::constant_buffer_vectors(static_cast<const uint8_t*>(code), size, 0);  // 0: none
         (*shader)->SetPrivateData(kCb0VectorsGuid, sizeof(vectors), &vectors);
@@ -748,7 +769,7 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
         if (!pr.bytecode.empty() && pr.rectRow == 0 && pr.sizeRow >= 0) {
             Microsoft::WRL::ComPtr<ID3D11VertexShader> twin;
             inProbe = true;
-            const HRESULT th = currentHook->vertex(device, pr.bytecode.data(), pr.bytecode.size(), nullptr, &twin);
+            const HRESULT th = vertex_original()(device, pr.bytecode.data(), pr.bytecode.size(), nullptr, &twin);
             inProbe = false;
             if (SUCCEEDED(th) && twin) {
                 (*shader)->SetPrivateDataInterface(kFocusPositionTwinGuid, twin.Get());
@@ -773,7 +794,7 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
 // the same shader bytecode and attached for mvr_pass's doubled draws.
 HRESULT STDMETHODCALLTYPE create_input_layout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
                                               const void* code, SIZE_T size, ID3D11InputLayout** layout) {
-    const HRESULT hr = currentHook->layout(device, elements, count, code, size, layout);
+    const HRESULT hr = layout_original()(device, elements, count, code, size, layout);
     if (SUCCEEDED(hr) && !inProbe)
         currentHook->layoutsSeen.fetch_add(1, std::memory_order_relaxed);
     if (FAILED(hr) || !layout || !*layout || !attach || inProbe)
@@ -804,7 +825,7 @@ HRESULT STDMETHODCALLTYPE create_input_layout(ID3D11Device* device, const D3D11_
         if (e.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA)
             e.InstanceDataStepRate *= 2;  // 0 (never steps) stays 0
     Microsoft::WRL::ComPtr<ID3D11InputLayout> twin;
-    if (SUCCEEDED(currentHook->layout(device, doubled.data(), count, code, size, &twin)) && twin) {
+    if (SUCCEEDED(layout_original()(device, doubled.data(), count, code, size, &twin)) && twin) {
         (*layout)->SetPrivateDataInterface(kMvrInstancedLayoutGuid, twin.Get());
         perInstanceLayouts.fetch_add(1, std::memory_order_release);
         std::lock_guard guard(statsMutex);
@@ -817,7 +838,7 @@ HRESULT STDMETHODCALLTYPE create_input_layout(ID3D11Device* device, const D3D11_
 // and final blit in its own list (games/lmu/yebis_shaders.h; the core marked them itself up to 2.0.1).
 HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* code, SIZE_T size,
                                               ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
-    const HRESULT hr = currentHook->pixel(device, code, size, linkage, shader);
+    const HRESULT hr = pixel_original()(device, code, size, linkage, shader);
     if (FAILED(hr) || !shader || !*shader)
         return hr;
     if (!inProbe)
@@ -885,7 +906,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             const dxbc::FocusMipBias b = dxbc::add_focus_mip_bias(bytes, size);
             if (b.bytecode.empty())
                 refusedWhy = b.error;
-            else if (FAILED(currentHook->pixel(device, b.bytecode.data(), b.bytecode.size(), nullptr, &twin)))
+            else if (FAILED(pixel_original()(device, b.bytecode.data(), b.bytecode.size(), nullptr, &twin)))
                 failed = true;
             std::lock_guard guard(twinMutex);
             biasTwins[id] = twin;
@@ -916,7 +937,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
         }
         if (!seen) {
             const dxbc::OwnPixelLoads o = dxbc::add_own_pixel_loads(bytes, size);
-            if (!o.bytecode.empty() && FAILED(currentHook->pixel(device, o.bytecode.data(), o.bytecode.size(), nullptr, &twin)))
+            if (!o.bytecode.empty() && FAILED(pixel_original()(device, o.bytecode.data(), o.bytecode.size(), nullptr, &twin)))
                 twin.Reset();
             std::lock_guard guard(twinMutex);
             ownLoadsByCode[id] = twin;
@@ -949,7 +970,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             const dxbc::PixelPositionRemap p = dxbc::add_pixel_position_remap(bytes, size, pixel_position_options());
             if (p.bytecode.empty())
                 refusedWhy = p.error;
-            else if (FAILED(currentHook->pixel(device, p.bytecode.data(), p.bytecode.size(), nullptr, &twin)))
+            else if (FAILED(pixel_original()(device, p.bytecode.data(), p.bytecode.size(), nullptr, &twin)))
                 failed = true;
             if (failed)
                 twin.Reset();
@@ -989,7 +1010,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             if (m.reads && m.bytecode.empty())
                 refusedWhy = m.error;
             else if (!m.bytecode.empty() &&
-                     FAILED(currentHook->pixel(device, m.bytecode.data(), m.bytecode.size(), nullptr, &e.twin)))
+                     FAILED(pixel_original()(device, m.bytecode.data(), m.bytecode.size(), nullptr, &e.twin)))
                 failed = true;
             if (failed)
                 e.twin.Reset();
@@ -1048,7 +1069,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             const dxbc::SlotOutput s = dxbc::add_slot_output(bytes, size, options);
             if (s.bytecode.empty())
                 refusedWhy = s.error;
-            else if (FAILED(currentHook->pixel(device, s.bytecode.data(), s.bytecode.size(), nullptr, &pair.first)))
+            else if (FAILED(pixel_original()(device, s.bytecode.data(), s.bytecode.size(), nullptr, &pair.first)))
                 ++failed;
             normal = s.normal && pair.first;
             ao = normal && s.ao;
@@ -1059,7 +1080,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
                                                 ? dxbc::SlotOutput{}
                                                 : dxbc::add_slot_output(b.bytecode.data(), b.bytecode.size(), options);
                 if (!sb.bytecode.empty() &&
-                    FAILED(currentHook->pixel(device, sb.bytecode.data(), sb.bytecode.size(), nullptr, &pair.second)))
+                    FAILED(pixel_original()(device, sb.bytecode.data(), sb.bytecode.size(), nullptr, &pair.second)))
                     ++failed;
                 normal = normal && (sb.bytecode.empty() || sb.normal);
                 ao = ao && normal && (sb.bytecode.empty() || sb.ao);
@@ -1116,6 +1137,8 @@ struct HookScope {
 // call that reached d3d11's function itself (the function hooks further down). Either way once per call (`serving`).
 HRESULT serve_input_layout(int i, ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
                            const void* code, SIZE_T size, ID3D11InputLayout** layout) {
+    if (nested_service())
+        return hookedDevices[i].layout(device, elements, count, code, size, layout);
     const Serving s;
     HookScope scope(i);
     return create_input_layout(device, elements, count, code, size, layout);
@@ -1123,6 +1146,8 @@ HRESULT serve_input_layout(int i, ID3D11Device* device, const D3D11_INPUT_ELEMEN
 std::atomic<MvrShaderObserver> shaderObserver{nullptr};  // mvr_probe_shader_observer
 HRESULT serve_vertex_shader(int i, ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
                             ID3D11VertexShader** shader) {
+    if (nested_service())
+        return hookedDevices[i].vertex(device, code, size, linkage, shader);
     const Serving s;
     HookScope scope(i);
     const HRESULT hr = create_vertex_shader(device, code, size, linkage, shader);
@@ -1132,6 +1157,8 @@ HRESULT serve_vertex_shader(int i, ID3D11Device* device, const void* code, SIZE_
 }
 HRESULT serve_pixel_shader(int i, ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
                            ID3D11PixelShader** shader) {
+    if (nested_service())
+        return hookedDevices[i].pixel(device, code, size, linkage, shader);
     const Serving s;
     HookScope scope(i);
     const HRESULT hr = create_pixel_shader(device, code, size, linkage, shader);
@@ -1147,10 +1174,12 @@ simqvfr::widen::Create2D1Fn realTexture2D1 = nullptr;
 // call (the rule leaves the core's and the mods' own creations as asked).
 HRESULT serve_texture2d(int i, ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
                         ID3D11Texture2D** out, const void* caller) {
-    const Serving s;
     simqvfr::widen::Create2DFn original = hookedDevices[i].texture2d.load(std::memory_order_acquire);
-    if (!original)
+    if (!original || (viaFunction && realTexture2D))
         original = realTexture2D;  // an adopted device's call before its copy has the texture entries (no rule yet)
+    if (nested_service())
+        return original(device, desc, init, out);
+    const Serving s;
     if (!inProbe)
         hookedDevices[i].texturesSeen.fetch_add(1, std::memory_order_relaxed);
     if (!simqvfr::widen::active() || inProbe)
@@ -1159,10 +1188,12 @@ HRESULT serve_texture2d(int i, ID3D11Device* device, const D3D11_TEXTURE2D_DESC*
 }
 HRESULT serve_texture2d1(int i, ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
                          const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out, const void* caller) {
-    const Serving s;
     simqvfr::widen::Create2D1Fn original = hookedDevices[i].texture2d1.load(std::memory_order_acquire);
-    if (!original)
+    if (!original || (viaFunction && realTexture2D1))
         original = realTexture2D1;
+    if (nested_service())
+        return original(device, desc, init, out);
+    const Serving s;
     if (!inProbe)
         hookedDevices[i].texturesSeen.fetch_add(1, std::memory_order_relaxed);
     if (!simqvfr::widen::active() || inProbe)
@@ -1230,6 +1261,11 @@ bool add_texture_entries(int i) {
     return ok;
 }
 
+// SQVFR_MVS_ADOPT_EXISTING_DEVICE's diagnostics (below): a device's vtable and five entries, said once for `what`.
+void describe_device(const char* what, ID3D11Device* device);
+std::atomic<bool> adoptExisting{false};  // SQVFR_MVS_ADOPT_EXISTING_DEVICE (mvr_probe_adopt_existing)
+std::atomic<bool> firstCreatedSaid{false};
+
 // `late`: at xrCreateSession, the session's device if none hooked at its creation (its earlier shaders not seen).
 // `adoptedAt` (SQVFR_MVS_ADOPT_EXISTING_DEVICE): the game's existing device, hooked at its first call `adoptedAt` by
 // module `by`, a call the function hooks saw (also late: what was made on it before isn't seen).
@@ -1272,6 +1308,8 @@ HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = f
                       t.wMilliseconds);
         ++hookedCount;
     }
+    if (ok && !adoptedAt && !late && adoptExisting.load(std::memory_order_acquire) && !firstCreatedSaid.exchange(true))
+        describe_device("the first device made while creation is hooked", device);
     if (ok && adoptedAt) {
         const std::wstring path = module_path(by);
         simqvfr::logf("lmu mvr probe: adopted the game's existing D3D11 device at its first %s by %ls (made before the "
@@ -1406,35 +1444,77 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
 // there: put on a vtable copy exactly like a device hooked at its creation, that call and every later one served as on
 // it. A call on any other device goes straight on. A call through a copy sets `serving` before it reaches d3d11's
 // function, and the hooks pass every call made inside a service straight on: one call, one service.
-std::atomic<bool> adoptExisting{false};
 std::atomic<bool> functionHooks{false};  // the function hooks are in (for the process's life)
 void* const* plainVtable = nullptr;      // d3d11's device vtable (the throwaway's): a device on no copy points at it
 void* functionTargets[5] = {};
-CreateInputLayoutFn realLayout = nullptr;
-CreateVertexShaderFn realVertex = nullptr;
-CreatePixelShaderFn realPixel = nullptr;
 std::atomic<uint64_t> adoptionRefusals{0};  // calling modules refused
 std::mutex verdictMutex;
 std::vector<std::pair<HMODULE, bool>> verdicts;  // each calling module's verdict, said once (under verdictMutex)
+HMODULE d3d11Module = nullptr;                   // the d3d11.dll whose functions are hooked (the system's)
+// Modules whose code sits between a device's vtable and d3d11's functions: another hooker that overwrote d3d11's own
+// vtable entries in place (found at the install, before the hooks go on; read-only after). A call coming through one is
+// judged by the first module outside them, d3d11.dll and dxgi.dll on the stack.
+std::vector<HMODULE> passThrough;
+std::atomic<int> adoptionState{0};    // 0 not asked, 1 the hooks in, 2 refused (mvr_probe_adoption_state)
+std::atomic<int> patchedEntries{0};   // of the five entries, those another hooker had overwritten in place
 
 // The module a call on an unknown device is judged by: its caller's, or (a call from inside d3d11.dll or dxgi.dll, e.g.
-// the swap chain's buffers) the first module outside them on this thread's stack past the caller's frame.
-__declspec(noinline) HMODULE judged_module(void* caller) {
+// the swap chain's buffers; from another hooker's thunk in a patched vtable entry; from code in no module) the first
+// module outside those on this thread's stack past the caller's frame.
+// `patcher`: a module the device's own vtable entries lead into (another hooker that patched them after the install).
+bool passed_through(HMODULE m, HMODULE patcher = nullptr) {
+    return !m || m == patcher || m == d3d11Module || m == GetModuleHandleW(L"d3d11.dll") ||
+           m == GetModuleHandleW(L"dxgi.dll") || std::find(passThrough.begin(), passThrough.end(), m) != passThrough.end();
+}
+// Whether a module is the game's own (creator_is_game), cached (no log: adopts() says refusals).
+bool game_module(HMODULE m) {
+    static std::mutex mutex;
+    static std::vector<std::pair<HMODULE, bool>> known;
+    std::lock_guard guard(mutex);
+    for (const auto& [module, yes] : known)
+        if (module == m)
+            return yes;
+    const bool yes = creator_is_game(m, nullptr);
+    if (known.size() < 64)
+        known.emplace_back(m, yes);
+    return yes;
+}
+// The module outside d3d11.dll and the game's own one of the device's five entries leads into, if the caller is in it
+// (null: none): another hooker that patched the entries after the install.
+HMODULE entry_patcher(ID3D11Device* device, HMODULE by) {
+    if (!device || !by || by == d3d11Module || game_module(by))
+        return nullptr;
+    void* const* vt = *reinterpret_cast<void* const* const*>(device);
+    for (int slot : {kCreateInputLayoutSlot, kCreateVertexShaderSlot, kCreatePixelShaderSlot, kCreateTexture2DSlot})
+        if (simqvfr::readable(vt + slot, sizeof(void*)) && module_at(vt[slot]) == by)
+            return by;
+    return nullptr;
+}
+__declspec(noinline) HMODULE judged_module(void* caller, ID3D11Device* device) {
     if (callerOverride.load(std::memory_order_acquire))
         return callerModule.load(std::memory_order_acquire);
     const HMODULE m = module_at(caller);
-    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll"), dxgi = GetModuleHandleW(L"dxgi.dll");
-    if (!m || (m != d3d11 && m != dxgi))
+    const HMODULE patcher = entry_patcher(device, m);
+    if (patcher) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 4) {
+            const std::wstring path = module_path(patcher);
+            simqvfr::logf("lmu mvr probe: adoption: a call came through %ls's code in the device's own vtable (patched "
+                          "there by it): judged by its caller on the stack",
+                          path.c_str());
+        }
+    }
+    if (!passed_through(m, patcher))
         return m;
-    void* frames[48] = {};
-    const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
+    void* frames[62] = {};
+    const USHORT n = RtlCaptureStackBackTrace(0, 62, frames, nullptr);
     bool past = false;
     for (USHORT i = 0; i < n; ++i) {
         past = past || frames[i] == caller;
         if (!past)
             continue;
         const HMODULE f = module_at(frames[i]);
-        if (f && f != d3d11 && f != dxgi)
+        if (!passed_through(f, patcher))
             return f;
     }
     return m;
@@ -1485,7 +1565,7 @@ int served_index(ID3D11Device* device, const char* call, void* caller, bool text
             if (hookedDevices[i].device == device && hookedDevices[i].vtable.installed())
                 return i;
     }
-    const HMODULE by = judged_module(caller);
+    const HMODULE by = judged_module(caller, device);
     if (!adopts(by))
         return -1;
     // (a device another thread adopted meanwhile: its record, nothing hooked twice)
@@ -1505,46 +1585,306 @@ bool pass_on() { return serving != 0 || !serviceAlive.load(std::memory_order_acq
 HRESULT STDMETHODCALLTYPE fn_input_layout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
                                           const void* code, SIZE_T size, ID3D11InputLayout** layout) {
     const int i = pass_on() ? -1 : served_index(device, "CreateInputLayout", _ReturnAddress(), false);
-    return i < 0 ? realLayout(device, elements, count, code, size, layout)
-                 : serve_input_layout(i, device, elements, count, code, size, layout);
+    if (i < 0)
+        return realLayout(device, elements, count, code, size, layout);
+    const FunctionScope scope;
+    return serve_input_layout(i, device, elements, count, code, size, layout);
 }
 HRESULT STDMETHODCALLTYPE fn_vertex_shader(ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
                                            ID3D11VertexShader** shader) {
     const int i = pass_on() ? -1 : served_index(device, "CreateVertexShader", _ReturnAddress(), false);
-    return i < 0 ? realVertex(device, code, size, linkage, shader)
-                 : serve_vertex_shader(i, device, code, size, linkage, shader);
+    if (i < 0)
+        return realVertex(device, code, size, linkage, shader);
+    const FunctionScope scope;
+    return serve_vertex_shader(i, device, code, size, linkage, shader);
 }
 HRESULT STDMETHODCALLTYPE fn_pixel_shader(ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
                                           ID3D11PixelShader** shader) {
     const int i = pass_on() ? -1 : served_index(device, "CreatePixelShader", _ReturnAddress(), false);
-    return i < 0 ? realPixel(device, code, size, linkage, shader) : serve_pixel_shader(i, device, code, size, linkage, shader);
+    if (i < 0)
+        return realPixel(device, code, size, linkage, shader);
+    const FunctionScope scope;
+    return serve_pixel_shader(i, device, code, size, linkage, shader);
 }
 HRESULT STDMETHODCALLTYPE fn_texture2d(ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc,
                                        const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out) {
     void* const caller = _ReturnAddress();
     const int i = pass_on() ? -1 : served_index(device, "CreateTexture2D", caller, true);
-    return i < 0 ? realTexture2D(device, desc, init, out) : serve_texture2d(i, device, desc, init, out, caller);
+    if (i < 0)
+        return realTexture2D(device, desc, init, out);
+    const FunctionScope scope;
+    return serve_texture2d(i, device, desc, init, out, caller);
 }
 HRESULT STDMETHODCALLTYPE fn_texture2d1(ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
                                         const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out) {
     void* const caller = _ReturnAddress();
     const int i = pass_on() ? -1 : served_index(device, "CreateTexture2D1", caller, true);
-    return i < 0 ? realTexture2D1(device, desc, init, out) : serve_texture2d1(i, device, desc, init, out, caller);
+    if (i < 0)
+        return realTexture2D1(device, desc, init, out);
+    const FunctionScope scope;
+    return serve_texture2d1(i, device, desc, init, out, caller);
 }
 
-// The install's half (before device creation is hooked, so the throwaway device passes no hook of ours): the functions
-// read from a throwaway device of d3d11.dll's own, checked, hooked. False (logged): the option refused, nothing hooked.
+// ---- What the install finds (logged once with the option on): where a device's methods lead ----
+
+const char* const kFunctionNames[5] = {"CreateInputLayout", "CreateVertexShader", "CreatePixelShader", "CreateTexture2D",
+                                       "CreateTexture2D1"};
+constexpr int kFunctionSlots[5] = {kCreateInputLayoutSlot, kCreateVertexShaderSlot, kCreatePixelShaderSlot,
+                                   kCreateTexture2DSlot, kCreateTexture2D1Slot};
+
+// "C:\full\path\module.dll+0x1234", or null when `p` lies in no module.
+std::string module_and_offset(const void* p) {
+    const HMODULE m = p ? module_at(p) : nullptr;
+    if (!m)
+        return std::string();
+    const std::wstring path = module_path(m);
+    char out[MAX_PATH * 3 + 32];
+    std::snprintf(out, sizeof(out), "%ls+0x%llx", path.empty() ? L"?" : path.c_str(),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(m)));
+    return out;
+}
+
+// One jump thunk followed: `jmp rel32`, `jmp [rip+disp32]`, `mov rax, imm64; jmp rax`. Null: none of those (or unreadable).
+const void* thunk_target(const void* p) {
+    if (!p || !simqvfr::readable(p, 16))
+        return nullptr;
+    const auto* b = static_cast<const uint8_t*>(p);
+    if (b[0] == 0xE9) {
+        int32_t rel;
+        std::memcpy(&rel, b + 1, 4);
+        return b + 5 + rel;
+    }
+    if (b[0] == 0xFF && b[1] == 0x25) {
+        int32_t disp;
+        std::memcpy(&disp, b + 2, 4);
+        const void* slot = b + 6 + disp;
+        void* to = nullptr;
+        if (simqvfr::readable(slot, sizeof(to)))
+            std::memcpy(&to, slot, sizeof(to));
+        return to;
+    }
+    if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) {
+        void* to = nullptr;
+        std::memcpy(&to, b + 2, sizeof(to));
+        return to;
+    }
+    return nullptr;
+}
+
+// Where a code address lies: its module and offset, or "in no module" with its first 16 bytes and the module a jump
+// thunk there leads to.
+std::string where(const void* p) {
+    if (!p)
+        return "null";
+    std::string at = module_and_offset(p);
+    if (!at.empty())
+        return at;
+    char text[256];
+    int n = std::snprintf(text, sizeof(text), "%p in no module", p);
+    if (simqvfr::readable(p, 16)) {
+        n += std::snprintf(text + n, sizeof(text) - n, " (bytes");
+        for (int i = 0; i < 16; ++i)
+            n += std::snprintf(text + n, sizeof(text) - n, " %02x", static_cast<const uint8_t*>(p)[i]);
+        const void* to = thunk_target(p);
+        const std::string dest = to ? module_and_offset(to) : std::string();
+        std::snprintf(text + n, sizeof(text) - n, "%s%s)", to ? "; a jump to " : "",
+                      to ? (dest.empty() ? "code in no module" : dest.c_str()) : "");
+    } else {
+        std::snprintf(text + n, sizeof(text) - n, " (unreadable)");
+    }
+    return text;
+}
+
+// d3d11.dll's file as loaded (the same build: its header's time stamp and image size), for the entries and exports as
+// the file holds them (relocated to where the module lies). Read once.
+struct ModuleFile {
+    std::vector<uint8_t> bytes;
+    const IMAGE_NT_HEADERS64* nt = nullptr;
+    std::string why;  // when unusable
+};
+ModuleFile& module_file(HMODULE m) {
+    static ModuleFile file;
+    static bool read = false;
+    if (read)
+        return file;
+    read = true;
+    const std::wstring path = module_path(m);
+    HANDLE h = path.empty() ? INVALID_HANDLE_VALUE
+                            : CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER size{};
+    if (h == INVALID_HANDLE_VALUE || !GetFileSizeEx(h, &size) || size.QuadPart < 4096 || size.QuadPart > (64 << 20)) {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+        file.why = "its file couldn't be read";
+        return file;
+    }
+    file.bytes.resize(static_cast<size_t>(size.QuadPart));
+    DWORD got = 0;
+    const bool ok = ReadFile(h, file.bytes.data(), static_cast<DWORD>(file.bytes.size()), &got, nullptr) &&
+                    got == file.bytes.size();
+    CloseHandle(h);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(file.bytes.data());
+    if (!ok || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > file.bytes.size()) {
+        file.why = "its file isn't a readable image";
+        file.bytes.clear();
+        return file;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(file.bytes.data() + dos->e_lfanew);
+    const auto* memDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+    const auto* memNt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(m) + memDos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->FileHeader.TimeDateStamp != memNt->FileHeader.TimeDateStamp ||
+        nt->OptionalHeader.SizeOfImage != memNt->OptionalHeader.SizeOfImage) {
+        file.why = "its file on disk isn't the build loaded (replaced since?)";
+        file.bytes.clear();
+        return file;
+    }
+    file.nt = nt;
+    return file;
+}
+
+// The file offset of `rva` (false: in no section's raw data).
+bool file_offset(const ModuleFile& f, uint32_t rva, size_t bytes, size_t& out) {
+    const auto* section = IMAGE_FIRST_SECTION(f.nt);
+    for (WORD i = 0; i < f.nt->FileHeader.NumberOfSections; ++i, ++section)
+        if (rva >= section->VirtualAddress && rva + bytes <= section->VirtualAddress + section->SizeOfRawData) {
+            out = rva - section->VirtualAddress + section->PointerToRawData;
+            return out + bytes <= f.bytes.size();
+        }
+    return false;
+}
+
+// Whether `rva` lies in an executable section of the module.
+bool executable_rva(const IMAGE_NT_HEADERS64* nt, uintptr_t rva) {
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+        if (rva >= section->VirtualAddress && rva < section->VirtualAddress + section->Misc.VirtualSize)
+            return (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+    return false;
+}
+
+// The pointer the file holds at the module's address `slot` (a vtable entry in its read-only data), relocated to where
+// the module lies: d3d11's own entry whatever was written over it since. Null with `why`.
+void* pristine_pointer(HMODULE m, const void* slot, std::string& why) {
+    ModuleFile& f = module_file(m);
+    if (!f.nt) {
+        why = f.why;
+        return nullptr;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(m);
+    const uintptr_t rva = reinterpret_cast<uintptr_t>(slot) - base;
+    size_t at = 0;
+    if (reinterpret_cast<uintptr_t>(slot) < base || rva >= f.nt->OptionalHeader.SizeOfImage ||
+        !file_offset(f, static_cast<uint32_t>(rva), sizeof(uint64_t), at)) {
+        why = "the vtable entry isn't in its file's sections";
+        return nullptr;
+    }
+    uint64_t value = 0;
+    std::memcpy(&value, f.bytes.data() + at, sizeof(value));
+    const uint64_t preferred = f.nt->OptionalHeader.ImageBase;
+    if (value < preferred || value - preferred >= f.nt->OptionalHeader.SizeOfImage ||
+        !executable_rva(f.nt, static_cast<uintptr_t>(value - preferred))) {
+        why = "its file's entry isn't code of its own";
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(base + static_cast<uintptr_t>(value - preferred));
+}
+
+// The export as the module's file names it (its export table on disk), relocated: the real function even where the
+// loaded export table was patched. Null when not found.
+void* pristine_export(HMODULE m, const char* name) {
+    ModuleFile& f = module_file(m);
+    if (!f.nt)
+        return nullptr;
+    const IMAGE_DATA_DIRECTORY dir = f.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    size_t at = 0;
+    if (!dir.VirtualAddress || !file_offset(f, dir.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY), at))
+        return nullptr;
+    IMAGE_EXPORT_DIRECTORY e;
+    std::memcpy(&e, f.bytes.data() + at, sizeof(e));
+    for (DWORD i = 0; i < e.NumberOfNames; ++i) {
+        size_t nameAt = 0, ordinalAt = 0, functionAt = 0, textAt = 0;
+        uint32_t nameRva = 0;
+        uint16_t ordinal = 0;
+        uint32_t functionRva = 0;
+        if (!file_offset(f, e.AddressOfNames + i * 4, 4, nameAt))
+            return nullptr;
+        std::memcpy(&nameRva, f.bytes.data() + nameAt, 4);
+        const size_t length = std::strlen(name) + 1;
+        if (!file_offset(f, nameRva, length, textAt) || std::memcmp(f.bytes.data() + textAt, name, length) != 0)
+            continue;
+        if (!file_offset(f, e.AddressOfNameOrdinals + i * 2, 2, ordinalAt))
+            return nullptr;
+        std::memcpy(&ordinal, f.bytes.data() + ordinalAt, 2);
+        if (!file_offset(f, e.AddressOfFunctions + ordinal * 4u, 4, functionAt))
+            return nullptr;
+        std::memcpy(&functionRva, f.bytes.data() + functionAt, 4);
+        if (functionRva >= dir.VirtualAddress && functionRva < dir.VirtualAddress + dir.Size)
+            return nullptr;  // forwarded
+        return executable_rva(f.nt, functionRva) ? reinterpret_cast<uint8_t*>(m) + functionRva : nullptr;
+    }
+    return nullptr;
+}
+
+// A device's vtable and its five entries, said once for `what` (the throwaway, the first device creation made, the
+// session's device): where each leads, against the functions hooked.
+void describe_device(const char* what, ID3D11Device* device) {
+    if (!device)
+        return;
+    void* const* vt = *reinterpret_cast<void* const* const*>(device);
+    std::string line = std::string("lmu mvr probe: adoption diagnostics: ") + what + ": vtable " + where(vt) +
+                       (vt == plainVtable ? " (d3d11's, the throwaway's)" : "");
+    for (int i = 0; i < 5; ++i) {
+        void* entry = simqvfr::readable(vt + kFunctionSlots[i], sizeof(void*)) ? vt[kFunctionSlots[i]] : nullptr;
+        if (i == 4 && vt != plainVtable && plainVtable)
+            entry = nullptr;  // (a vtable of another class may be shorter: not read past CreateTexture2D)
+        line += std::string("; ") + kFunctionNames[i] + " " + (entry ? where(entry) : std::string("not read"));
+        if (entry && functionHooks.load() && entry == functionTargets[i])
+            line += " (hooked)";
+    }
+    simqvfr::log_line(line.c_str());
+}
+
+// The install's half (before device creation is hooked, so the throwaway device passes no hook of ours): d3d11's own
+// five functions found from a throwaway device's vtable and d3d11.dll's file, checked, hooked; every step logged. False
+// (logged, naming the function and the module): the option refused, nothing hooked.
 bool hook_device_functions() {
-    const auto refuse = [](const char* why) {
+    const auto refuse = [](const std::string& why) {
+        adoptionState.store(2, std::memory_order_release);
         simqvfr::logf("lmu mvr probe: SQVFR_MVS_ADOPT_EXISTING_DEVICE refused (%s): a device made before the layer "
                       "loaded is seen only from its session (hooked late)",
-                      why);
+                      why.c_str());
         return false;
     };
-    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
-    const auto create = d3d11 ? reinterpret_cast<CreateDeviceFn>(GetProcAddress(d3d11, "D3D11CreateDevice")) : nullptr;
-    if (!create)
+    // The system's d3d11.dll (a proxy of the same name in the game's folder would be a wrapper of it).
+    wchar_t system[MAX_PATH] = {};
+    const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+    HMODULE d3d11 = n && n < MAX_PATH - 12 ? GetModuleHandleW((std::wstring(system) + L"\\d3d11.dll").c_str()) : nullptr;
+    const HMODULE named = GetModuleHandleW(L"d3d11.dll");
+    if (!d3d11)
+        d3d11 = named;
+    if (!d3d11)
         return refuse("d3d11.dll isn't loaded: no device can exist yet");
+    d3d11Module = d3d11;
+    const std::wstring d3d11Path = module_path(d3d11);
+    void* exported = reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDevice"));
+    void* fromFile = pristine_export(d3d11, "D3D11CreateDevice");
+    std::string exportNote = "D3D11CreateDevice " + where(exported);
+    if (exported && module_at(exported) != d3d11) {
+        exportNote += fromFile ? " (its export table points elsewhere: the file's export used, " + where(fromFile) + ")"
+                               : " (its export table points elsewhere, and the file's couldn't be read)";
+    }
+    const auto create = reinterpret_cast<CreateDeviceFn>(exported && module_at(exported) != d3d11 && fromFile ? fromFile
+                                                                                                             : exported);
+    simqvfr::logf("lmu mvr probe: adoption diagnostics: d3d11.dll %ls%s; %s", d3d11Path.c_str(),
+                  named && named != d3d11 ? (std::string(" (another module named d3d11.dll is loaded: ") +
+                                             module_and_offset(named) + ")").c_str()
+                                          : "",
+                  exportNote.c_str());
+    if (!create)
+        return refuse("d3d11.dll exports no D3D11CreateDevice");
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
     Microsoft::WRL::ComPtr<ID3D11Device> device;
@@ -1563,22 +1903,62 @@ bool hook_device_functions() {
     void* const* vt = *reinterpret_cast<void* const* const*>(device.Get());
     const bool has3 = SUCCEEDED(device.As(&device3)) && device3 &&
                       *reinterpret_cast<void* const* const*>(device3.Get()) == vt;
-    void* fns[5] = {vt[kCreateInputLayoutSlot], vt[kCreateVertexShaderSlot], vt[kCreatePixelShaderSlot],
-                    vt[kCreateTexture2DSlot], has3 ? vt[kCreateTexture2D1Slot] : nullptr};
+    void* entries[5] = {};
+    for (int i = 0; i < 5; ++i)
+        entries[i] = i < 4 || has3 ? vt[kFunctionSlots[i]] : nullptr;
+    {
+        std::string line = std::string("lmu mvr probe: adoption diagnostics: the throwaway ") + kind + " device: vtable " +
+                           where(vt);
+        for (int i = 0; i < 5; ++i)
+            line += std::string("; ") + kFunctionNames[i] + " " + (entries[i] ? where(entries[i]) : std::string("none"));
+        simqvfr::log_line(line.c_str());
+    }
     device3.Reset();
     device.Reset();  // released before anything is hooked
-    const HMODULE runtime = module_at(reinterpret_cast<const void*>(create));
+    if (module_at(vt) != d3d11)
+        return refuse("the throwaway device is a wrapper: its vtable lies in " + where(vt) +
+                      ", not in d3d11.dll: d3d11's own functions can't be read from it");
+    // Each entry against the file's: an entry overwritten in place by another hooker leads to its code first; d3d11's
+    // own function (the file's entry) is the one hooked, and calls coming through the hooker are judged by its caller.
+    void* fns[5] = {};
+    std::vector<HMODULE> patchers;
+    int patched = 0;
+    std::string path = "the file's entries";
     for (int i = 0; i < 5; ++i) {
-        if (!fns[i] && i == 4)
+        if (!entries[i])
             continue;
-        if (!fns[i] || module_at(fns[i]) != runtime)
-            return refuse("a device function lies outside the module that made the device");
-        for (int j = 0; j < i; ++j)
-            if (fns[j] == fns[i])
-                return refuse("two of the device functions are one function");
+        std::string why;
+        void* pristine = pristine_pointer(d3d11, vt + kFunctionSlots[i], why);
+        if (pristine) {
+            fns[i] = pristine;
+            if (entries[i] != pristine) {
+                ++patched;
+                // Calls coming through the hooker's code: judged by its caller, unless that code is the game's own
+                // (Custom Shaders Patch's, in the game's folder), whose calls adopt as they are.
+                const HMODULE by = module_at(entries[i]);
+                std::string notGame;
+                const bool game = by && creator_is_game(by, &notGame);
+                if (by && by != d3d11 && !game && std::find(patchers.begin(), patchers.end(), by) == patchers.end())
+                    patchers.push_back(by);
+                simqvfr::logf("lmu mvr probe: adoption: d3d11's %s entry was overwritten in place (it leads to %s): "
+                              "d3d11's own %s hooked instead; calls coming through that code %s",
+                              kFunctionNames[i], where(entries[i]).c_str(), where(pristine).c_str(),
+                              game ? "are the game's own (it lies in the game's folder)"
+                                   : ("are judged by their caller on the stack (" + notGame + ")").c_str());
+            }
+        } else if (module_at(entries[i]) == d3d11) {
+            fns[i] = entries[i];  // the file unusable: the entry as it is (it is d3d11's own code)
+            path = "the entries in memory (" + why + ")";
+        } else {
+            return refuse(std::string(kFunctionNames[i]) + "'s entry leads to " + where(entries[i]) +
+                          ", outside d3d11.dll, and d3d11's own couldn't be read from its file: " + why);
+        }
     }
-    const char* names[5] = {"CreateInputLayout", "CreateVertexShader", "CreatePixelShader", "CreateTexture2D",
-                            "CreateTexture2D1"};
+    for (int i = 0; i < 5; ++i)
+        for (int j = 0; j < i; ++j)
+            if (fns[i] && fns[i] == fns[j])
+                return refuse(std::string(kFunctionNames[j]) + " and " + kFunctionNames[i] + " are one function, " +
+                              where(fns[i]));
     void* detours[5] = {reinterpret_cast<void*>(&fn_input_layout), reinterpret_cast<void*>(&fn_vertex_shader),
                         reinterpret_cast<void*>(&fn_pixel_shader), reinterpret_cast<void*>(&fn_texture2d),
                         reinterpret_cast<void*>(&fn_texture2d1)};
@@ -1586,8 +1966,7 @@ bool hook_device_functions() {
                            reinterpret_cast<void**>(&realPixel), reinterpret_cast<void**>(&realTexture2D),
                            reinterpret_cast<void**>(&realTexture2D1)};
     // Made first, all, then turned on together: none on unless every one could be made.
-    int made = 0;
-    for (; made < 5; ++made) {
+    for (int made = 0; made < 5; ++made) {
         if (!fns[made])
             continue;
         const MH_STATUS s = MH_CreateHook(fns[made], detours[made], originals[made]);
@@ -1595,13 +1974,12 @@ bool hook_device_functions() {
             for (int j = 0; j < made; ++j)
                 if (fns[j])
                     MH_RemoveHook(fns[j]);
-            char why[160];
-            std::snprintf(why, sizeof(why), "%s couldn't be hooked: %s", names[made],
-                          s == MH_ERROR_ALREADY_CREATED ? "another hook of ours is on it" : MH_StatusToString(s));
-            return refuse(why);
+            return refuse(std::string(kFunctionNames[made]) + " at " + where(fns[made]) + " couldn't be hooked: " +
+                          (s == MH_ERROR_ALREADY_CREATED ? "another hook of ours is on it" : MH_StatusToString(s)));
         }
     }
     plainVtable = vt;
+    passThrough = patchers;
     for (int i = 0; i < 5; ++i)
         functionTargets[i] = fns[i];
     for (void* f : fns)
@@ -1611,15 +1989,22 @@ bool hook_device_functions() {
         for (void* f : fns)
             if (f)
                 MH_RemoveHook(f);
+        passThrough.clear();
         return refuse("the hooks couldn't be turned on");
     }
+    patchedEntries.store(patched, std::memory_order_release);
+    nestedPassOn.store(true, std::memory_order_release);
     functionHooks.store(true, std::memory_order_release);
-    const std::wstring path = module_path(runtime);
+    adoptionState.store(1, std::memory_order_release);
+    std::string through;
+    for (HMODULE m : patchers)
+        through += (through.empty() ? "" : ", ") + module_and_offset(m);
     simqvfr::logf("lmu mvr probe: SQVFR_MVS_ADOPT_EXISTING_DEVICE: %ls's CreateInputLayout, CreateVertexShader, "
-                  "CreatePixelShader, CreateTexture2D%s hooked (read from a throwaway %s device, released, %.1f ms): "
-                  "the game's existing device is adopted at its first such call by its own code",
-                  path.empty() ? L"d3d11.dll" : path.c_str(), fns[4] ? " and CreateTexture2D1" : "", kind,
-                  ms_since(start));
+                  "CreatePixelShader, CreateTexture2D%s hooked (d3d11's own functions, from %s and a throwaway %s device, "
+                  "released, %.1f ms; %d of its entries overwritten in place by another hooker%s%s): the game's existing "
+                  "device is adopted at its first such call by its own code",
+                  d3d11Path.c_str(), fns[4] ? " and CreateTexture2D1" : "", path.c_str(), kind, ms_since(start), patched,
+                  through.empty() ? "" : ", calls through ", through.c_str());
     return true;
 }
 
@@ -1642,6 +2027,8 @@ void mvr_probe_adopt_existing(bool on) {
 }
 bool mvr_probe_adopts_existing() { return adoptExisting.load(std::memory_order_acquire); }
 bool mvr_probe_device_functions_hooked() { return functionHooks.load(std::memory_order_acquire); }
+int mvr_probe_adoption_state() { return adoptionState.load(std::memory_order_acquire); }
+int mvr_probe_adoption_patched_entries() { return patchedEntries.load(std::memory_order_acquire); }
 void* mvr_probe_device_function(int which) {
     return which >= 0 && which < 5 && functionHooks.load(std::memory_order_acquire) ? functionTargets[which] : nullptr;
 }
@@ -1767,6 +2154,15 @@ void mvr_probe_device(ID3D11Device* device) {
         unhook_device_creation();
     }
     pastFirstSession.store(true, std::memory_order_release);
+    if (adoptExisting.load(std::memory_order_acquire) && device) {  // the session's device, once each (at most 4)
+        static std::mutex saidMutex;
+        static std::vector<ID3D11Device*> said;
+        std::lock_guard guard(saidMutex);
+        if (std::find(said.begin(), said.end(), device) == said.end() && said.size() < 4) {
+            said.push_back(device);
+            describe_device("the session's device", device);
+        }
+    }
     log_support(device, "xrCreateSession");
     int before = 0, index = -1;
     {

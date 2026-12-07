@@ -123,7 +123,8 @@ int SIM_QVFR_TEST_MAIN() {
               std::memcmp(vsCode, vsFunction, sizeof(vsCode)) != 0 && mvs::mvr_probe_device_function(4) == plain[54],
           "d3d11's device functions hooked (read from the throwaway device: the same functions as the game's devices')");
     check(log_now().find("SQVFR_MVS_ADOPT_EXISTING_DEVICE: ") != std::string::npos &&
-              log_now().find("hooked (read from a throwaway ") != std::string::npos,
+              log_now().find("hooked (d3d11's own functions, from the file's entries and a throwaway ") != std::string::npos &&
+              log_now().find("0 of its entries overwritten in place") != std::string::npos,
           "the log says what was hooked and from what");
     check(mvs::mvr_probe_hooked_devices() == 0, "the throwaway device: not hooked, not adopted (made before the hooks)");
     host.multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 0);

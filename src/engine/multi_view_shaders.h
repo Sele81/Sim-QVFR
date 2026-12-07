@@ -109,6 +109,10 @@ void mvr_probe_adopt_existing(bool on);
 bool mvr_probe_adopts_existing();
 // The function hooks are in.
 bool mvr_probe_device_functions_hooked();
+// The option's outcome at the install: 0 not asked, 1 the hooks in, 2 refused (the log names the function and module);
+// and how many of the five d3d11 vtable entries another hooker had overwritten in place (d3d11's own functions hooked).
+int mvr_probe_adoption_state();
+int mvr_probe_adoption_patched_entries();
 // The hooked function (0 CreateInputLayout, 1 CreateVertexShader, 2 CreatePixelShader, 3 CreateTexture2D,
 // 4 CreateTexture2D1), null when not hooked (the tests compare its code).
 void* mvr_probe_device_function(int which);

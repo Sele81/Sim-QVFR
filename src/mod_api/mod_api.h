@@ -381,7 +381,9 @@ enum {
     SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS = 15,  /* its pixel shaders seen since then */
     SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS = 16,  /* its input layouts seen since then */
     SQVFR_MVS_COUNT_SESSION_TEXTURES = 17,       /* its CreateTexture2D(1) calls seen since then (while a rule was set) */
-    SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC = 18   /* when texture_widen's rule first matched a creation (ticks; 0: never) */
+    SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC = 18,  /* when texture_widen's rule first matched a creation (ticks; 0: never) */
+    SQVFR_MVS_COUNT_ADOPTION = 19,               /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: 0 not asked, 1 hooks in, 2 refused */
+    SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES = 20 /* d3d11 vtable entries another hooker had overwritten (of 5) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {

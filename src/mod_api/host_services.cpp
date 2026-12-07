@@ -386,6 +386,8 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS: return mvs::mvr_probe_session_device().inputLayouts;
         case SQVFR_MVS_COUNT_SESSION_TEXTURES: return mvs::mvr_probe_session_device().textures;
         case SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC: return static_cast<uint64_t>(simqvfr::widen::first_match_qpc());
+        case SQVFR_MVS_COUNT_ADOPTION: return static_cast<uint64_t>(mvs::mvr_probe_adoption_state());
+        case SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES: return static_cast<uint64_t>(mvs::mvr_probe_adoption_patched_entries());
         default: return 0;
     }
 }
