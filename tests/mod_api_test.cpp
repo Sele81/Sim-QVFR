@@ -3,7 +3,7 @@
 // every struct survives the trip core -> C table -> C++ mod -> core (AdapterMod over a recording GameAdapter); the mod
 // is told which game it is in; and SCS Software's two games, still built in, reach the layer through one mod's tables.
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 
 #include <cmath>
@@ -41,6 +41,7 @@
 #include "mod_api/mod.hpp"
 #include "mod_api/mod_multi_view.hpp"
 #include "engine/multi_view_shaders_abi.h"
+#include "engine/context_hooks.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
 
@@ -2838,6 +2839,151 @@ void framegen_through_the_tables() {
           "framegen: a core's view struct from before the glass inputs: the reactive mask written, the glass not past it");
 }
 
+// The appended copy entries (SQVFR_D3D11_COPY_*: copy / copy_after) and resolve_replace, through the host with a mod's
+// C observers on WARP: not wanted, nothing new is hooked and the copies are D3D11's own byte for byte (the observers,
+// set, never called); wanted, each copy is seen with its arguments, a copy the observer answers isn't passed on (the
+// destination untouched), one it lets through is D3D11's; a resolve the observer answers isn't passed on, `resolved`
+// still runs. Run before anything in this process asks for the copy entries (the hooks stay in d3d11's code).
+struct CopySeen {
+    int copies = 0, afters = 0, afterReplaced = 0, resolves = 0, resolved = 0;
+    SqvfrCopyCall last = {};
+    void* replaceDst = nullptr;  // a copy into this one is answered by the observer
+    bool replaceResolve = false;
+} copySeen;
+void* copyContext = nullptr;
+
+void host_d3d11_copy_hooks_on_warp() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "a WARP device (copies)");
+        return;
+    }
+    copyContext = context.Get();
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    // Two 16x8 RGBA8 textures with known contents, a staging one to read back, and a multisampled one to resolve.
+    const auto make = [&](UINT samples, D3D11_USAGE usage, UINT bind, UINT cpu, uint8_t fill, ComPtr<ID3D11Texture2D>& t) {
+        D3D11_TEXTURE2D_DESC td = {16, 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {samples, 0}, usage, bind, cpu, 0};
+        std::vector<uint8_t> px(16 * 8 * 4, fill);
+        D3D11_SUBRESOURCE_DATA init = {px.data(), 16 * 4, 0};
+        return SUCCEEDED(device->CreateTexture2D(&td, samples > 1 ? nullptr : &init, &t));
+    };
+    ComPtr<ID3D11Texture2D> a, b, staging, ms;
+    check(make(1, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0x11, a) &&
+              make(1, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0x22, b) &&
+              make(1, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, staging) &&
+              make(4, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0, ms),
+          "the copy test's textures");
+    if (!a || !b || !staging || !ms)
+        return;
+    const auto first_byte = [&](ID3D11Texture2D* t) {
+        context->CopyResource(staging.Get(), t);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        int v = -1;
+        if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            v = static_cast<const uint8_t*>(m.pData)[0];
+            context->Unmap(staging.Get(), 0);
+        }
+        return v;
+    };
+    SqvfrD3D11Observers o = sqvfr::sized<SqvfrD3D11Observers>();
+    o.copy = [](void* c, const SqvfrCopyCall* call) -> int32_t {
+        if (c != copyContext)
+            return 0;
+        ++copySeen.copies;
+        copySeen.last = *call;
+        return call->dst == copySeen.replaceDst ? 1 : 0;
+    };
+    o.copy_after = [](void* c, const SqvfrCopyCall*, int32_t replaced) {
+        if (c != copyContext)
+            return;
+        ++copySeen.afters;
+        copySeen.afterReplaced += replaced ? 1 : 0;
+    };
+    o.resolve_replace = [](void* c, void*, uint32_t, void*, uint32_t, uint32_t) -> int32_t {
+        if (c != copyContext)
+            return 0;
+        ++copySeen.resolves;
+        return copySeen.replaceResolve ? 1 : 0;
+    };
+    o.resolved = [](void* c, void*, uint32_t, void*, uint32_t, uint32_t) {
+        if (c == copyContext)
+            ++copySeen.resolved;
+    };
+
+    // ---- Not wanted: nothing new hooked, the copies D3D11's own ----
+    const int hookedBefore = simqvfr::context_hooks::stats().functions;
+    check(h.d3d11_hooks_install(context.Get(), 1u << SQVFR_D3D11_DRAW, &o) == 1, "install without the copy entries");
+    const int hookedAfter = simqvfr::context_hooks::stats().functions;
+    context->CopyResource(a.Get(), b.Get());
+    const int plainCopy = first_byte(a.Get());
+    const D3D11_BOX box = {0, 0, 0, 4, 4, 1};
+    context->CopySubresourceRegion(b.Get(), 0, 2, 2, 0, staging.Get(), 0, &box);  // (staging -> default: allowed)
+    h.d3d11_hooks_uninstall();
+    char what[256];
+    std::snprintf(what, sizeof(what), "copy entries not wanted: no new d3d11 function hooked (%d before, %d after), the "
+                                      "observers never called, CopyResource D3D11's own (0x%02x)",
+                  hookedBefore, hookedAfter, plainCopy);
+    check(hookedAfter == hookedBefore && copySeen.copies == 0 && copySeen.afters == 0 && plainCopy == 0x22, what);
+
+    // ---- Wanted ----
+    const uint32_t wanted = (1u << SQVFR_D3D11_COPY_RESOURCE) | (1u << SQVFR_D3D11_COPY_SUBRESOURCE_REGION) |
+                            (1u << SQVFR_D3D11_COPY_SUBRESOURCE_REGION1) | (1u << SQVFR_D3D11_RESOLVE_SUBRESOURCE);
+    check(h.d3d11_hooks_install(context.Get(), wanted, &o) == 1, "install with the copy entries");
+    check(simqvfr::context_hooks::stats().functions > hookedAfter, "the copy entries' d3d11 functions hooked");
+    // Fresh contents: a = 0x11 again (UpdateSubresource isn't observed here).
+    std::vector<uint8_t> px(16 * 8 * 4, 0x11);
+    context->UpdateSubresource(a.Get(), 0, nullptr, px.data(), 16 * 4, 0);
+    context->CopyResource(a.Get(), b.Get());  // let through
+    check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_RESOURCE && copySeen.last.dst == a.Get() &&
+              copySeen.last.src == b.Get() && copySeen.last.size == sizeof(SqvfrCopyCall) && copySeen.afters == 1 &&
+              copySeen.afterReplaced == 0 && first_byte(a.Get()) == 0x22,
+          "CopyResource seen with its arguments (dst, src), let through: D3D11's copy done, copy_after told");
+    // (first_byte's own CopyResource into the staging texture is seen too: counts from here.)
+    copySeen = CopySeen();
+    context->UpdateSubresource(a.Get(), 0, nullptr, px.data(), 16 * 4, 0);
+    copySeen.replaceDst = a.Get();
+    context->CopyResource(a.Get(), b.Get());  // answered by the observer: not passed on
+    copySeen.replaceDst = nullptr;
+    check(copySeen.copies == 1 && copySeen.afterReplaced == 1 && first_byte(a.Get()) == 0x11,
+          "a CopyResource the observer answers isn't passed on (the destination untouched), copy_after told replaced");
+    copySeen = CopySeen();
+    context->CopySubresourceRegion(b.Get(), 0, 3, 2, 0, a.Get(), 0, &box);
+    check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION && copySeen.last.dst == b.Get() &&
+              copySeen.last.dstX == 3 && copySeen.last.dstY == 2 && copySeen.last.src == a.Get() && copySeen.last.box &&
+              static_cast<const D3D11_BOX*>(copySeen.last.box)->right == 4,
+          "CopySubresourceRegion seen with its arguments (place, box)");
+    ComPtr<ID3D11DeviceContext1> context1;
+    if (SUCCEEDED(context.As(&context1))) {
+        copySeen = CopySeen();
+        context1->CopySubresourceRegion1(b.Get(), 0, 1, 1, 0, a.Get(), 0, &box, D3D11_COPY_DISCARD);
+        check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION1 &&
+                  copySeen.last.flags == D3D11_COPY_DISCARD && copySeen.last.dstX == 1,
+              "CopySubresourceRegion1 seen with its flags");
+    }
+    copySeen = CopySeen();
+    context->UpdateSubresource(b.Get(), 0, nullptr, px.data(), 16 * 4, 0);  // b = 0x11
+    const float red[4] = {1, 0, 0, 1};
+    ComPtr<ID3D11RenderTargetView> msRtv;
+    device->CreateRenderTargetView(ms.Get(), nullptr, &msRtv);
+    context->ClearRenderTargetView(msRtv.Get(), red);
+    copySeen.replaceResolve = true;
+    context->ResolveSubresource(b.Get(), 0, ms.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const int kept = first_byte(b.Get());
+    copySeen.replaceResolve = false;
+    context->ResolveSubresource(b.Get(), 0, ms.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const int resolved = first_byte(b.Get());
+    check(copySeen.resolves == 2 && copySeen.resolved == 2 && kept == 0x11 && resolved == 0xff,
+          "a ResolveSubresource the observer answers isn't passed on (`resolved` still told); one it lets through is "
+          "D3D11's");
+    h.d3d11_hooks_uninstall();
+    copySeen = CopySeen();
+    context->CopyResource(a.Get(), b.Get());
+    check(copySeen.copies == 0, "nothing observed after uninstall");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -2853,6 +2999,7 @@ int SIM_QVFR_TEST_MAIN() {
     core_refuses_newer_mods();
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();
+    host_d3d11_copy_hooks_on_warp();
     host_table_filled();
     game_code_first_party_only();
     host_view_rects();

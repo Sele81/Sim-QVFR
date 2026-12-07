@@ -209,12 +209,18 @@ pass and switches them in. What each side does:
 - **Room in the game's own targets** (appended after ABI 1 froze; nothing happens until you ask). A mod that draws its
   focus views into the game's multisampled scene targets beside each eye: `sqvfr::texture_widen(host, &rule)` (a sized
   `SqvfrTextureWidenRule`: at least `minSamples` samples, exactly `width` x `height` or 0, 0 for the size offered at
-  `views_offered`, any of the `bindAny` bind flags, one mip and layer) makes every matching texture the game creates
+  `views_offered`, any of the `bindAny` bind flags (`0xFFFFFFFF`: any bind flags at all, so a shader-read-only copy the
+  game keeps of a target matches too), one mip and layer) makes every matching texture the game creates
   from then on `extraWidth` wider and `extraHeight` taller, on the devices the service hooked (so with
   `SQVFR_MVS_KEEP_DEVICE_HOOKS` and the service installed; refused otherwise, the log says why). The game draws and
   reads at the size it asked for (its viewports; `Load` at integer pixels doesn't move); with `reportAskedDesc` the
   texture's `GetDesc` answers that size too. `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
   made before the rule, or on a device not hooked, stay as asked: check the targets you see. Null clears the rule.
+  D3D11 drops a `CopyResource` or `ResolveSubresource` between a widened texture and one of the asked size (the real
+  sizes differ; silently without the debug layer): ask for `SQVFR_D3D11_COPY_RESOURCE`, `_COPY_SUBRESOURCE_REGION`,
+  `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
+  `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
+  call is then not passed on). Not asked, those functions aren't hooked.
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel

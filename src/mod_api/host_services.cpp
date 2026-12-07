@@ -148,7 +148,11 @@ namespace ch = context_hooks;
 static_assert(int{SQVFR_D3D11_UNMAP} == int{ch::kUnmap} &&
                   int{SQVFR_D3D11_RESOLVE_SUBRESOURCE} == int{ch::kResolveSubresource} &&
                   int{SQVFR_D3D11_DRAW_INSTANCED} == int{ch::kDrawInstanced} &&
-                  int{SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1} == int{ch::kPSSetConstantBuffers1},
+                  int{SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1} == int{ch::kPSSetConstantBuffers1} &&
+                  int{SQVFR_D3D11_CLEAR_STATE} == int{ch::kClearState} &&
+                  int{SQVFR_D3D11_COPY_RESOURCE} == int{ch::kCopyResource} &&
+                  int{SQVFR_D3D11_COPY_SUBRESOURCE_REGION} == int{ch::kCopySubresourceRegion} &&
+                  int{SQVFR_D3D11_COPY_SUBRESOURCE_REGION1} == int{ch::kCopySubresourceRegion1},
               "mod_api.h's D3D11 entries follow context_hooks.h's");
 
 SqvfrD3D11Observers modObservers = {};
@@ -255,6 +259,26 @@ void t_bind(ID3D11DeviceContext* c, ch::Entry e, UINT start, UINT count, void* c
              reinterpret_cast<const uint32_t*>(num));
 }
 
+SqvfrCopyCall c_copy_call(const ch::CopyCall& call) {
+    return {sizeof(SqvfrCopyCall), static_cast<int32_t>(call.entry), static_cast<void*>(call.dst), call.dstSub,
+            call.dstX, call.dstY, call.dstZ, static_cast<void*>(call.src), call.srcSub,
+            static_cast<const void*>(call.box), call.flags};
+}
+bool t_copy(ID3D11DeviceContext* c, const ch::CopyCall& call) {
+    const SqvfrCopyCall cc = c_copy_call(call);
+    return mod_call("d3d11.copy", modObservers.copy, static_cast<void*>(c), &cc) != 0;
+}
+void t_copy_after(ID3D11DeviceContext* c, const ch::CopyCall& call, bool replaced) {
+    const SqvfrCopyCall cc = c_copy_call(call);
+    mod_call("d3d11.copy_after", modObservers.copy_after, static_cast<void*>(c), &cc, b(replaced));
+}
+bool t_resolve_replace(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub,
+                       DXGI_FORMAT f) {
+    return mod_call("d3d11.resolve_replace", modObservers.resolve_replace, static_cast<void*>(c), static_cast<void*>(dst),
+                    static_cast<uint32_t>(dstSub), static_cast<void*>(src), static_cast<uint32_t>(srcSub),
+                    static_cast<uint32_t>(f)) != 0;
+}
+
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
     // A refusal says why (once each: a mod may ask every session): one observer set per process, so a second install
     // waits for d3d11_hooks_uninstall.
@@ -296,6 +320,9 @@ int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D1
     o.clear_target = modObservers.clear_target ? t_clear_target : nullptr;
     o.clear_depth = modObservers.clear_depth ? t_clear_depth : nullptr;
     o.bind = modObservers.bind ? t_bind : nullptr;
+    o.copy = modObservers.copy ? t_copy : nullptr;
+    o.copy_after = modObservers.copy_after ? t_copy_after : nullptr;
+    o.resolve_replace = modObservers.resolve_replace ? t_resolve_replace : nullptr;
     const bool hooked = ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o);
     if (!hooked)
         log_line("mod: d3d11_hooks_install refused: the hooking library couldn't start (the log line above says why)");

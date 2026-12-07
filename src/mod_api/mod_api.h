@@ -231,8 +231,26 @@ enum {
     SQVFR_D3D11_CS_SET_CONSTANT_BUFFERS1 = 25, /* bind (with first / num) */
     SQVFR_D3D11_PS_SET_SHADER_RESOURCES = 26,  /* bind */
     SQVFR_D3D11_CS_SET_SHADER_RESOURCES = 27,  /* bind */
-    SQVFR_D3D11_CLEAR_STATE = 28               /* bind (count 0, items null) */
+    SQVFR_D3D11_CLEAR_STATE = 28,              /* bind (count 0, items null) */
+    /* Appended 2026-12-07 (the copies; SqvfrD3D11Observers' copy / copy_after after bind). Not asked: those functions
+     * aren't hooked at all, the copies go on as they always did. */
+    SQVFR_D3D11_COPY_RESOURCE = 29,            /* copy / copy_after */
+    SQVFR_D3D11_COPY_SUBRESOURCE_REGION = 30,  /* copy / copy_after */
+    SQVFR_D3D11_COPY_SUBRESOURCE_REGION1 = 31  /* copy / copy_after (ID3D11DeviceContext1's, its CopyFlags in `flags`) */
 };
+
+/* A copy's arguments (SqvfrD3D11Observers::copy, copy_after; appended 2026-12-07). `dst` and `src` ID3D11Resource*, `box`
+ * a D3D11_BOX or null; CopyResource's subresources, place and box 0 / null. */
+typedef struct SqvfrCopyCall {
+    uint32_t size;
+    int32_t entry; /* SQVFR_D3D11_COPY_RESOURCE, _COPY_SUBRESOURCE_REGION or _COPY_SUBRESOURCE_REGION1 */
+    void* dst;
+    uint32_t dstSub, dstX, dstY, dstZ;
+    void* src;
+    uint32_t srcSub;
+    const void* box;
+    uint32_t flags; /* CopySubresourceRegion1's CopyFlags (0 for the others) */
+} SqvfrCopyCall;
 
 /* A draw's arguments (SqvfrD3D11Observers::draw_replace, draw_call_after). */
 typedef struct SqvfrDrawCall {
@@ -284,6 +302,15 @@ typedef struct SqvfrD3D11Observers {
     void (*clear_depth)(void* context, void* dsv, uint32_t flags, float depth, uint32_t stencil);
     void (*bind)(void* context, int32_t entry, uint32_t start, uint32_t count, void* const* items, const uint32_t* first,
                  const uint32_t* num);
+    /* Appended 2026-12-07 (each null unless the mod wants it; an older mod's struct ends before them). copy: a copy
+     * (SQVFR_D3D11_COPY_*, its bit asked) before it goes on: nonzero when the mod did it itself (its own calls inside the
+     * observer go straight on), the game's call is then not passed on; 0 lets it through. copy_after: after it went on
+     * or was answered (`replaced` 1). resolve_replace: ResolveSubresource (SQVFR_D3D11_RESOLVE_SUBRESOURCE), after
+     * `resolve`: nonzero when the mod resolved in the game's place (the game's call not passed on; `resolved` still
+     * runs). */
+    int32_t (*copy)(void* context, const SqvfrCopyCall* call);
+    void (*copy_after)(void* context, const SqvfrCopyCall* call, int32_t replaced);
+    int32_t (*resolve_replace)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
 } SqvfrD3D11Observers;
 
 /* A view's pixel rect in the game's target (SqvfrHost::view_rect). */
@@ -411,7 +438,8 @@ typedef struct SqvfrTextureWidenRule {
     uint32_t size;
     uint32_t minSamples;      /* 2: multisampled only */
     uint32_t width, height;   /* the exact size asked that is widened; 0, 0: the size last offered (views_offered) */
-    uint32_t bindAny;         /* D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL */
+    uint32_t bindAny;         /* D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL; 0xFFFFFFFF: any bind flags (a
+                                 multisampled texture always has some: D3D11 refuses one with none) */
     uint32_t extraWidth, extraHeight; /* pixels added */
     int32_t reportAskedDesc;  /* 1: GetDesc / GetDesc1 on a widened texture answer the size the game asked for */
 } SqvfrTextureWidenRule;

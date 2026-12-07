@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -120,12 +121,15 @@ uint64_t extra_of(const Record& r) {
 }
 
 const char* bind_text(uint32_t bind) {
-    return (bind & D3D11_BIND_DEPTH_STENCIL) ? "depth" : (bind & D3D11_BIND_RENDER_TARGET) ? "render target" : "other";
+    return (bind & D3D11_BIND_DEPTH_STENCIL)      ? "depth"
+           : (bind & D3D11_BIND_RENDER_TARGET)    ? "render target"
+           : bind == D3D11_BIND_SHADER_RESOURCE ? "shader-read-only texture"
+                                                  : "other";
 }
 
 // After a widened creation: the record, the counts, the GetDesc copy.
 void widened_made(ID3D11Texture2D* texture, uint32_t askedW, uint32_t askedH, uint32_t w, uint32_t h, uint32_t format,
-                  uint32_t samples, uint32_t bind, bool reportAsked) {
+                  uint32_t samples, uint32_t bind, uint32_t usage, bool reportAsked) {
     Record r = {askedW, askedH, w, h, format, samples, reportAsked ? 1 : 0};
     texture->SetPrivateData(kWidenedGuid, sizeof(r), &r);
     bool reported = false;
@@ -137,7 +141,8 @@ void widened_made(ID3D11Texture2D* texture, uint32_t askedW, uint32_t askedH, ui
     const uint64_t extra = extra_of(r);
     extraByteCount.fetch_add(extra, std::memory_order_relaxed);
     if (widenedLogged.fetch_add(1, std::memory_order_relaxed) < 24)
-        logf("texture widen: a %s, format %u x%u, asked %ux%u, made %ux%u (+%.1f MB)%s", bind_text(bind), format, samples,
+        logf("texture widen: a %s (bind 0x%x, usage %u), format %u x%u, asked %ux%u, made %ux%u (+%.1f MB)%s",
+             bind_text(bind), bind, usage, format, samples,
              askedW, askedH, w, h, extra / (1024.0 * 1024.0),
              !reportAsked ? "; GetDesc answers the real size"
              : reported   ? "; GetDesc answers the asked size"
@@ -216,9 +221,17 @@ bool set_rule(const Rule* r, std::string* why) {
     const int devices = mvs::mvr_probe_texture_entries();
     ruleActive.store(true, std::memory_order_release);
     const uint32_t w = r->width ? r->width : offeredW.load(), h = r->width ? r->height : offeredH.load();
-    logf("texture widen: textures of %ux%u%s with %u+ samples bound as 0x%x widened by %u x %u%s; texture creation hooked on "
-         "%d device%s",
-         w, h, r->width ? "" : " (the size offered)", std::max(1u, r->minSamples), r->bindAny, r->extraWidth,
+    logf("texture widen: textures of %ux%u%s with %u+ samples bound as %s widened by %u x %u%s; texture creation hooked "
+         "on %d device%s",
+         w, h, r->width ? "" : " (the size offered)", std::max(1u, r->minSamples),
+         [&] {
+             static thread_local char bound[16];
+             if (r->bindAny == 0xFFFFFFFFu)
+                 return "anything";
+             std::snprintf(bound, sizeof(bound), "0x%x", r->bindAny);
+             return static_cast<const char*>(bound);
+         }(),
+         r->extraWidth,
          r->extraHeight, r->reportAskedDesc ? ", GetDesc answering the asked size" : "", devices,
          devices == 1 ? "" : "s");
     return true;
@@ -262,7 +275,7 @@ HRESULT create_2d(ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc, const 
         return original(device, desc, init, out);
     }
     widened_made(*out, desc->Width, desc->Height, w, h, desc->Format, desc->SampleDesc.Count, desc->BindFlags,
-                 reportAsked);
+                 static_cast<uint32_t>(desc->Usage), reportAsked);
     return hr;
 }
 
@@ -286,7 +299,7 @@ HRESULT create_2d1(ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc, con
         return original(device, desc, init, out);
     }
     widened_made(*out, desc->Width, desc->Height, w, h, desc->Format, desc->SampleDesc.Count, desc->BindFlags,
-                 reportAsked);
+                 static_cast<uint32_t>(desc->Usage), reportAsked);
     return hr;
 }
 

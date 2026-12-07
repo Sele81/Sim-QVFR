@@ -26,7 +26,7 @@ namespace simqvfr::widen {
 struct Rule {
     uint32_t minSamples = 2;     // the sample count at least
     uint32_t width = 0, height = 0;  // the exact size asked; 0, 0: the size last offered (note_offered)
-    uint32_t bindAny = 0;        // D3D11_BIND_* bits, any of them
+    uint32_t bindAny = 0;        // D3D11_BIND_* bits, any of them (0xFFFFFFFF: any bind flags at all; 0 widens nothing)
     uint32_t extraWidth = 0, extraHeight = 0;
     bool reportAskedDesc = false;
 };
