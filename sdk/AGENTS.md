@@ -198,6 +198,14 @@ pass and switches them in. What each side does:
   game's own code made it (a module in the game's folder that isn't an OpenXR runtime, API layer or OpenVR shim);
   the runtime's and other tools' devices are left alone (a device made from inside D3D11 itself is judged by its
   caller on the stack). An older core ignores the option (hooked late, as before).
+- **A device made before the layer loaded** (appended after ABI 1 froze; off by default). A game that makes its device
+  before it starts VR (Assetto Corsa: its device and swap chain, then OpenVR -> OpenComposite -> OpenXR) has no creation
+  to hook. `multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1)` (with `SQVFR_MVS_KEEP_DEVICE_HOOKS`) before
+  `multi_view_shaders_install`: the service hooks D3D11's own shader, input layout and texture creation functions, and
+  adopts the game's existing device at the first such call the game's own code makes on it (the same rule: a module in
+  the game's folder that isn't a runtime, layer or OpenVR shim). From then on it is served like a device hooked at its
+  creation; what was made on it before isn't seen. `multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE)` says how
+  the session's device was seen (`SQVFR_MVS_DEVICE_*`). An older core ignores the option.
 - **Room in the game's own targets** (appended after ABI 1 froze; nothing happens until you ask). A mod that draws its
   focus views into the game's multisampled scene targets beside each eye: `sqvfr::texture_widen(host, &rule)` (a sized
   `SqvfrTextureWidenRule`: at least `minSamples` samples, exactly `width` x `height` or 0, 0 for the size offered at
