@@ -930,6 +930,14 @@ target_compile_definitions(multi_view_keep_hooks_test PRIVATE UNICODE _UNICODE W
 target_compile_options(multi_view_keep_hooks_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(multi_view_keep_hooks_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# SQVFR_MVS_ADOPT_EXISTING_DEVICE (tests/multi_view_adopt_test.cpp): devices made before the service installs adopted at
+# the game's first call on them (D3D11's device functions hooked), the runtime's left alone, one service per call (WARP).
+sim_qvfr_test(multi_view_adopt_test tests/multi_view_adopt_test.cpp)
+target_include_directories(multi_view_adopt_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_adopt_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_adopt_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_adopt_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Texture widening (tests/texture_widen_test.cpp): SqvfrHost::texture_widen on WARP devices the multi-view service
 # hooked: what matches, the widened textures drawn and read back as asked, GetDesc answering the asked size.
 sim_qvfr_test(texture_widen_test tests/texture_widen_test.cpp)
@@ -1726,7 +1734,7 @@ set(SIM_QVFR_GPU_TESTS
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
-  texture_widen_test ms_dims_twin_test)
+  texture_widen_test ms_dims_twin_test multi_view_adopt_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

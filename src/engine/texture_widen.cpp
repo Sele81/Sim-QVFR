@@ -24,6 +24,7 @@ std::atomic<bool> ruleActive{false};
 std::atomic<uint32_t> offeredW{0}, offeredH{0};
 std::atomic<uint64_t> widenedCount{0}, extraByteCount{0};
 std::atomic<int> refusedLogged{0}, widenedLogged{0};
+std::atomic<int64_t> firstMatchQpc{0};  // first_match_qpc
 
 std::mutex ownMutex;
 std::vector<HMODULE> ownModules;  // the mods' DLLs (own_module)
@@ -151,6 +152,12 @@ bool rule_for(const Desc& d, uint32_t& w, uint32_t& h, bool& reportAsked) {
     }
     if (!matches(r, d, offeredW.load(std::memory_order_relaxed), offeredH.load(std::memory_order_relaxed)))
         return false;
+    if (firstMatchQpc.load(std::memory_order_relaxed) == 0) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        int64_t none = 0;
+        firstMatchQpc.compare_exchange_strong(none, now.QuadPart, std::memory_order_relaxed);
+    }
     Desc sized = d;
     if (!widened_size(r, sized, w, h)) {
         if (refusedLogged.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -292,6 +299,7 @@ bool widened(void* texture, Widened& out) {
 }
 
 uint64_t textures_widened() { return widenedCount.load(std::memory_order_relaxed); }
+int64_t first_match_qpc() { return firstMatchQpc.load(std::memory_order_relaxed); }
 uint64_t extra_bytes() { return extraByteCount.load(std::memory_order_relaxed); }
 
 uint32_t format_bits(uint32_t f) {

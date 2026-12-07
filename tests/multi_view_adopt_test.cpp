@@ -1,0 +1,276 @@
+// SQVFR_MVS_ADOPT_EXISTING_DEVICE (engine/multi_view_shaders.h mvr_probe_adopt_existing), on WARP devices: devices made
+// BEFORE the service installs (as Assetto Corsa's is, before the layer loads) are adopted at the first CreateVertexShader
+// or CreateTexture2D the game's own code makes on them (here the test's exe), and from then on served as a device hooked
+// at its creation: shaders twinned, an eye-size multisampled texture widened by the armed rule. A device used by "the
+// runtime" (its calls judged as d3d11.dll's, outside the game's folder) is never adopted and its calls are untouched; a
+// device hooked at its creation is served once per call (no second twin, no second widening); a call that reaches the
+// function past a copy is served once; xrCreateSession on an adopted device says so and hooks nothing again; many threads
+// at once. The option off is multi_view_keep_hooks_test's (d3d11's functions untouched).
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "engine/multi_view_shaders.h"
+#include "log.h"
+#include "mod_api/host_services.h"
+#include "mod_api/mod.hpp"
+#include "mod_api/mod_api.h"
+#include "test_util.h"
+
+using Microsoft::WRL::ComPtr;
+namespace mvs = simqvfr::mvs;
+
+namespace {
+
+std::vector<uint8_t> compile(const char* source, const char* profile) {
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(source, std::strlen(source), "test", nullptr, nullptr, "main", profile, 0, 0, &code, &errors)))
+        return {};
+    const auto* p = static_cast<const uint8_t*>(code->GetBufferPointer());
+    return {p, p + code->GetBufferSize()};
+}
+
+// A vertex shader whose bytecode differs by `k` (a constant in it): a distinct shader for the service.
+std::vector<uint8_t> vertex_shader(int k) {
+    char source[256];
+    std::snprintf(source, sizeof(source),
+                  "struct O { float4 p : SV_Position; float2 t : TEXCOORD0; };"
+                  "O main(float4 p : POSITION) { O o; o.p = p * %d.0; o.t = p.xy; return o; }",
+                  k + 1);
+    return compile(source, "vs_4_0");
+}
+
+ComPtr<ID3D11Device> warp() {
+    ComPtr<ID3D11Device> d;
+    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d, nullptr, nullptr);
+    return d;
+}
+
+void** vtable_of(ID3D11Device* d) { return d ? *reinterpret_cast<void***>(d) : nullptr; }
+
+ComPtr<IUnknown> twin_of(ID3D11DeviceChild* shader) {
+    IUnknown* u = nullptr;
+    UINT size = sizeof(u);
+    ComPtr<IUnknown> out;
+    if (shader && SUCCEEDED(shader->GetPrivateData(mvs::kMvrInstancedTwinGuid, &size, &u)) && u)
+        out.Attach(u);
+    return out;
+}
+
+ComPtr<ID3D11VertexShader> make_vs(ID3D11Device* d, const std::vector<uint8_t>& code) {
+    ComPtr<ID3D11VertexShader> vs;
+    if (d)
+        d->CreateVertexShader(code.data(), code.size(), nullptr, &vs);
+    return vs;
+}
+
+ComPtr<ID3D11Texture2D> make_ms(ID3D11Device* d, UINT w, UINT h) {
+    D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {4, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ComPtr<ID3D11Texture2D> t;
+    if (d)
+        d->CreateTexture2D(&td, nullptr, &t);
+    return t;
+}
+
+UINT width_of(ID3D11Texture2D* t) {
+    D3D11_TEXTURE2D_DESC d = {};
+    if (t)
+        t->GetDesc(&d);
+    return d.Width;
+}
+
+size_t count_of(const std::string& text, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1))
+        ++n;
+    return n;
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    // The game's devices, made before the service installs (Assetto Corsa's, before the layer loads), and the runtime's.
+    ComPtr<ID3D11Device> gameA = warp(), gameB = warp(), gameC = warp(), runtime = warp();
+    void** const plain = vtable_of(gameA.Get());
+    check(gameA && gameB && gameC && runtime && plain, "four WARP devices made before the service");
+    const std::vector<uint8_t> code0 = vertex_shader(0);
+    check(!code0.empty(), "a vertex shader compiled");
+
+    const SqvfrHost& host = simqvfr::mod_api::host_table();
+    const size_t logStart = read_text(simqvfr::log_file()).size();
+    const auto log_now = [&] {
+        const std::string all = read_text(simqvfr::log_file());
+        return all.size() > logStart ? all.substr(logStart) : std::string();
+    };
+    check(!mvs::mvr_probe_adopts_existing(), "off by default");
+    void* const vsFunction = plain[12];
+    uint8_t vsCode[16];
+    std::memcpy(vsCode, vsFunction, sizeof(vsCode));
+    host.multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1);
+    host.multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1);
+    check(mvs::mvr_probe_adopts_existing(), "SQVFR_MVS_ADOPT_EXISTING_DEVICE on through multi_view_shaders_option");
+    check(mvs::mvr_probe_install(nullptr, true), "the service installed (twins attached)");
+    check(mvs::mvr_probe_device_functions_hooked() && mvs::mvr_probe_device_function(1) == vsFunction &&
+              std::memcmp(vsCode, vsFunction, sizeof(vsCode)) != 0 && mvs::mvr_probe_device_function(4) == plain[54],
+          "d3d11's device functions hooked (read from the throwaway device: the same functions as the game's devices')");
+    check(log_now().find("SQVFR_MVS_ADOPT_EXISTING_DEVICE: ") != std::string::npos &&
+              log_now().find("hooked (read from a throwaway ") != std::string::npos,
+          "the log says what was hooked and from what");
+    check(mvs::mvr_probe_hooked_devices() == 0, "the throwaway device: not hooked, not adopted (made before the hooks)");
+    host.multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 0);
+    check(mvs::mvr_probe_adopts_existing() && log_now().find("after multi_view_shaders_install: ignored") != std::string::npos,
+          "the option changed after the install: ignored, said");
+
+    // The rule (the eye size, multisampled), armed as the mod arms it at views_offered.
+    const UINT W = 128, H = 96, extra = 64;
+    SqvfrTextureWidenRule rule = {sizeof(SqvfrTextureWidenRule), 2, W, H,
+                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL, extra, 0, 1};
+    check(sqvfr::texture_widen(&host, &rule), "the widening rule armed");
+
+    // The runtime's device (its calls judged as d3d11.dll's: outside the game's folder): never adopted, untouched.
+    const mvs::MvrProbeStats s0 = mvs::mvr_probe_stats();
+    mvs::mvr_probe_test_creator(true, GetModuleHandleW(L"d3d11.dll"));
+    ComPtr<ID3D11VertexShader> runtimeVs = make_vs(runtime.Get(), code0);
+    ComPtr<ID3D11Texture2D> runtimeMs = make_ms(runtime.Get(), W, H);
+    mvs::mvr_probe_test_creator(false, nullptr);
+    SqvfrTextureWidened info = {sizeof(SqvfrTextureWidened)};
+    check(runtimeVs && !twin_of(runtimeVs.Get()) && runtimeMs && !host.texture_widened(runtimeMs.Get(), &info) &&
+              vtable_of(runtime.Get()) == plain && mvs::mvr_probe_stats().created == s0.created &&
+              mvs::mvr_probe_hooked_devices() == 0,
+          "the runtime's device: not adopted (d3d11's own vtable), its shader untwinned, its texture as asked");
+    check(log_now().find("on a device not hooked: not adopted (a module outside the game's folder") != std::string::npos,
+          "the log says whose calls didn't adopt");
+
+    // Game A: adopted at its first CreateVertexShader by the game's code (this exe).
+    ComPtr<ID3D11VertexShader> a0 = make_vs(gameA.Get(), code0);
+    std::string log1 = log_now();
+    check(a0 && twin_of(a0.Get()) && vtable_of(gameA.Get()) != plain && mvs::mvr_probe_adopted_devices() == 1 &&
+              mvs::mvr_probe_stats().created == s0.created + 1,
+          "game A adopted at its first CreateVertexShader: on a copy, that shader twinned, examined once");
+    check(log1.find("adopted the game's existing D3D11 device at its first CreateVertexShader by ") != std::string::npos &&
+              log1.find("(made before the layer loaded: shaders and textures made before this aren't seen") !=
+                  std::string::npos,
+          "the adoption logged once with its call and module");
+    // The twin is the creation-hooked path's own: the same conversion of the same bytes (one twin per distinct shader).
+    std::string why;
+    check(!mvs::mvr_twin_code(code0.data(), code0.size(), mvs::MvrTwinKind::instanced, &why).empty(),
+          "its instanced twin's bytes: the service's conversion");
+    ComPtr<ID3D11Texture2D> aMs = make_ms(gameA.Get(), W, H);
+    info = {sizeof(SqvfrTextureWidened)};
+    check(aMs && host.texture_widened(aMs.Get(), &info) && info.width == W + extra && info.askedWidth == W &&
+              width_of(aMs.Get()) == W,
+          "game A's eye-size multisampled texture widened once (asked 128, made 192), GetDesc answering the asked size");
+
+    // Game B: adopted at its first CreateTexture2D, which the rule widens.
+    ComPtr<ID3D11Texture2D> bMs = make_ms(gameB.Get(), W, H);
+    info = {sizeof(SqvfrTextureWidened)};
+    check(bMs && host.texture_widened(bMs.Get(), &info) && info.width == W + extra && vtable_of(gameB.Get()) != plain &&
+              mvs::mvr_probe_adopted_devices() == 2 &&
+              log_now().find("adopted the game's existing D3D11 device at its first CreateTexture2D by ") != std::string::npos,
+          "game B adopted at its first CreateTexture2D, that texture widened");
+    ComPtr<ID3D11VertexShader> b0 = make_vs(gameB.Get(), vertex_shader(1));
+    check(b0 && twin_of(b0.Get()), "game B's later shader twinned");
+
+    // A device hooked at its creation (made now): one service per call, through its copy (the function hooks pass on).
+    ComPtr<ID3D11Device> hooked = warp();
+    check(hooked && vtable_of(hooked.Get()) != plain && mvs::mvr_probe_adopted_devices() == 2,
+          "a device made after the install: hooked at its creation, not adopted");
+    const uint64_t widenedBefore = host.multi_view_shaders_count(SQVFR_MVS_COUNT_TEXTURES_WIDENED);
+    const uint64_t createdBefore = mvs::mvr_probe_stats().created;
+    ComPtr<ID3D11VertexShader> h0 = make_vs(hooked.Get(), vertex_shader(2));
+    ComPtr<ID3D11Texture2D> hMs = make_ms(hooked.Get(), W, H);
+    info = {sizeof(SqvfrTextureWidened)};
+    check(h0 && twin_of(h0.Get()) && mvs::mvr_probe_stats().created == createdBefore + 1 && hMs &&
+              host.texture_widened(hMs.Get(), &info) && info.width == W + extra &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_TEXTURES_WIDENED) == widenedBefore + 1,
+          "a device hooked at its creation: its shader examined once, its texture widened once (192, not 256)");
+
+    // A call on adopted game A that reaches d3d11's function past the copy (a thread that read the vtable before it went
+    // in): served once, as through the copy.
+    {
+        using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
+        const uint64_t before = mvs::mvr_probe_stats().created;
+        const std::vector<uint8_t> code3 = vertex_shader(3);
+        ComPtr<ID3D11VertexShader> past;
+        reinterpret_cast<Fn>(plain[12])(gameA.Get(), code3.data(), code3.size(), nullptr, &past);
+        check(past && twin_of(past.Get()) && mvs::mvr_probe_stats().created == before + 1 &&
+                  mvs::mvr_probe_adopted_devices() == 2,
+              "a call on game A past its copy: served once (twinned, examined once), nothing adopted again");
+    }
+
+    // Many threads on adopted game A at once, and many threads' first calls on game C at once.
+    {
+        const uint64_t before = mvs::mvr_probe_stats().created;
+        std::atomic<int> twinned{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t)
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < 25; ++i) {
+                    ComPtr<ID3D11VertexShader> vs = make_vs(gameA.Get(), vertex_shader(10 + (t * 25 + i) % 20));
+                    twinned += vs && twin_of(vs.Get()) ? 1 : 0;
+                }
+            });
+        for (std::thread& t : threads)
+            t.join();
+        check(twinned == 200 && mvs::mvr_probe_stats().created == before + 200,
+              "8 threads x 25 shaders on game A at once: each twinned, each examined once");
+        const size_t adoptionsBefore = count_of(log_now(), "adopted the game's existing D3D11 device");
+        const uint64_t createdC = mvs::mvr_probe_stats().created;
+        threads.clear();
+        std::atomic<int> cTwinned{0};
+        for (int t = 0; t < 8; ++t)
+            threads.emplace_back([&, t] {
+                ComPtr<ID3D11VertexShader> vs = make_vs(gameC.Get(), vertex_shader(40 + t));
+                cTwinned += vs && twin_of(vs.Get()) ? 1 : 0;
+            });
+        for (std::thread& t : threads)
+            t.join();
+        check(cTwinned == 8 && mvs::mvr_probe_stats().created == createdC + 8 && mvs::mvr_probe_adopted_devices() == 3 &&
+                  count_of(log_now(), "adopted the game's existing D3D11 device") == adoptionsBefore + 1,
+              "8 threads' first calls on game C at once: adopted once, every shader twinned and examined once");
+    }
+
+    // The runtime's device again, after all that: still untouched.
+    mvs::mvr_probe_test_creator(true, GetModuleHandleW(L"d3d11.dll"));
+    ComPtr<ID3D11VertexShader> runtimeVs2 = make_vs(runtime.Get(), vertex_shader(5));
+    mvs::mvr_probe_test_creator(false, nullptr);
+    check(runtimeVs2 && !twin_of(runtimeVs2.Get()) && vtable_of(runtime.Get()) == plain,
+          "the runtime's device: still not adopted");
+
+    // xrCreateSession on adopted game A: known, not hooked again, the log says when it was adopted and what was seen.
+    const int hookedBefore = mvs::mvr_probe_hooked_devices();
+    const size_t before = log_now().size();
+    mvs::mvr_probe_device(gameA.Get());
+    const std::string session = log_now().substr(before);
+    check(mvs::mvr_probe_hooked_devices() == hookedBefore &&
+              session.find("the session's device was adopted at ") != std::string::npos &&
+              session.find("shaders (") != std::string::npos && session.find("textures seen since") != std::string::npos &&
+              session.find("made on it before its adoption isn't known") != std::string::npos &&
+              session.find("hooked late at xrCreateSession") == std::string::npos &&
+              session.find("at xrCreateSession: shaders created before it aren't seen") == std::string::npos,
+          "the session on game A: logged as adopted (when, what seen since), not hooked again");
+    check(host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE) == SQVFR_MVS_DEVICE_ADOPTED &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE_QPC) != 0 &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS) == 202 &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_TEXTURES) == 1 &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC) != 0,
+          "the session's device through the host table: adopted, when, 202 vertex shaders and 1 texture seen since");
+    // A session on the runtime's device (never adopted): hooked late, the log says why it wasn't adopted.
+    mvs::mvr_probe_device(runtime.Get());
+    check(log_now().find("the session's device wasn't adopted: no call by the game's own code on it") != std::string::npos &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE) == SQVFR_MVS_DEVICE_HOOKED_LATE,
+          "a session on a device never adopted: hooked late, the log says why");
+    mvs::mvr_probe_device(hooked.Get());
+    check(host.multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE) == SQVFR_MVS_DEVICE_HOOKED_AT_CREATION,
+          "a session on the device hooked at its creation: said so");
+    return test_result();
+}

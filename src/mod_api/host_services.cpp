@@ -341,6 +341,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_PIXEL_POSITION_TWINS: simqvfr::mvs::mvr_probe_pixel_position_twins(on != 0); break;
         case SQVFR_MVS_KEEP_DEVICE_HOOKS: simqvfr::mvs::mvr_probe_keep_device_hooks(on != 0); break;
         case SQVFR_MVS_MS_DIMS_TWINS: simqvfr::mvs::mvr_probe_ms_dims_twins(on != 0); break;
+        case SQVFR_MVS_ADOPT_EXISTING_DEVICE: simqvfr::mvs::mvr_probe_adopt_existing(on != 0); break;
         default: break;
     }
 }
@@ -378,6 +379,13 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES: return simqvfr::widen::extra_bytes();
         case SQVFR_MVS_COUNT_MS_DIMS_TWINS: return mvs::mvr_probe_stats().msDimsTwins;
         case SQVFR_MVS_COUNT_MS_DIMS_SHADERS: return mvs::mvr_probe_stats().msDimsShaders;
+        case SQVFR_MVS_COUNT_SESSION_DEVICE: return static_cast<uint64_t>(mvs::mvr_probe_session_device().kind);
+        case SQVFR_MVS_COUNT_SESSION_DEVICE_QPC: return static_cast<uint64_t>(mvs::mvr_probe_session_device().hookedQpc);
+        case SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS: return mvs::mvr_probe_session_device().vertexShaders;
+        case SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS: return mvs::mvr_probe_session_device().pixelShaders;
+        case SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS: return mvs::mvr_probe_session_device().inputLayouts;
+        case SQVFR_MVS_COUNT_SESSION_TEXTURES: return mvs::mvr_probe_session_device().textures;
+        case SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC: return static_cast<uint64_t>(simqvfr::widen::first_match_qpc());
         default: return 0;
     }
 }

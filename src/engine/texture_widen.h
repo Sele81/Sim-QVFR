@@ -77,6 +77,8 @@ struct Widened {
 bool widened(void* texture, Widened& out);
 
 uint64_t textures_widened();  // since the process started
+// When the rule first matched a creation it saw (QueryPerformanceCounter ticks; 0: none yet), widened or not.
+int64_t first_match_qpc();
 uint64_t extra_bytes();       // their extra memory (by the format's size; formats not known count 0)
 uint32_t format_bits(uint32_t dxgiFormat);  // bits per texel of a DXGI format (0: not known)
 

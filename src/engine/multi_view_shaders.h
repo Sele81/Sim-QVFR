@@ -97,7 +97,35 @@ void mvr_probe_keep_device_hooks(bool on);
 bool mvr_probe_keeps_device_hooks();
 // D3D11 device creation is hooked now.
 bool mvr_probe_device_creation_hooked();
-// The tests: the module taken as a device's creator after the first session (`given` false: the real caller again).
+// A mod (SQVFR_MVS_ADOPT_EXISTING_DEVICE), before mvr_probe_install (ignored after it, logged): at the install, D3D11's own
+// CreateInputLayout, CreateVertexShader, CreatePixelShader, CreateTexture2D and CreateTexture2D1 are hooked as functions
+// (their addresses from a throwaway device's vtable, made and released before device creation is hooked; refused and
+// logged if they lie outside d3d11.dll or can't be hooked) for the process's life. A device on no copy of the service's
+// whose call comes from the game's own code (creator_is_game; a call from inside d3d11.dll or dxgi.dll judged by the
+// stack's first module outside them) is adopted there: hooked as hook_shaders hooks one (late: what was made before isn't
+// seen), that call and all later ones served as on a device hooked at its creation. Calls through a copy, made inside a
+// service, or on a device not adopted go straight on: one call is served once. Off by default: nothing is hooked.
+void mvr_probe_adopt_existing(bool on);
+bool mvr_probe_adopts_existing();
+// The function hooks are in.
+bool mvr_probe_device_functions_hooked();
+// The hooked function (0 CreateInputLayout, 1 CreateVertexShader, 2 CreatePixelShader, 3 CreateTexture2D,
+// 4 CreateTexture2D1), null when not hooked (the tests compare its code).
+void* mvr_probe_device_function(int which);
+// Devices hooked so far (at creation, late or adopted), and of those adopted.
+int mvr_probe_hooked_devices();
+int mvr_probe_adopted_devices();
+// The session's device (the last mvr_probe_device that found or hooked one): how it came to be seen, when (QPC ticks),
+// and what was made on it since through the service.
+enum class SessionDeviceKind { none = 0, hookedAtCreation = 1, hookedLate = 2, adopted = 3 };
+struct SessionDevice {
+    SessionDeviceKind kind = SessionDeviceKind::none;
+    int64_t hookedQpc = 0;
+    uint64_t vertexShaders = 0, pixelShaders = 0, inputLayouts = 0, textures = 0;
+};
+SessionDevice mvr_probe_session_device();
+// The tests: the module taken as a device's creator after the first session, and as the caller judged for adoption
+// (SQVFR_MVS_ADOPT_EXISTING_DEVICE) (`given` false: the real caller again).
 void mvr_probe_test_creator(bool given, void* module);  // an HMODULE
 // With the option: device creations made inside D3D11CreateDeviceAndSwapChain's detour (its own D3D11CreateDevice), left
 // to the outer call's caller; and creations whose caller was d3d11.dll or dxgi.dll themselves without an outer detour,

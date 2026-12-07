@@ -89,11 +89,25 @@ struct HookedDevice {
     std::atomic<simqvfr::widen::Create2DFn> texture2d{nullptr};
     std::atomic<simqvfr::widen::Create2D1Fn> texture2d1{nullptr};
     bool textureEntries = false;  // under hookMutex
+    // Set before the device is published (hook_shaders, under hookMutex), read after.
+    bool adopted = false;          // SQVFR_MVS_ADOPT_EXISTING_DEVICE: hooked at the game's first call on it
+    int64_t hookedQpc = 0;         // when it was hooked (or adopted)
+    char hookedClock[16] = {};     // the same as the log's local time (hh:mm:ss.mmm)
+    // What was made on it since (its own creations through the service; the service's twins not counted).
+    mutable std::atomic<uint64_t> vertexSeen{0}, pixelSeen{0}, layoutsSeen{0}, texturesSeen{0};
 };
 constexpr int kMaxHookedDevices = 8;
 HookedDevice hookedDevices[kMaxHookedDevices];
 // The device whose copy the call on this thread came through (set by its entry trampoline, hook_shaders).
 thread_local const HookedDevice* currentHook = nullptr;
+// Inside a hooked device's service on this thread (a copy's entry, or SQVFR_MVS_ADOPT_EXISTING_DEVICE's function hooks
+// serving a call): every D3D11 creation it makes underneath (the original it calls, the twins, NVAPI's) reaches the
+// function hooks with this set, and they pass it straight on. One call is served once, by one path.
+thread_local int serving = 0;
+struct Serving {
+    Serving() { ++serving; }
+    ~Serving() { --serving; }
+};
 std::atomic<bool> supportLogged{false};
 bool dump = false;
 bool attach = false;  // lmu_mvr=1: each game shader gets its converted twin as private data (kMvrTwinGuid)
@@ -747,6 +761,8 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
     }
     if (SUCCEEDED(hr) && !inProbe && shader)
         tag_cb_rows(*shader, code, size);
+    if (SUCCEEDED(hr) && !inProbe)
+        currentHook->vertexSeen.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr))  // after its twin is attached: a lookup that sees the new count sees the twin too
         shaderGeneration.fetch_add(1, std::memory_order_release);
     return hr;
@@ -758,6 +774,8 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
 HRESULT STDMETHODCALLTYPE create_input_layout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
                                               const void* code, SIZE_T size, ID3D11InputLayout** layout) {
     const HRESULT hr = currentHook->layout(device, elements, count, code, size, layout);
+    if (SUCCEEDED(hr) && !inProbe)
+        currentHook->layoutsSeen.fetch_add(1, std::memory_order_relaxed);
     if (FAILED(hr) || !layout || !*layout || !attach || inProbe)
         return hr;
     bool perInstance = false;
@@ -802,6 +820,8 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
     const HRESULT hr = currentHook->pixel(device, code, size, linkage, shader);
     if (FAILED(hr) || !shader || !*shader)
         return hr;
+    if (!inProbe)
+        currentHook->pixelSeen.fetch_add(1, std::memory_order_relaxed);
     if (code && size && dxbc::checksum_ok(static_cast<const uint8_t*>(code), size)) {
         const UINT vectors = dxbc::constant_buffer_vectors(static_cast<const uint8_t*>(code), size, 0);  // 0: none
         (*shader)->SetPrivateData(kCb0VectorsGuid, sizeof(vectors), &vectors);
@@ -1092,48 +1112,87 @@ struct HookScope {
     explicit HookScope(int i) : was(currentHook) { currentHook = &hookedDevices[i]; }
     ~HookScope() { currentHook = was; }
 };
-template <int I>
-HRESULT STDMETHODCALLTYPE input_layout_entry(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
-                                             const void* code, SIZE_T size, ID3D11InputLayout** layout) {
-    HookScope scope(I);
+// The service of hooked device `i`'s creations: through its copy's entries below, or (SQVFR_MVS_ADOPT_EXISTING_DEVICE) a
+// call that reached d3d11's function itself (the function hooks further down). Either way once per call (`serving`).
+HRESULT serve_input_layout(int i, ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
+                           const void* code, SIZE_T size, ID3D11InputLayout** layout) {
+    const Serving s;
+    HookScope scope(i);
     return create_input_layout(device, elements, count, code, size, layout);
 }
 std::atomic<MvrShaderObserver> shaderObserver{nullptr};  // mvr_probe_shader_observer
-template <int I>
-HRESULT STDMETHODCALLTYPE vertex_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
-                                              ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
-    HookScope scope(I);
+HRESULT serve_vertex_shader(int i, ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
+                            ID3D11VertexShader** shader) {
+    const Serving s;
+    HookScope scope(i);
     const HRESULT hr = create_vertex_shader(device, code, size, linkage, shader);
     if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
         o(false, code, size, *shader);
     return hr;
 }
-template <int I>
-HRESULT STDMETHODCALLTYPE pixel_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
-                                             ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
-    HookScope scope(I);
+HRESULT serve_pixel_shader(int i, ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
+                           ID3D11PixelShader** shader) {
+    const Serving s;
+    HookScope scope(i);
     const HRESULT hr = create_pixel_shader(device, code, size, linkage, shader);
     if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
         o(true, code, size, *shader);
     return hr;
 }
+// SQVFR_MVS_ADOPT_EXISTING_DEVICE's function hooks' originals (MinHook's trampolines; null with the option off).
+simqvfr::widen::Create2DFn realTexture2D = nullptr;
+simqvfr::widen::Create2D1Fn realTexture2D1 = nullptr;
 // Texture widening: the device's own entry, or the rule's (texture_widen.cpp) while one is set. The service's own
-// creations (its twins never make textures; kept symmetrical with the shaders') pass as asked.
+// creations (its twins never make textures; kept symmetrical with the shaders') pass as asked. `caller`: the game's
+// call (the rule leaves the core's and the mods' own creations as asked).
+HRESULT serve_texture2d(int i, ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init,
+                        ID3D11Texture2D** out, const void* caller) {
+    const Serving s;
+    simqvfr::widen::Create2DFn original = hookedDevices[i].texture2d.load(std::memory_order_acquire);
+    if (!original)
+        original = realTexture2D;  // an adopted device's call before its copy has the texture entries (no rule yet)
+    if (!inProbe)
+        hookedDevices[i].texturesSeen.fetch_add(1, std::memory_order_relaxed);
+    if (!simqvfr::widen::active() || inProbe)
+        return original(device, desc, init, out);
+    return simqvfr::widen::create_2d(device, desc, init, out, original, caller);
+}
+HRESULT serve_texture2d1(int i, ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
+                         const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out, const void* caller) {
+    const Serving s;
+    simqvfr::widen::Create2D1Fn original = hookedDevices[i].texture2d1.load(std::memory_order_acquire);
+    if (!original)
+        original = realTexture2D1;
+    if (!inProbe)
+        hookedDevices[i].texturesSeen.fetch_add(1, std::memory_order_relaxed);
+    if (!simqvfr::widen::active() || inProbe)
+        return original(device, desc, init, out);
+    return simqvfr::widen::create_2d1(device, desc, init, out, original, caller);
+}
+template <int I>
+HRESULT STDMETHODCALLTYPE input_layout_entry(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
+                                             const void* code, SIZE_T size, ID3D11InputLayout** layout) {
+    return serve_input_layout(I, device, elements, count, code, size, layout);
+}
+template <int I>
+HRESULT STDMETHODCALLTYPE vertex_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
+                                              ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
+    return serve_vertex_shader(I, device, code, size, linkage, shader);
+}
+template <int I>
+HRESULT STDMETHODCALLTYPE pixel_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
+                                             ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
+    return serve_pixel_shader(I, device, code, size, linkage, shader);
+}
 template <int I>
 HRESULT STDMETHODCALLTYPE texture2d_entry(ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc,
                                           const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out) {
-    const simqvfr::widen::Create2DFn original = hookedDevices[I].texture2d.load(std::memory_order_acquire);
-    if (!simqvfr::widen::active() || inProbe)
-        return original(device, desc, init, out);
-    return simqvfr::widen::create_2d(device, desc, init, out, original, _ReturnAddress());
+    return serve_texture2d(I, device, desc, init, out, _ReturnAddress());
 }
 template <int I>
 HRESULT STDMETHODCALLTYPE texture2d1_entry(ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
                                            const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out) {
-    const simqvfr::widen::Create2D1Fn original = hookedDevices[I].texture2d1.load(std::memory_order_acquire);
-    if (!simqvfr::widen::active() || inProbe)
-        return original(device, desc, init, out);
-    return simqvfr::widen::create_2d1(device, desc, init, out, original, _ReturnAddress());
+    return serve_texture2d1(I, device, desc, init, out, _ReturnAddress());
 }
 #define SIM_QVFR_ENTRIES(fn)                                                                                                {reinterpret_cast<void*>(&fn<0>), reinterpret_cast<void*>(&fn<1>), reinterpret_cast<void*>(&fn<2>),                     reinterpret_cast<void*>(&fn<3>), reinterpret_cast<void*>(&fn<4>), reinterpret_cast<void*>(&fn<5>),                     reinterpret_cast<void*>(&fn<6>), reinterpret_cast<void*>(&fn<7>)}
 void* const kLayoutEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(input_layout_entry);
@@ -1172,7 +1231,10 @@ bool add_texture_entries(int i) {
 }
 
 // `late`: at xrCreateSession, the session's device if none hooked at its creation (its earlier shaders not seen).
-HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = false) {
+// `adoptedAt` (SQVFR_MVS_ADOPT_EXISTING_DEVICE): the game's existing device, hooked at its first call `adoptedAt` by
+// module `by`, a call the function hooks saw (also late: what was made on it before isn't seen).
+HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = false, const char* adoptedAt = nullptr,
+                           HMODULE by = nullptr) {
     if (!device)
         return nullptr;
     std::lock_guard guard(hookMutex);
@@ -1180,8 +1242,16 @@ HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = f
     for (int i = 0; i < hookedCount; ++i)
         if (hookedDevices[i].device == device && hookedDevices[i].vtable.installed())
             return &hookedDevices[i];
-    if (hookedCount >= kMaxHookedDevices)
+    if (hookedCount >= kMaxHookedDevices) {
+        static bool fullSaid = false;
+        if (adoptedAt && !fullSaid) {
+            fullSaid = true;
+            simqvfr::logf("lmu mvr probe: the game's existing D3D11 device NOT adopted at its first %s: %d devices "
+                          "hooked already (the most)",
+                          adoptedAt, kMaxHookedDevices);
+        }
         return nullptr;
+    }
     HookedDevice& h = hookedDevices[hookedCount];
     const bool first = hookedCount == 0;
     // The entries land in h before the copy is published (ObjectVtable::install), so a call through it finds them.
@@ -1192,7 +1262,21 @@ HookedDevice* hook_shaders(ID3D11Device* device, const char* when, bool late = f
     if (ok) {
         h.device = device;
         h.late = late;
+        h.adopted = adoptedAt != nullptr;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        h.hookedQpc = now.QuadPart;
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        std::snprintf(h.hookedClock, sizeof(h.hookedClock), "%02u:%02u:%02u.%03u", t.wHour, t.wMinute, t.wSecond,
+                      t.wMilliseconds);
         ++hookedCount;
+    }
+    if (ok && adoptedAt) {
+        const std::wstring path = module_path(by);
+        simqvfr::logf("lmu mvr probe: adopted the game's existing D3D11 device at its first %s by %ls (made before the "
+                      "layer loaded: shaders and textures made before this aren't seen; hooked device %d)",
+                      adoptedAt, path.empty() ? L"?" : path.c_str(), hookedCount);
     }
     if (ok && late)  // its layouts made before now aren't marked: doubled draws look at the bound one
         layoutsToCheck.store(true, std::memory_order_release);
@@ -1311,6 +1395,234 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
     return hr;
 }
 
+// ---- SQVFR_MVS_ADOPT_EXISTING_DEVICE (a mod's opt-in, off by default) ----
+// A game that made its D3D11 device before the layer was loaded (Assetto Corsa: its device and swap chain first, then
+// OpenVR -> OpenComposite -> OpenXR) is never seen at its creation. With the option, the service hooks D3D11's own
+// device functions it needs (CreateInputLayout, CreateVertexShader, CreatePixelShader, CreateTexture2D, CreateTexture2D1;
+// their addresses from a throwaway device's vtable at the install: every d3d11.dll device shares one implementation,
+// hardware or WARP, any feature level or creation flag, measured 2026-12-07; the debug layer's device is another
+// module's and isn't adopted). A device on no copy of ours whose call comes from the game's own code (creator_is_game:
+// the exe or a non-shim module in its folder; never the runtime's, a layer's, an OpenVR shim's or ours) is adopted
+// there: put on a vtable copy exactly like a device hooked at its creation, that call and every later one served as on
+// it. A call on any other device goes straight on. A call through a copy sets `serving` before it reaches d3d11's
+// function, and the hooks pass every call made inside a service straight on: one call, one service.
+std::atomic<bool> adoptExisting{false};
+std::atomic<bool> functionHooks{false};  // the function hooks are in (for the process's life)
+void* const* plainVtable = nullptr;      // d3d11's device vtable (the throwaway's): a device on no copy points at it
+void* functionTargets[5] = {};
+CreateInputLayoutFn realLayout = nullptr;
+CreateVertexShaderFn realVertex = nullptr;
+CreatePixelShaderFn realPixel = nullptr;
+std::atomic<uint64_t> adoptionRefusals{0};  // calling modules refused
+std::mutex verdictMutex;
+std::vector<std::pair<HMODULE, bool>> verdicts;  // each calling module's verdict, said once (under verdictMutex)
+
+// The module a call on an unknown device is judged by: its caller's, or (a call from inside d3d11.dll or dxgi.dll, e.g.
+// the swap chain's buffers) the first module outside them on this thread's stack past the caller's frame.
+__declspec(noinline) HMODULE judged_module(void* caller) {
+    if (callerOverride.load(std::memory_order_acquire))
+        return callerModule.load(std::memory_order_acquire);
+    const HMODULE m = module_at(caller);
+    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll"), dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!m || (m != d3d11 && m != dxgi))
+        return m;
+    void* frames[48] = {};
+    const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
+    bool past = false;
+    for (USHORT i = 0; i < n; ++i) {
+        past = past || frames[i] == caller;
+        if (!past)
+            continue;
+        const HMODULE f = module_at(frames[i]);
+        if (f && f != d3d11 && f != dxgi)
+            return f;
+    }
+    return m;
+}
+
+// Whether a call by module `m` adopts the device it's on (each module's verdict cached and its refusal said once).
+bool adopts(HMODULE m) {
+    {
+        std::lock_guard guard(verdictMutex);
+        for (const auto& [module, yes] : verdicts)
+            if (module == m)
+                return yes;
+    }
+    std::string why;
+    const bool yes = creator_is_game(m, &why);
+    std::lock_guard guard(verdictMutex);
+    for (const auto& [module, said] : verdicts)
+        if (module == m)
+            return said;
+    if (verdicts.size() < 64)
+        verdicts.emplace_back(m, yes);
+    if (!yes) {
+        adoptionRefusals.fetch_add(1, std::memory_order_relaxed);
+        if (verdicts.size() <= 16) {
+            const std::wstring path = module_path(m);
+            simqvfr::logf("lmu mvr probe: D3D11 calls by %ls on a device not hooked: not adopted (%s; only the game's own "
+                          "code adopts its device, SQVFR_MVS_ADOPT_EXISTING_DEVICE)",
+                          path.empty() ? L"?" : path.c_str(), why.c_str());
+        }
+    }
+    return yes;
+}
+
+// The hooked device a call that reached d3d11's function (not through a copy's entry) is served as, adopting it if
+// the game's own code made the call; -1: none (the call goes straight on). `texture`: a texture call, which a known
+// device needs served only while a widening rule is set.
+int served_index(ID3D11Device* device, const char* call, void* caller, bool texture) {
+    if (!device)
+        return -1;
+    void* const* vt = *reinterpret_cast<void* const* const*>(device);
+    if (vt != plainVtable) {
+        // On a copy (ours: a call made past it, e.g. by a thread that read the vtable before the copy went in), or on
+        // another tool's vtable (judged below like any device).
+        if (texture && !simqvfr::widen::active())
+            return -1;
+        std::lock_guard guard(hookMutex);
+        for (int i = 0; i < hookedCount; ++i)
+            if (hookedDevices[i].device == device && hookedDevices[i].vtable.installed())
+                return i;
+    }
+    const HMODULE by = judged_module(caller);
+    if (!adopts(by))
+        return -1;
+    // (a device another thread adopted meanwhile: its record, nothing hooked twice)
+    HookedDevice* h = hook_shaders(device, (std::string("adopted at its first ") + call).c_str(), true, call, by);
+    return h ? static_cast<int>(h - hookedDevices) : -1;
+}
+
+// The process's life (the DLL is pinned in the game's process): after its state is torn down at the process's exit,
+// every call goes straight on. Declared after the state above: constructed after it, destroyed before it.
+std::atomic<bool> serviceAlive{true};
+struct AliveGuard {
+    ~AliveGuard() { serviceAlive.store(false, std::memory_order_release); }
+} aliveGuard;
+
+bool pass_on() { return serving != 0 || !serviceAlive.load(std::memory_order_acquire); }
+
+HRESULT STDMETHODCALLTYPE fn_input_layout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count,
+                                          const void* code, SIZE_T size, ID3D11InputLayout** layout) {
+    const int i = pass_on() ? -1 : served_index(device, "CreateInputLayout", _ReturnAddress(), false);
+    return i < 0 ? realLayout(device, elements, count, code, size, layout)
+                 : serve_input_layout(i, device, elements, count, code, size, layout);
+}
+HRESULT STDMETHODCALLTYPE fn_vertex_shader(ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
+                                           ID3D11VertexShader** shader) {
+    const int i = pass_on() ? -1 : served_index(device, "CreateVertexShader", _ReturnAddress(), false);
+    return i < 0 ? realVertex(device, code, size, linkage, shader)
+                 : serve_vertex_shader(i, device, code, size, linkage, shader);
+}
+HRESULT STDMETHODCALLTYPE fn_pixel_shader(ID3D11Device* device, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage,
+                                          ID3D11PixelShader** shader) {
+    const int i = pass_on() ? -1 : served_index(device, "CreatePixelShader", _ReturnAddress(), false);
+    return i < 0 ? realPixel(device, code, size, linkage, shader) : serve_pixel_shader(i, device, code, size, linkage, shader);
+}
+HRESULT STDMETHODCALLTYPE fn_texture2d(ID3D11Device* device, const D3D11_TEXTURE2D_DESC* desc,
+                                       const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out) {
+    void* const caller = _ReturnAddress();
+    const int i = pass_on() ? -1 : served_index(device, "CreateTexture2D", caller, true);
+    return i < 0 ? realTexture2D(device, desc, init, out) : serve_texture2d(i, device, desc, init, out, caller);
+}
+HRESULT STDMETHODCALLTYPE fn_texture2d1(ID3D11Device3* device, const D3D11_TEXTURE2D_DESC1* desc,
+                                        const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D1** out) {
+    void* const caller = _ReturnAddress();
+    const int i = pass_on() ? -1 : served_index(device, "CreateTexture2D1", caller, true);
+    return i < 0 ? realTexture2D1(device, desc, init, out) : serve_texture2d1(i, device, desc, init, out, caller);
+}
+
+// The install's half (before device creation is hooked, so the throwaway device passes no hook of ours): the functions
+// read from a throwaway device of d3d11.dll's own, checked, hooked. False (logged): the option refused, nothing hooked.
+bool hook_device_functions() {
+    const auto refuse = [](const char* why) {
+        simqvfr::logf("lmu mvr probe: SQVFR_MVS_ADOPT_EXISTING_DEVICE refused (%s): a device made before the layer "
+                      "loaded is seen only from its session (hooked late)",
+                      why);
+        return false;
+    };
+    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+    const auto create = d3d11 ? reinterpret_cast<CreateDeviceFn>(GetProcAddress(d3d11, "D3D11CreateDevice")) : nullptr;
+    if (!create)
+        return refuse("d3d11.dll isn't loaded: no device can exist yet");
+    LARGE_INTEGER start;
+    QueryPerformanceCounter(&start);
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    const char* kind = "hardware";
+    if (FAILED(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr,
+                      nullptr)) ||
+        !device) {
+        kind = "WARP";
+        device.Reset();
+        if (FAILED(create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr,
+                          nullptr)) ||
+            !device)
+            return refuse("no throwaway D3D11 device could be made to read the functions from");
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device3> device3;
+    void* const* vt = *reinterpret_cast<void* const* const*>(device.Get());
+    const bool has3 = SUCCEEDED(device.As(&device3)) && device3 &&
+                      *reinterpret_cast<void* const* const*>(device3.Get()) == vt;
+    void* fns[5] = {vt[kCreateInputLayoutSlot], vt[kCreateVertexShaderSlot], vt[kCreatePixelShaderSlot],
+                    vt[kCreateTexture2DSlot], has3 ? vt[kCreateTexture2D1Slot] : nullptr};
+    device3.Reset();
+    device.Reset();  // released before anything is hooked
+    const HMODULE runtime = module_at(reinterpret_cast<const void*>(create));
+    for (int i = 0; i < 5; ++i) {
+        if (!fns[i] && i == 4)
+            continue;
+        if (!fns[i] || module_at(fns[i]) != runtime)
+            return refuse("a device function lies outside the module that made the device");
+        for (int j = 0; j < i; ++j)
+            if (fns[j] == fns[i])
+                return refuse("two of the device functions are one function");
+    }
+    const char* names[5] = {"CreateInputLayout", "CreateVertexShader", "CreatePixelShader", "CreateTexture2D",
+                            "CreateTexture2D1"};
+    void* detours[5] = {reinterpret_cast<void*>(&fn_input_layout), reinterpret_cast<void*>(&fn_vertex_shader),
+                        reinterpret_cast<void*>(&fn_pixel_shader), reinterpret_cast<void*>(&fn_texture2d),
+                        reinterpret_cast<void*>(&fn_texture2d1)};
+    void** originals[5] = {reinterpret_cast<void**>(&realLayout), reinterpret_cast<void**>(&realVertex),
+                           reinterpret_cast<void**>(&realPixel), reinterpret_cast<void**>(&realTexture2D),
+                           reinterpret_cast<void**>(&realTexture2D1)};
+    // Made first, all, then turned on together: none on unless every one could be made.
+    int made = 0;
+    for (; made < 5; ++made) {
+        if (!fns[made])
+            continue;
+        const MH_STATUS s = MH_CreateHook(fns[made], detours[made], originals[made]);
+        if (s != MH_OK) {
+            for (int j = 0; j < made; ++j)
+                if (fns[j])
+                    MH_RemoveHook(fns[j]);
+            char why[160];
+            std::snprintf(why, sizeof(why), "%s couldn't be hooked: %s", names[made],
+                          s == MH_ERROR_ALREADY_CREATED ? "another hook of ours is on it" : MH_StatusToString(s));
+            return refuse(why);
+        }
+    }
+    plainVtable = vt;
+    for (int i = 0; i < 5; ++i)
+        functionTargets[i] = fns[i];
+    for (void* f : fns)
+        if (f)
+            MH_QueueEnableHook(f);
+    if (MH_ApplyQueued() != MH_OK) {
+        for (void* f : fns)
+            if (f)
+                MH_RemoveHook(f);
+        return refuse("the hooks couldn't be turned on");
+    }
+    functionHooks.store(true, std::memory_order_release);
+    const std::wstring path = module_path(runtime);
+    simqvfr::logf("lmu mvr probe: SQVFR_MVS_ADOPT_EXISTING_DEVICE: %ls's CreateInputLayout, CreateVertexShader, "
+                  "CreatePixelShader, CreateTexture2D%s hooked (read from a throwaway %s device, released, %.1f ms): "
+                  "the game's existing device is adopted at its first such call by its own code",
+                  path.empty() ? L"d3d11.dll" : path.c_str(), fns[4] ? " and CreateTexture2D1" : "", kind,
+                  ms_since(start));
+    return true;
+}
+
 }  // namespace
 
 void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_order_relaxed); }
@@ -1319,6 +1631,45 @@ void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std:
 void mvr_probe_ms_dims_twins(bool on) { msDimsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
 bool mvr_probe_keeps_device_hooks() { return keepDeviceHooks.load(std::memory_order_acquire); }
+void mvr_probe_adopt_existing(bool on) {
+    if (installed.load(std::memory_order_relaxed) && on != adoptExisting.load()) {
+        simqvfr::logf("lmu mvr probe: SQVFR_MVS_ADOPT_EXISTING_DEVICE %s after multi_view_shaders_install: ignored (set it "
+                      "before the install)",
+                      on ? "on" : "off");
+        return;
+    }
+    adoptExisting.store(on, std::memory_order_release);
+}
+bool mvr_probe_adopts_existing() { return adoptExisting.load(std::memory_order_acquire); }
+bool mvr_probe_device_functions_hooked() { return functionHooks.load(std::memory_order_acquire); }
+void* mvr_probe_device_function(int which) {
+    return which >= 0 && which < 5 && functionHooks.load(std::memory_order_acquire) ? functionTargets[which] : nullptr;
+}
+int mvr_probe_adopted_devices() {
+    std::lock_guard guard(hookMutex);
+    int n = 0;
+    for (int i = 0; i < hookedCount; ++i)
+        n += hookedDevices[i].adopted ? 1 : 0;
+    return n;
+}
+int mvr_probe_hooked_devices() {
+    std::lock_guard guard(hookMutex);
+    return hookedCount;
+}
+SessionDevice mvr_probe_session_device() {
+    SessionDevice s;
+    std::lock_guard guard(hookMutex);
+    const HookedDevice* h = sessionHook;
+    if (!h)
+        return s;
+    s.kind = h->adopted ? SessionDeviceKind::adopted : h->late ? SessionDeviceKind::hookedLate : SessionDeviceKind::hookedAtCreation;
+    s.hookedQpc = h->hookedQpc;
+    s.vertexShaders = h->vertexSeen.load(std::memory_order_relaxed);
+    s.pixelShaders = h->pixelSeen.load(std::memory_order_relaxed);
+    s.inputLayouts = h->layoutsSeen.load(std::memory_order_relaxed);
+    s.textures = h->texturesSeen.load(std::memory_order_relaxed);
+    return s;
+}
 bool mvr_probe_device_creation_hooked() {
     for (void* target : deviceCreation)
         if (target)
@@ -1379,6 +1730,10 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     underRenderDoc = GetModuleHandleW(L"renderdoc.dll") != nullptr;
     if (!simqvfr::minhook_ready("lmu mvr probe", "; probe off"))
         return false;
+    // SQVFR_MVS_ADOPT_EXISTING_DEVICE: D3D11's device functions hooked first (their throwaway device made before device
+    // creation is hooked). Off (the default): nothing here.
+    if (adoptExisting.load(std::memory_order_acquire) && !functionHooks.load())
+        hook_device_functions();
     const bool device = MH_CreateHookApiEx(L"d3d11.dll", "D3D11CreateDevice", reinterpret_cast<void*>(&create_device),
                                            reinterpret_cast<void**>(&originalCreateDevice), &deviceCreation[0]) == MH_OK &&
                         MH_EnableHook(deviceCreation[0]) == MH_OK;
@@ -1422,7 +1777,27 @@ void mvr_probe_device(ID3D11Device* device) {
                 index = i;
     }
     if (index >= 0) {
-        sessionHook = &hookedDevices[index];
+        {
+            std::lock_guard guard(hookMutex);
+            sessionHook = &hookedDevices[index];
+        }
+        const HookedDevice& h = hookedDevices[index];
+        if (h.adopted) {
+            LARGE_INTEGER now, freq;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&freq);
+            const uint64_t vs = h.vertexSeen.load(), ps = h.pixelSeen.load(), layouts = h.layoutsSeen.load(),
+                           textures = h.texturesSeen.load();
+            simqvfr::logf("lmu mvr probe: the session's device was adopted at %s (%.1f s before this session), %llu "
+                          "shaders (%llu vertex, %llu pixel; %llu input layouts) and %llu textures seen since; how many "
+                          "shaders and layouts were made on it before its adoption isn't known (device %d of the %d "
+                          "hooked; not hooked again)",
+                          h.hookedClock, static_cast<double>(now.QuadPart - h.hookedQpc) / static_cast<double>(freq.QuadPart),
+                          static_cast<unsigned long long>(vs + ps), static_cast<unsigned long long>(vs),
+                          static_cast<unsigned long long>(ps), static_cast<unsigned long long>(layouts),
+                          static_cast<unsigned long long>(textures), index + 1, before);
+            return;
+        }
         if (hookedDevices[index].late)
             simqvfr::logf("lmu mvr probe: the session's device is number %d of the %d hooked, hooked late at "
                           "xrCreateSession: shaders made before aren't seen",
@@ -1436,6 +1811,16 @@ void mvr_probe_device(ID3D11Device* device) {
     if (before)
         simqvfr::log_line("lmu mvr probe: the session's device isn't one of those created while hooked: its shaders "
                           "aren't seen");
+    if (functionHooks.load(std::memory_order_acquire) && device) {
+        // SQVFR_MVS_ADOPT_EXISTING_DEVICE on, yet the session's device wasn't adopted: why.
+        void* const* vt = *reinterpret_cast<void* const* const*>(device);
+        simqvfr::log_line(vt == plainVtable
+                              ? "lmu mvr probe: the session's device wasn't adopted: no call by the game's own code on it "
+                                "reached the hooked functions since the layer loaded"
+                              : "lmu mvr probe: the session's device wasn't adopted: its methods aren't the hooked "
+                                "d3d11.dll functions (the debug layer, a wrapper of another tool's, or another D3D11 "
+                                "implementation)");
+    }
     sessionHook = hook_shaders(device, "at xrCreateSession: shaders created before it aren't seen", true);
 }
 

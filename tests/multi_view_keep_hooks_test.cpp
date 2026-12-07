@@ -68,6 +68,12 @@ int SIM_QVFR_TEST_MAIN() {
         plain = vtable_of(before.Get());
     }
     check(plain != nullptr, "a WARP device before the service (d3d11's own vtable)");
+    // SQVFR_MVS_ADOPT_EXISTING_DEVICE off (the default): d3d11's device functions themselves are never hooked (their code
+    // compared at the end: CreateTexture2D, CreateInputLayout, CreateVertexShader, CreatePixelShader, CreateTexture2D1).
+    const int functionSlots[] = {5, 11, 12, 15, 54};
+    uint8_t functionsBefore[5][16] = {};
+    for (int i = 0; i < 5; ++i)
+        std::memcpy(functionsBefore[i], plain[functionSlots[i]], 16);
     const auto* exportCode =
         reinterpret_cast<const uint8_t*>(GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "D3D11CreateDevice"));
     uint8_t exportBefore[16] = {};
@@ -168,5 +174,11 @@ int SIM_QVFR_TEST_MAIN() {
               log2.find("hooked late at xrCreateSession: shaders made before aren't seen") != std::string::npos &&
               twinned(runtime.Get(), code),
           "a session's device hooked only at its session: logged as hooked late, its later shaders twinned");
+    bool functionsUntouched = !mvs::mvr_probe_adopts_existing() && !mvs::mvr_probe_device_functions_hooked() &&
+                              mvs::mvr_probe_adopted_devices() == 0;
+    for (int i = 0; i < 5; ++i)
+        functionsUntouched = functionsUntouched && std::memcmp(functionsBefore[i], plain[functionSlots[i]], 16) == 0;
+    check(functionsUntouched && log_now().find("SQVFR_MVS_ADOPT_EXISTING_DEVICE") == std::string::npos,
+          "SQVFR_MVS_ADOPT_EXISTING_DEVICE off: d3d11's device functions unhooked (their code as before), nothing adopted");
     return test_result();
 }

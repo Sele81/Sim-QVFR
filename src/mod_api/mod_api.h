@@ -345,7 +345,18 @@ enum {
      * carries its MS-dims twin (mod_multi_view.hpp kMultiViewMsDimsTwin), which reads those sizes from the pixel slot's
      * constant buffer instead (MultiViewPixelConstants), for a texture widened by texture_widen whose reader must see
      * the size the game asked for. Shaders without that pattern get none. */
-    SQVFR_MVS_MS_DIMS_TWINS = 6
+    SQVFR_MVS_MS_DIMS_TWINS = 6,
+    /* Appended 2026-12-07 (an older core ignores it: such a device is seen only from its session, hooked late). Off by
+     * default. On (before multi_view_shaders_install), for a game that makes its D3D11 device before the layer is loaded
+     * (Assetto Corsa: its device first, then OpenVR -> OpenComposite -> OpenXR), whose creation no hook can see: at the
+     * install the service hooks D3D11's own CreateInputLayout, CreateVertexShader, CreatePixelShader, CreateTexture2D and
+     * CreateTexture2D1 (once, for the process's life), and the game's existing device is adopted at its first such call
+     * made by the game's own code (a module in the game's folder that is no OpenXR runtime, API layer or OpenVR shim, as
+     * with SQVFR_MVS_KEEP_DEVICE_HOOKS): from then on its shaders get their twins and its textures the texture_widen rule,
+     * as on a device hooked at its creation. Calls by the runtime, other tools or Sim-QVFR on devices not adopted go
+     * straight on. Shaders and textures made on it before that first call aren't seen. Use with
+     * SQVFR_MVS_KEEP_DEVICE_HOOKS. */
+    SQVFR_MVS_ADOPT_EXISTING_DEVICE = 7
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -362,7 +373,22 @@ enum {
     SQVFR_MVS_COUNT_TEXTURES_WIDENED = 8,        /* textures texture_widen's rule widened (the process's) */
     SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES = 9,     /* their extra memory, bytes (formats the core doesn't know count 0) */
     SQVFR_MVS_COUNT_MS_DIMS_TWINS = 10,          /* pixel shaders given an MS-dims twin (SQVFR_MVS_MS_DIMS_TWINS) */
-    SQVFR_MVS_COUNT_MS_DIMS_SHADERS = 11         /* pixel shaders seen with that pattern (kMultiViewMsDimsRegisters) */
+    SQVFR_MVS_COUNT_MS_DIMS_SHADERS = 11,        /* pixel shaders seen with that pattern (kMultiViewMsDimsRegisters) */
+    /* Appended 2026-12-07 (an older core answers 0): the last session's device (multi_view_shaders_device) */
+    SQVFR_MVS_COUNT_SESSION_DEVICE = 12,         /* how it was seen: SQVFR_MVS_DEVICE_* (0: none known) */
+    SQVFR_MVS_COUNT_SESSION_DEVICE_QPC = 13,     /* when it was hooked or adopted (QueryPerformanceCounter ticks) */
+    SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS = 14, /* its vertex shaders seen since then */
+    SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS = 15,  /* its pixel shaders seen since then */
+    SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS = 16,  /* its input layouts seen since then */
+    SQVFR_MVS_COUNT_SESSION_TEXTURES = 17,       /* its CreateTexture2D(1) calls seen since then (while a rule was set) */
+    SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC = 18   /* when texture_widen's rule first matched a creation (ticks; 0: never) */
+};
+/* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
+enum {
+    SQVFR_MVS_DEVICE_NONE = 0,
+    SQVFR_MVS_DEVICE_HOOKED_AT_CREATION = 1,
+    SQVFR_MVS_DEVICE_HOOKED_LATE = 2, /* at its session: what was made on it before isn't seen */
+    SQVFR_MVS_DEVICE_ADOPTED = 3      /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: at the game's first call on it */
 };
 
 /* SqvfrHost::texture_widen's rule (appended 2026-12-06; sized: a side reads only what `size` covers). A creation of a
