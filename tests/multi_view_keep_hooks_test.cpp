@@ -119,6 +119,46 @@ int SIM_QVFR_TEST_MAIN() {
     check(log_now().find("not hooked (only the game's own devices are") != std::string::npos,
           "the log says whose device was left alone");
 
+    // Through D3D11CreateDeviceAndSwapChain (as Assetto Corsa makes its device). Where d3d11.dll makes that device with its
+    // own D3D11CreateDevice export inside (not on this machine, 2026-12-06: no nesting seen with WARP or the GPU, with or
+    // without a swap chain), the outer call's caller decides; either way the game's (this exe) is hooked and the
+    // runtime's isn't.
+    {
+        const size_t before = log_now().size();
+        const uint64_t nestedBefore = mvs::mvr_probe_nested_creations();
+        ComPtr<ID3D11Device> chained;
+        check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                                      D3D11_SDK_VERSION, nullptr, nullptr, &chained, nullptr, nullptr)) &&
+                  chained && vtable_of(chained.Get()) != plain && twinned(chained.Get(), code),
+              "a device the game makes through D3D11CreateDeviceAndSwapChain after the first session: hooked from its "
+              "creation (the outer call's caller decides), its first shader twinned");
+        const bool nested = mvs::mvr_probe_nested_creations() > nestedBefore;
+        std::printf("note: D3D11CreateDeviceAndSwapChain %s D3D11CreateDevice through its export on this system\n",
+                    nested ? "calls" : "doesn't call");
+        const std::string since = log_now().substr(before);
+        check(since.find("not hooked (only the game's own devices are") == std::string::npos &&
+                  since.find("at D3D11CreateDeviceAndSwapChain, after the first session") != std::string::npos &&
+                  (!nested || mvs::mvr_probe_nested_creations() == nestedBefore + 1),
+              "the nested creation left to the outer call: nothing refused, hooked at D3D11CreateDeviceAndSwapChain");
+        // A creation whose caller is d3d11.dll itself with no outer detour of ours (session-20261206-193441: "a D3D11
+        // device made after the first session by C:\WINDOWS\SYSTEM32\d3d11.dll"): judged by the first return address
+        // on the stack outside D3D11 and the core, here this test's own code (the game's exe).
+        const void* insideD3d11 =
+            reinterpret_cast<const void*>(GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "D3D11CreateDevice"));
+        HMODULE judged = static_cast<HMODULE>(mvs::mvr_probe_test_judge(insideD3d11));
+        check(insideD3d11 && judged == GetModuleHandleW(nullptr),
+              "a creation called from inside d3d11.dll: judged by the stack's first caller outside D3D11 (the exe)");
+        const void* inExe = reinterpret_cast<const void*>(&warp);
+        check(mvs::mvr_probe_test_judge(inExe) == GetModuleHandleW(nullptr), "a caller outside D3D11: judged as it is");
+        mvs::mvr_probe_test_creator(true, GetModuleHandleW(L"d3d11.dll"));
+        ComPtr<ID3D11Device> runtimeChained;
+        D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, nullptr,
+                                      nullptr, &runtimeChained, nullptr, nullptr);
+        mvs::mvr_probe_test_creator(false, nullptr);
+        check(runtimeChained && vtable_of(runtimeChained.Get()) == plain && !twinned(runtimeChained.Get(), code),
+              "a device the runtime makes through D3D11CreateDeviceAndSwapChain after the first session: not hooked");
+    }
+
     // A session on that device after all: hooked late, and said so each time (the old line said "seen from its
     // creation" at the second time).
     mvs::mvr_probe_device(runtime.Get());

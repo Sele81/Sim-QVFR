@@ -559,6 +559,7 @@ std::atomic<bool> callerOverride{false};    // the tests: the creating module gi
 std::atomic<HMODULE> callerModule{nullptr};
 std::mutex skippedMutex;
 std::vector<HMODULE> skippedSaid;  // the modules whose devices were left alone, logged once each
+std::vector<HMODULE> hookedSaid;   // and those whose devices were hooked after the first session
 
 std::wstring module_path(HMODULE m) {
     wchar_t path[MAX_PATH];
@@ -617,8 +618,18 @@ bool hook_at_creation(void* returnAddress) {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            static_cast<LPCWSTR>(returnAddress), &m);
     std::string why;
-    if (creator_is_game(m, &why))
+    if (creator_is_game(m, &why)) {
+        // Each module whose device was hooked after the first session, said once (the game's own: the exe, CSP's).
+        std::lock_guard guard(skippedMutex);
+        if (std::find(hookedSaid.begin(), hookedSaid.end(), m) == hookedSaid.end() && hookedSaid.size() < 16) {
+            hookedSaid.push_back(m);
+            const std::wstring path = module_path(m);
+            simqvfr::logf("lmu mvr probe: a D3D11 device made after the first session by %ls (the game's own): hooked "
+                          "from its creation (SQVFR_MVS_KEEP_DEVICE_HOOKS)",
+                          path.empty() ? L"?" : path.c_str());
+        }
         return true;
+    }
     std::lock_guard guard(skippedMutex);
     if (std::find(skippedSaid.begin(), skippedSaid.end(), m) == skippedSaid.end() && skippedSaid.size() < 16) {
         skippedSaid.push_back(m);
@@ -1075,12 +1086,79 @@ void unhook_device_creation() {
         simqvfr::logf("lmu mvr probe: device creation unhooked (%d of %d)", removed, hooked);
 }
 
+// With SQVFR_MVS_KEEP_DEVICE_HOOKS: the creation calls this thread is inside of (D3D11CreateDeviceAndSwapChain makes its
+// device through d3d11.dll's own D3D11CreateDevice, whose detour sees d3d11.dll as its caller: session-20261206-193441
+// refused the game's device for that). The outermost detour decides from its caller; a creation nested inside it
+// leaves the device to it. Off (the default): not counted, each detour decides from its own caller as before.
+thread_local int creationDepth = 0;
+std::atomic<uint64_t> nestedCreations{0}, stackJudged{0};
+std::atomic<bool> nestedSaid{false};
+
+struct CreationNesting {
+    bool on;
+    bool nested;
+    CreationNesting() : on(keepDeviceHooks.load(std::memory_order_acquire)), nested(on && creationDepth > 0) {
+        if (on)
+            ++creationDepth;
+    }
+    ~CreationNesting() {
+        if (on)
+            --creationDepth;
+    }
+};
+
+// The module holding `address` (null: none).
+HMODULE module_at(const void* address) {
+    HMODULE m = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(address), &m);
+    return m;
+}
+
+// With the option, after the first session, a device whose creating call came from inside D3D11 itself (d3d11.dll or
+// dxgi.dll calling its own export, no outer detour of ours on the way: another entry point that makes a device, e.g.
+// D3D11On12CreateDevice): the first return address on this thread's stack outside D3D11's and this module's code is the
+// caller judged. Null: none found (judged as it is).
+// Called straight from the detour (never inlined: the walk skips exactly this frame and the detour's).
+__declspec(noinline) void* outer_caller(void* caller) {
+    if (!keepDeviceHooks.load(std::memory_order_acquire) || !pastFirstSession.load(std::memory_order_acquire) ||
+        callerOverride.load(std::memory_order_acquire))
+        return caller;
+    const HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll"), dxgi = GetModuleHandleW(L"dxgi.dll");
+    const HMODULE first = module_at(caller);
+    if (!first || (first != d3d11 && first != dxgi))
+        return caller;
+    void* frames[48] = {};
+    const USHORT n = RtlCaptureStackBackTrace(2, 48, frames, nullptr);  // past this frame and the detour's
+    for (USHORT i = 0; i < n; ++i) {
+        const HMODULE m = module_at(frames[i]);
+        if (m && m != d3d11 && m != dxgi) {
+            if (stackJudged.fetch_add(1, std::memory_order_relaxed) < 4) {
+                const std::wstring by = module_path(first), judged = module_path(m);
+                simqvfr::logf("lmu mvr probe: a D3D11 device made after the first session from inside %ls: judged by its "
+                              "caller on the stack, %ls (SQVFR_MVS_KEEP_DEVICE_HOOKS)",
+                              by.empty() ? L"?" : by.c_str(), judged.empty() ? L"?" : judged.c_str());
+            }
+            return frames[i];
+        }
+    }
+    return caller;
+}
+
 HRESULT WINAPI create_device(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
                              const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk, ID3D11Device** device,
                              D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
     void* const caller = _ReturnAddress();
+    const CreationNesting nesting;
     const HRESULT hr = originalCreateDevice(adapter, type, software, flags, levels, count, sdk, device, level, context);
-    if (SUCCEEDED(hr) && device && *device && hook_at_creation(caller))
+    if (nesting.nested) {  // inside D3D11CreateDeviceAndSwapChain's detour: that one decides, from its own caller
+        nestedCreations.fetch_add(1, std::memory_order_relaxed);
+        if (!nestedSaid.exchange(true))
+            simqvfr::log_line("lmu mvr probe: a device made inside D3D11CreateDeviceAndSwapChain (its own "
+                              "D3D11CreateDevice): judged by the outer call's caller (SQVFR_MVS_KEEP_DEVICE_HOOKS)");
+        return hr;
+    }
+    if (SUCCEEDED(hr) && device && *device && hook_at_creation(nesting.on ? outer_caller(caller) : caller))
         hook_shaders(*device, pastFirstSession.load() ? "at D3D11CreateDevice, after the first session" : "at D3D11CreateDevice");
     return hr;
 }
@@ -1091,9 +1169,12 @@ HRESULT WINAPI create_device_and_swap_chain(IDXGIAdapter* adapter, D3D_DRIVER_TY
                                             ID3D11Device** device, D3D_FEATURE_LEVEL* level,
                                             ID3D11DeviceContext** context) {
     void* const caller = _ReturnAddress();
+    const CreationNesting nesting;
     const HRESULT hr = originalCreateDeviceAndSwapChain(adapter, type, software, flags, levels, count, sdk, desc,
                                                         swapChain, device, level, context);
-    if (SUCCEEDED(hr) && device && *device && hook_at_creation(caller))
+    if (nesting.nested)
+        return hr;  // (no export of d3d11's calls this one inside another: kept symmetrical)
+    if (SUCCEEDED(hr) && device && *device && hook_at_creation(nesting.on ? outer_caller(caller) : caller))
         hook_shaders(*device, pastFirstSession.load() ? "at D3D11CreateDeviceAndSwapChain, after the first session"
                                                       : "at D3D11CreateDeviceAndSwapChain");
     return hr;
@@ -1117,6 +1198,11 @@ void mvr_probe_test_creator(bool given, void* module) {
     callerOverride.store(given, std::memory_order_release);
 }
 bool mvr_probe_creator_is_game(void* module, std::string* why) { return creator_is_game(static_cast<HMODULE>(module), why); }
+uint64_t mvr_probe_nested_creations() { return nestedCreations.load(std::memory_order_relaxed); }
+__declspec(noinline) void* mvr_probe_test_judge(const void* caller) {
+    return module_at(outer_caller(const_cast<void*>(caller)));  // (as a detour calls it: its caller's frame next)
+}
+uint64_t mvr_probe_stack_judged_creations() { return stackJudged.load(std::memory_order_relaxed); }
 void mvr_probe_tint_rows(bool on) { tintRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }

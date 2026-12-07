@@ -91,6 +91,14 @@ bool mvr_probe_keeps_device_hooks();
 bool mvr_probe_device_creation_hooked();
 // The tests: the module taken as a device's creator after the first session (`given` false: the real caller again).
 void mvr_probe_test_creator(bool given, void* module);  // an HMODULE
+// With the option: device creations made inside D3D11CreateDeviceAndSwapChain's detour (its own D3D11CreateDevice), left
+// to the outer call's caller; and creations whose caller was d3d11.dll or dxgi.dll themselves without an outer detour,
+// judged by the first return address on the stack outside them.
+uint64_t mvr_probe_nested_creations();
+uint64_t mvr_probe_stack_judged_creations();
+// The tests: the module a device creation called from `caller` is judged by (after the first session, with the option),
+// the stack walked from here when `caller` lies in d3d11.dll or dxgi.dll. An HMODULE.
+void* mvr_probe_test_judge(const void* caller);
 // Whether a device made by `module` after the first session is the game's own (why not, in `why`).
 bool mvr_probe_creator_is_game(void* module, std::string* why = nullptr);  // an HMODULE
 // The SCS games: vertex and pixel shaders that read a constant row as a colour get kCb0TintRowsGuid from now on.
