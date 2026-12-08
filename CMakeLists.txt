@@ -970,6 +970,17 @@ target_compile_definitions(ms_dims_twin_test PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_compile_options(ms_dims_twin_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ms_dims_twin_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# The sample-scale twin and the resource record (tests/sample_scale_twin_test.cpp): dxbc::add_sample_scale and
+# dxbc::shader_resources on synthetic shaders and on WARP (a multisampled view sampled through a Texture2D declaration,
+# widened: the twin reproduces the unwidened result exactly), the service's SQVFR_MVS_SAMPLE_SCALE_TWINS and
+# SQVFR_MVS_SHADER_RESOURCES (off by default: nothing). With SIM_QVFR_AC_SHADER_DUMPS (a local folder of Assetto Corsa's
+# dumped shaders, never in the repository) the game's own side passes too.
+sim_qvfr_test(sample_scale_twin_test tests/sample_scale_twin_test.cpp)
+target_include_directories(sample_scale_twin_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(sample_scale_twin_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(sample_scale_twin_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sample_scale_twin_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # A game's shaders against the twins at a chosen remap slot (tests/multi_view_census_check.cpp): not in the suite (no _test
 # suffix); its arguments are folders of a game's shader bytecode, kept local.
 sim_qvfr_test(multi_view_census_check tests/multi_view_census_check.cpp)
@@ -1792,7 +1803,7 @@ set(SIM_QVFR_GPU_TESTS
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
-  ac_w0_csp_real_warp_test)
+  ac_w0_csp_real_warp_test sample_scale_twin_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

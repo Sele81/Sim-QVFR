@@ -1880,6 +1880,208 @@ MsDims add_ms_dims(const uint8_t* data, size_t size, const MsDimsOptions& option
     return r;
 }
 
+SampleScale add_sample_scale(const uint8_t* data, size_t size, const SampleScaleOptions& options) {
+    constexpr uint32_t kOpGather4 = 109, kOpGather4C = 126, kOpGather4Po = 127, kOpGather4PoC = 128;
+    constexpr uint32_t kDimTexture2D = 3;
+    SampleScale r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    // A sample to change: the instruction, its address operand (where and how long) and its Texture2D register.
+    struct Site {
+        size_t at = 0, n = 0, addrAt = 0, addrLen = 0;
+        uint32_t reg = 0;
+    };
+    std::vector<bool> texture2d(128, false);
+    std::vector<Site> sites;
+    uint32_t temps = 0;
+    size_t tempsAt = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
+    bool slotInUse = false;
+    std::string refused;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclResource) {
+            const uint32_t dim = (tokens[i] >> 11) & 0x1f;
+            Operand o;
+            if (n >= 3 && read_operand(tokens + i + 1, n - 1, o) && o.type == kResource && o.index0Immediate &&
+                o.index0 < 128 && dim == kDimTexture2D)
+                texture2d[o.index0] = true;
+        } else if (op == kOpDclConstantBuffer) {
+            lastCbDcl = i + n;
+            slotInUse = slotInUse || (n >= 3 && tokens[i + 2] == options.cbSlot);
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclTemps) {
+            temps = n >= 2 ? tokens[i + 1] : 0;
+            tempsAt = i;
+        } else if (!is_declaration(op)) {
+            if (!firstInstruction)
+                firstInstruction = i;
+            const bool plainSample = (op >= kOpSample && op <= kOpSampleB && op != kOpSampleD) || op == kOpGather4 ||
+                                     op == kOpGather4C;
+            const bool offsetGather = op == kOpGather4Po || op == kOpGather4PoC;
+            if (plainSample || offsetGather || op == kOpSampleD) {
+                // dest, address, [offset,] resource, sampler, ...
+                if (!operands_of(tokens + i, n, ops) || ops.size() < (offsetGather ? 5u : 4u)) {
+                    r.error = "an unreadable sample";
+                    return r;
+                }
+                const Op& res = ops[offsetGather ? 3 : 2];
+                if (res.o.type == kResource && (!res.o.index0Immediate || res.o.dims != 1)) {
+                    refused = "a sample of a resource indexed at run time";
+                } else if (res.o.type == kResource && res.o.index0 < 128 && texture2d[res.o.index0]) {
+                    if (op == kOpSampleD) {
+                        refused = "sample_d on a Texture2D (explicit gradients not scaled)";
+                    } else {
+                        Site s;
+                        s.at = i;
+                        s.n = n;
+                        s.addrAt = ops[1].at;
+                        s.addrLen = ops[1].len;
+                        s.reg = res.o.index0;
+                        sites.push_back(s);
+                        r.registers[s.reg / 32] |= 1u << (s.reg % 32);
+                    }
+                }
+            }
+        }
+        i += n;
+    }
+    r.samples = static_cast<int>(sites.size());
+    if (sites.empty()) {
+        r.error = refused.empty() ? "no sample on a Texture2D" : refused;
+        return r;
+    }
+    if (!refused.empty()) {
+        r.error = refused;
+        return r;
+    }
+    if (slotInUse) {
+        r.error = "the remap's constant buffer slot is in use";
+        return r;
+    }
+    uint32_t highest = 0;
+    for (const Site& s : sites) {
+        highest = std::max(highest, s.reg);
+        if (s.n - s.addrLen + 2 > kMaxInstructionLength || 1 + 2 + s.addrLen + 3 > kMaxInstructionLength) {
+            r.error = "an instruction grown past its length field";
+            return r;
+        }
+    }
+    r.rows = options.firstRow + highest + 1;
+    const uint32_t temp = temps;  // the twin's own temp: one past the shader's
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, r.rows};
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    size_t next = 0;
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        if (i == firstInstruction && !tempsAt)
+            out.insert(out.end(), {instruction(kOpDclTemps, 2), 1u});
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (next < sites.size() && sites[next].at == i) {
+            const Site& s = sites[next++];
+            // mul temp.xyzw, <the address as the shader wrote it>, cb[slot][firstRow + t].xyzw
+            out.push_back(instruction(kOpMul, static_cast<uint32_t>(1 + 2 + s.addrLen + 3)));
+            dst(out, kTemp, temp, 0xf);
+            out.insert(out.end(), tokens + i + s.addrAt, tokens + i + s.addrAt + s.addrLen);
+            src_cb(out, options.cbSlot, options.firstRow + s.reg, swizzle(0, 1, 2, 3));
+            // The sample, its address now the temp (the opcode token's length field rewritten).
+            const size_t start = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + s.addrAt);
+            src_temp(out, temp, swizzle(0, 1, 2, 3));
+            out.insert(out.end(), tokens + i + s.addrAt + s.addrLen, tokens + i + n);
+            const uint32_t len = static_cast<uint32_t>(out.size() - start);
+            out[start] = (out[start] & ~(0x7fu << 24)) | (len << 24);
+        } else {
+            const size_t start = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            if (i == tempsAt)
+                out[start + 1] = temps + 1;
+        }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+ShaderResources shader_resources(const uint8_t* data, size_t size) {
+    constexpr uint32_t kOpDclResourceRaw = 161, kOpDclResourceStructured = 162;
+    constexpr uint32_t kDimTexture2DMS = 4, kDimTexture2DMSArray = 9;
+    ShaderResources r;
+    if (!data || size < 32)
+        return r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return r;
+    const Chunk* program = nullptr;
+    for (const Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8)
+        return r;
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t length = tokens[1];
+    if (size_t{length} * 4 > program->data.size() || length < 2)
+        return r;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length)
+            return ShaderResources{};
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclResource || op == kOpDclResourceRaw || op == kOpDclResourceStructured) {
+            Operand o;
+            if (n < 2 || !read_operand(tokens + i + 1, n - 1, o) || o.type != kResource || o.dims != 1 ||
+                !o.index0Immediate || o.index0 >= 128)
+                return ShaderResources{};
+            r.declared[o.index0 / 32] |= 1u << (o.index0 % 32);
+            const uint32_t dim = (tokens[i] >> 11) & 0x1f;
+            if (op == kOpDclResource && (dim == kDimTexture2DMS || dim == kDimTexture2DMSArray))
+                r.multisampled[o.index0 / 32] |= 1u << (o.index0 % 32);
+        } else if (op == kOpDclIndexRange) {
+            Operand o;
+            if (n >= 2 && read_operand(tokens + i + 1, n - 1, o) && o.type == kResource)
+                return ShaderResources{};
+        }
+        i += n;
+    }
+    r.ok = true;
+    return r;
+}
+
 OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
     OwnPixelLoads r;
     std::vector<Chunk> chunks;

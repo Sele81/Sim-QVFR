@@ -52,7 +52,10 @@ static_assert(dxbc::SecondViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
                   dxbc::SecondViewOptions{}.mask == 0x00020001 &&
                   dxbc::PixelPositionRemapOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot &&
                   dxbc::MsDimsOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot &&
-                  dxbc::MsDimsOptions{}.firstRow == sqvfr::kMultiViewMsDimsFirstRow,
+                  dxbc::MsDimsOptions{}.firstRow == sqvfr::kMultiViewMsDimsFirstRow &&
+                  dxbc::SampleScaleOptions{}.cbSlot == sqvfr::kMultiViewPixelRemapSlot &&
+                  dxbc::SampleScaleOptions{}.firstRow == sqvfr::kMultiViewSampleScaleFirstRow &&
+                  sqvfr::kMultiViewSampleScaleFirstRow * 16 == sizeof(sqvfr::MultiViewPixelConstants),
               "the multi-view twins' defaults are the SDK's contract (src/mod_api/mod_multi_view.hpp)");
 namespace nvapi = simqvfr::nvapi;
 
@@ -178,6 +181,19 @@ struct MsDimsEntry {
     int reads = 0;
 };
 std::unordered_map<uint64_t, MsDimsEntry> msDimsByCode;
+// A mod's sample-scale twins (SQVFR_MVS_SAMPLE_SCALE_TWINS): pixel shaders that sample a Texture2D get the twin scaling
+// those addresses by the pixel slot's rows (dxbc::add_sample_scale), one per distinct bytecode, under twinMutex.
+std::atomic<bool> sampleScaleTwins{false};
+int sampleScaleLogged = 0;  // under statsMutex
+struct SampleScaleEntry {
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> twin;
+    uint32_t registers[4] = {};
+    int samples = 0;
+};
+std::unordered_map<uint64_t, SampleScaleEntry> sampleScaleByCode;
+// A mod's resource records (SQVFR_MVS_SHADER_RESOURCES): every shader examined carries the registers it declares.
+std::atomic<bool> shaderResources{false};
+std::atomic<uint64_t> resourcesGiven{0};
 // A mod's seen marks (SQVFR_MVS_MARK_SEEN): every vertex and pixel shader whose creation the service examined carries
 // sqvfr::kMultiViewShaderSeen (a UINT 1), so the mod tells them from shaders made before it hooked or adopted the device.
 // Off (the default): nothing but this flag's load, no private data written.
@@ -241,6 +257,20 @@ void mark_seen(ID3D11DeviceChild* shader, const void* code, size_t size, bool pi
     }
     dump_shader(code, size, pixel, hash);
 }
+// The resource record (SQVFR_MVS_SHADER_RESOURCES): the texture registers the bytecode declares. Off (the default):
+// nothing but this flag's load.
+void record_resources(ID3D11DeviceChild* shader, const void* code, size_t size) {
+    if (!shader || !code || !shaderResources.load(std::memory_order_relaxed))
+        return;
+    const dxbc::ShaderResources r = dxbc::shader_resources(static_cast<const uint8_t*>(code), size);
+    if (!r.ok)
+        return;
+    sqvfr::MultiViewShaderResources record;
+    std::memcpy(record.declared, r.declared, sizeof(record.declared));
+    std::memcpy(record.multisampled, r.multisampled, sizeof(record.multisampled));
+    if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewShaderResources, sizeof(record), &record)))
+        resourcesGiven.fetch_add(1, std::memory_order_relaxed);
+}
 
 dxbc::SecondViewOptions second_view_options() {
     dxbc::SecondViewOptions o;
@@ -260,6 +290,12 @@ dxbc::PixelPositionRemapOptions pixel_position_options() {
 dxbc::MsDimsOptions ms_dims_options() {
     dxbc::MsDimsOptions o;
     o.cbSlot = pixelRemapSlot.load(std::memory_order_relaxed);
+    return o;
+}
+dxbc::SampleScaleOptions sample_scale_options() {
+    dxbc::SampleScaleOptions o;
+    o.cbSlot = pixelRemapSlot.load(std::memory_order_relaxed);
+    o.firstRow = sqvfr::kMultiViewSampleScaleFirstRow;
     return o;
 }
 
@@ -847,8 +883,10 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
         tag_cb_rows(*shader, code, size);
     if (SUCCEEDED(hr) && !inProbe)
         currentHook->vertexSeen.fetch_add(1, std::memory_order_relaxed);
-    if (SUCCEEDED(hr) && !inProbe && shader)
+    if (SUCCEEDED(hr) && !inProbe && shader) {
         mark_seen(*shader, code, size, false);
+        record_resources(*shader, code, size);
+    }
     if (SUCCEEDED(hr))  // after its twin is attached: a lookup that sees the new count sees the twin too
         shaderGeneration.fetch_add(1, std::memory_order_release);
     return hr;
@@ -909,6 +947,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
     if (!inProbe) {
         currentHook->pixelSeen.fetch_add(1, std::memory_order_relaxed);
         mark_seen(*shader, code, size, true);
+        record_resources(*shader, code, size);
     }
     if (code && size && dxbc::checksum_ok(static_cast<const uint8_t*>(code), size)) {
         const UINT vectors = dxbc::constant_buffer_vectors(static_cast<const uint8_t*>(code), size, 0);  // 0: none
@@ -1104,6 +1143,59 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
                               name[0], name[1], e.reads, e.registers[0],
                               e.twin ? "its MS-dims twin made" : failed ? "D3D11 refused its MS-dims twin"
                                                                          : ("no twin: " + refusedWhy).c_str());
+            }
+        }
+    }
+    // A mod's sample-scale twins (mod_multi_view.hpp kMultiViewSampleScaleTwin): a pixel shader that samples a texture it
+    // declares as a Texture2D is marked with those registers and gets the twin scaling those addresses by the pixel
+    // slot's rows, one per distinct bytecode. Off (the default): nothing but this flag's load.
+    if (sampleScaleTwins.load(std::memory_order_relaxed) && !inProbe && code && size) {
+        twinsMade.store(true, std::memory_order_relaxed);
+        const auto* bytes = static_cast<const uint8_t*>(code);
+        const uint64_t id = id_of(bytes, size);
+        SampleScaleEntry e;
+        bool seen = false;
+        {
+            std::lock_guard guard(twinMutex);
+            if (const auto it = sampleScaleByCode.find(id); it != sampleScaleByCode.end()) {
+                e = it->second;
+                seen = true;
+            }
+        }
+        std::string refusedWhy;
+        bool failed = false;
+        if (!seen) {
+            const dxbc::SampleScale s = dxbc::add_sample_scale(bytes, size, sample_scale_options());
+            e.samples = s.samples;
+            std::memcpy(e.registers, s.registers, sizeof(e.registers));
+            if (s.samples && s.bytecode.empty())
+                refusedWhy = s.error;
+            else if (!s.bytecode.empty() &&
+                     FAILED(pixel_original()(device, s.bytecode.data(), s.bytecode.size(), nullptr, &e.twin)))
+                failed = true;
+            if (failed)
+                e.twin.Reset();
+            std::lock_guard guard(twinMutex);
+            sampleScaleByCode[id] = e;
+        }
+        if (e.samples)
+            (*shader)->SetPrivateData(sqvfr::kMultiViewSampleScaleRegisters, sizeof(e.registers), e.registers);
+        if (e.twin)
+            (*shader)->SetPrivateDataInterface(sqvfr::kMultiViewSampleScaleTwin, e.twin.Get());
+        if (e.samples) {
+            std::lock_guard guard(statsMutex);
+            ++stats.sampleScaleShaders;
+            stats.sampleScaleTwins += e.twin ? 1 : 0;
+            stats.sampleScaleFailed += failed ? 1 : 0;
+            if (!refusedWhy.empty())
+                ++stats.sampleScaleRefused[refusedWhy];
+            if (!seen && !e.twin && sampleScaleLogged < 16) {  // the ones without a twin: why (the twinned are many)
+                ++sampleScaleLogged;
+                uint32_t name[2] = {};
+                std::memcpy(name, &id, 8);
+                simqvfr::logf("lmu mvr probe: pixel shader %08x%08x samples a Texture2D (%d samples, registers 0x%x): %s",
+                              name[0], name[1], e.samples, e.registers[0],
+                              failed ? "D3D11 refused its sample-scale twin" : ("no twin: " + refusedWhy).c_str());
             }
         }
     }
@@ -2083,6 +2175,9 @@ void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std:
 void mvr_probe_ms_dims_twins(bool on) { msDimsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_mark_seen(bool on) { markSeen.store(on, std::memory_order_relaxed); }
 uint64_t mvr_probe_seen_marked() { return seenMarked.load(std::memory_order_relaxed); }
+void mvr_probe_sample_scale_twins(bool on) { sampleScaleTwins.store(on, std::memory_order_relaxed); }
+void mvr_probe_shader_resources(bool on) { shaderResources.store(on, std::memory_order_relaxed); }
+uint64_t mvr_probe_shader_resources_given() { return resourcesGiven.load(std::memory_order_relaxed); }
 void mvr_probe_dump_shaders(bool on) { dumpShaders.store(on, std::memory_order_relaxed); }
 uint64_t mvr_probe_shaders_dumped() { return shadersDumped.load(std::memory_order_relaxed); }
 void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
@@ -2376,6 +2471,17 @@ void mvr_probe_frame_end() {
                       sqvfr::kMultiViewMsDimsFirstRow, why.empty() ? "" : "; none for: ", why.c_str(),
                       static_cast<unsigned long long>(stats.msDimsFailed));
     }
+    if (sampleScaleTwins.load(std::memory_order_relaxed)) {
+        std::string why;
+        for (const auto& [reason, count] : stats.sampleScaleRefused)
+            why += (why.empty() ? "" : ", ") + reason + " x" + std::to_string(count);
+        simqvfr::logf("lmu mvr probe: sample-scale twins: %llu pixel shaders sample a Texture2D, %llu given the twin "
+                      "(scales at pixel slot %u, rows from %u)%s%s, %llu not created",
+                      static_cast<unsigned long long>(stats.sampleScaleShaders),
+                      static_cast<unsigned long long>(stats.sampleScaleTwins), pixelRemapSlot.load(),
+                      sqvfr::kMultiViewSampleScaleFirstRow, why.empty() ? "" : "; none for: ", why.c_str(),
+                      static_cast<unsigned long long>(stats.sampleScaleFailed));
+    }
     if (makeSlotTwins) {
         std::string slotWhy;
         for (const auto& [why, count] : stats.slotRefused)
@@ -2468,6 +2574,15 @@ std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::str
     if (reads)
         *reads = p.reads;
     return std::move(p.bytecode);
+}
+
+std::vector<uint8_t> mvr_sample_scale_twin_code(const void* code, size_t size, std::string* why, int* samples) {
+    dxbc::SampleScale s = dxbc::add_sample_scale(static_cast<const uint8_t*>(code), size, sample_scale_options());
+    if (why)
+        *why = s.error;
+    if (samples)
+        *samples = s.samples;
+    return std::move(s.bytecode);
 }
 
 std::vector<uint8_t> mvr_ms_dims_twin_code(const void* code, size_t size, std::string* why, int* reads) {

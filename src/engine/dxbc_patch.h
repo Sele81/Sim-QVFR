@@ -221,6 +221,40 @@ struct MsDims {
 };
 MsDims add_ms_dims(const uint8_t* data, size_t size, const MsDimsOptions& options = {});
 
+// add_sample_scale is for a multisampled texture made wider than the game asked (engine/texture_widen.h) that a pixel
+// shader declares as a plain Texture2D and samples by normalized coordinates (Assetto Corsa's side passes: sample_l at
+// TEXCOORD on a Texture2D the game binds a Texture2DMS view to): the hardware reads such a view as a 2D texture of the
+// REAL width, so UV 0..1 spans the room too and the eye arrives squeezed. The twin multiplies the address of every
+// sample and gather on a Texture2D register t (sample, sample_b, sample_l, sample_c, sample_c_lz, gather4, gather4_c,
+// gather4_po, gather4_po_c) by row `firstRow + t` of the constant buffer at `cbSlot` (x, y the scale; z, w 1) through a
+// temp of its own, so texel coordinates and filter weights are the asked texture's. Texel offsets (in texels) and the
+// implicit gradients follow. Refused: not a pixel shader; no such sample ("no sample on a Texture2D"); sample_d on a
+// Texture2D register (explicit gradients not scaled); a resource indexed at run time; the slot declared; an instruction
+// grown past its length field. `samples` the instructions changed (found even when refused), `registers` their
+// Texture2D registers (bit t % 32 of registers[t / 32]).
+struct SampleScaleOptions {
+    uint32_t cbSlot = 12;
+    uint32_t firstRow = 132;  // after the MS-dims rows (sqvfr::MultiViewPixelConstants: 4 + 128)
+};
+struct SampleScale {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int samples = 0;
+    uint32_t registers[4] = {};
+    uint32_t rows = 0;  // the constant buffer's rows the twin declares (firstRow + the highest register + 1)
+};
+SampleScale add_sample_scale(const uint8_t* data, size_t size, const SampleScaleOptions& options = {});
+
+// The texture registers (t#) a shader declares, any kind (dcl_resource of any dimension, raw and structured buffers),
+// and those declared Texture2DMS / Texture2DMSArray: bit t % 32 of word t / 32. `ok` false: the program couldn't be
+// walked, or declares a register past t127 or one it indexes as a range (nothing known then).
+struct ShaderResources {
+    bool ok = false;
+    uint32_t declared[4] = {};
+    uint32_t multisampled[4] = {};
+};
+ShaderResources shader_resources(const uint8_t* data, size_t size);
+
 struct OwnPixelLoads {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;

@@ -53,6 +53,10 @@ struct MvrProbeStats {
     // those given the twin, twins D3D11 refused, and why the others got none.
     uint64_t msDimsShaders = 0, msDimsTwins = 0, msDimsFailed = 0;
     std::map<std::string, uint64_t> msDimsRefused;
+    // A mod's sample-scale twins (mvr_probe_sample_scale_twins): pixel shaders created that sample a Texture2D, those
+    // given the twin, twins D3D11 refused, and why the others got none.
+    uint64_t sampleScaleShaders = 0, sampleScaleTwins = 0, sampleScaleFailed = 0;
+    std::map<std::string, uint64_t> sampleScaleRefused;
     // Pixel shaders (lmu_mvr): created, given a mip bias twin (dxbc::add_focus_mip_bias; texture sharpening), and why not.
     uint64_t pixelCreated = 0, pixelTwinned = 0, pixelRepeats = 0, pixelFailed = 0;
     std::map<std::string, uint64_t> pixelRefused;
@@ -99,6 +103,14 @@ uint64_t mvr_probe_seen_marked();
 // process; an existing file left alone; never throws). Off by default (nothing written); how many written.
 void mvr_probe_dump_shaders(bool on);
 uint64_t mvr_probe_shaders_dumped();
+// A mod (SQVFR_MVS_SAMPLE_SCALE_TWINS): pixel shaders that sample a Texture2D are marked
+// (sqvfr::kMultiViewSampleScaleRegisters) and get their sample-scale twin (sqvfr::kMultiViewSampleScaleTwin:
+// dxbc::add_sample_scale at the pixel remap slot) from now on. Off by default.
+void mvr_probe_sample_scale_twins(bool on);
+// A mod (SQVFR_MVS_SHADER_RESOURCES): every vertex and pixel shader examined from now on carries
+// sqvfr::kMultiViewShaderResources (dxbc::shader_resources). Off by default; how many given it.
+void mvr_probe_shader_resources(bool on);
+uint64_t mvr_probe_shader_resources_given();
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and
@@ -220,5 +232,8 @@ std::vector<uint8_t> mvr_twin_code(const void* code, size_t size, MvrTwinKind ki
 std::vector<uint8_t> mvr_pixel_twin_code(const void* code, size_t size, std::string* why = nullptr, int* reads = nullptr);
 // The same for a pixel shader's MS-dims twin; `reads`: its resinfo on multisampled textures.
 std::vector<uint8_t> mvr_ms_dims_twin_code(const void* code, size_t size, std::string* why = nullptr, int* reads = nullptr);
+// The same for a pixel shader's sample-scale twin; `samples`: its samples of a Texture2D now scaled.
+std::vector<uint8_t> mvr_sample_scale_twin_code(const void* code, size_t size, std::string* why = nullptr,
+                                                int* samples = nullptr);
 
 }  // namespace simqvfr::mvs

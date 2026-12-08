@@ -247,6 +247,19 @@ pass and switches them in. What each side does:
   shader the service examines is written once to `<captures_dir>\shaders\vs-<hash>.dxbc` / `ps-<hash>.dxbc` (at most
   4096 a process; `SQVFR_MVS_COUNT_SHADERS_DUMPED` counts them). A game's shaders are its own: keep the files local,
   never in a repository or a release.
+- **A widened multisampled texture sampled through a Texture2D declaration** (appended 2026-12-08; off by default).
+  A game that binds a multisampled view where its pixel shader declares a plain `Texture2D` and samples it by UV reads
+  it as a 2D texture of the real width: widened, the eye arrives squeezed.
+  `multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1)` before the game makes its pixel shaders: each pixel shader
+  that samples a `Texture2D` carries `sqvfr::kMultiViewSampleScaleRegisters` (those registers) and its twin
+  `sqvfr::kMultiViewSampleScaleTwin`, which multiplies each such address by its register's row of the pixel slot's
+  buffer: bind `sqvfr::MultiViewPixelConstantsScaled` there, `sqvfr::multi_view_sample_scale` (asked / real) in the
+  widened register's row (every other row stays 1). Exact at texel centres; a gather in the eye's last column reaches
+  the room's first texel. `SQVFR_MVS_COUNT_SAMPLE_SCALE_*` count them.
+- **Which texture registers a shader declares** (appended 2026-12-08; off by default).
+  `multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines carries `sqvfr::kMultiViewShaderResources` (its declared registers, and which of them are
+  multisampled): a register a shader doesn't declare is never read, whatever is bound there.
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with

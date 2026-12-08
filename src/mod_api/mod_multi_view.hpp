@@ -210,6 +210,57 @@ enum : std::uint32_t {
     kMultiViewFactSample = 1u << 9,      // sample / gather of any kind
     kMultiViewFactPosition = 1u << 10    // a pixel shader that reads SV_Position
 };
+// ---- Added 2026-12-08 (0.3.7's): a widened multisampled texture sampled through a Texture2D declaration ----
+
+// On a game ID3D11PixelShader that samples a texture it declares as a plain Texture2D (sample / sample_l / sample_b /
+// sample_c / gather4 ... by normalized coordinates; multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1) before the
+// game makes its pixel shaders): its sample-scale twin (an ID3D11PixelShader), which multiplies each such address by its
+// register's row of the pixel slot's constant buffer (MultiViewPixelConstantsScaled below). A game that binds a widened
+// multisampled texture's view where its shader declares a Texture2D reads it as a 2D texture of the REAL width (on
+// NVIDIA and WARP alike): UV 0..1 then spans the room too. Bound instead of the game's with (asked / real width, asked /
+// real height) in that register's row, the draw reads the eye's part with the asked texture's texel coordinates and
+// filter weights. sample_d (explicit gradients) gets no twin.
+inline constexpr GUID kMultiViewSampleScaleTwin = {0x861b8c6e, 0xe6dc, 0x4cc5, {0x97, 0x8a, 0xbb, 0x29, 0x77, 0x09, 0x0c, 0x80}};
+// On every game ID3D11PixelShader that samples a Texture2D (twinned or not): those registers, a 128-bit mask (four
+// UINTs: bit t % 32 of word t / 32).
+inline constexpr GUID kMultiViewSampleScaleRegisters = {0xb13920b2, 0x288a, 0x46a5, {0x9a, 0x38, 0x7c, 0x0c, 0xb6, 0x97, 0x9f, 0x73}};
+
+// One texture register's scale row (the twin reads x and y; z and w stay 1).
+struct MultiViewSampleScale {
+    float x = 1, y = 1, z = 1, w = 1;
+};
+static_assert(sizeof(MultiViewSampleScale) == 16, "one row");
+// The scale rows follow the MS-dims rows: row 132 + t for texture register t.
+inline constexpr std::uint32_t kMultiViewSampleScaleFirstRow = 132;
+// The pixel slot's buffer when a draw binds the sample-scale twin: MultiViewPixelConstants as before, then 128 scale
+// rows (4160 bytes; the twin declares 132 + its highest register + 1 rows: make the buffer this whole size).
+struct MultiViewPixelConstantsScaled {
+    MultiViewPixelConstants base;
+    MultiViewSampleScale scale[128];
+};
+static_assert(sizeof(MultiViewPixelConstantsScaled) == sizeof(MultiViewPixelConstants) + 128 * 16, "then 128 scale rows");
+// Texture register `t` read at (asked / real) of its real size: the scale (askedWidth / width, askedHeight / height).
+inline void multi_view_sample_scale(MultiViewPixelConstantsScaled& c, std::uint32_t t, std::uint32_t askedWidth,
+                                    std::uint32_t askedHeight, std::uint32_t width, std::uint32_t height) {
+    if (t >= 128 || !askedWidth || !askedHeight || !width || !height)
+        return;
+    c.scale[t].x = static_cast<float>(askedWidth) / static_cast<float>(width);
+    c.scale[t].y = static_cast<float>(askedHeight) / static_cast<float>(height);
+}
+
+// On every game ID3D11VertexShader and ID3D11PixelShader whose creation the service examined, with
+// multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1) set before: the texture registers its bytecode declares
+// (MultiViewShaderResources, sized: read `size` bytes at most). A register the shader doesn't declare is never read,
+// whatever the game leaves bound there. Not there: not examined, or a bytecode whose declarations couldn't be walked.
+inline constexpr GUID kMultiViewShaderResources = {0x2168a373, 0xbf7f, 0x4ded, {0xa4, 0xd4, 0x95, 0x42, 0xa7, 0x88, 0xca, 0x2d}};
+struct MultiViewShaderResources {
+    std::uint32_t size = sizeof(MultiViewShaderResources);
+    std::uint32_t reserved = 0;
+    std::uint32_t declared[4] = {};      // any kind (dcl_resource, raw, structured): bit t % 32 of word t / 32
+    std::uint32_t multisampled[4] = {};  // of those, declared Texture2DMS / Texture2DMSArray
+};
+static_assert(sizeof(MultiViewShaderResources) == 40, "size, reserved, two masks");
+
 // The hash as the service's log and file names write it: 16 hex digits (the checksum's first two words, in order).
 inline void multi_view_shader_name(std::uint64_t hash, char (&out)[17]) {
     static const char digits[] = "0123456789abcdef";

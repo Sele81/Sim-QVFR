@@ -395,7 +395,17 @@ enum {
      * bytecode written once to <captures_dir>\shaders\vs-<hash>.dxbc or ps-<hash>.dxbc (<hash> the 16 hex digits the
      * service's log names shaders by, mod_multi_view.hpp MultiViewShaderIdentity::hash; at most 4096 files a process; a
      * file already there is left as it is; a failed write is skipped). SQVFR_MVS_COUNT_SHADERS_DUMPED counts them. */
-    SQVFR_MVS_DUMP_SHADERS = 9
+    SQVFR_MVS_DUMP_SHADERS = 9,
+    /* Appended 2026-12-08 (an older core ignores it: no such twins). Off by default. On (before the game makes its pixel
+     * shaders): every pixel shader that samples a texture it declares as a plain Texture2D is marked with those registers
+     * (mod_multi_view.hpp kMultiViewSampleScaleRegisters) and carries its sample-scale twin (kMultiViewSampleScaleTwin),
+     * which scales each such address by its register's row of the pixel slot's constant buffer
+     * (MultiViewPixelConstantsScaled), for a widened multisampled texture bound where the shader declares a Texture2D. */
+    SQVFR_MVS_SAMPLE_SCALE_TWINS = 10,
+    /* Appended 2026-12-08 (an older core ignores it: no record). Off by default. On (before the game makes its shaders):
+     * every vertex and pixel shader whose creation the service examines carries the texture registers its bytecode
+     * declares (mod_multi_view.hpp kMultiViewShaderResources). */
+    SQVFR_MVS_SHADER_RESOURCES = 11
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -433,7 +443,11 @@ enum {
     SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE = 23, /* GetDesc(1) calls on widened textures through their own vtable entry */
     SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE = 24,    /* those that reached d3d11's function another way (answered asked) */
     /* Appended 2026-12-08 (an older core answers 0) */
-    SQVFR_MVS_COUNT_SHADERS_DUMPED = 25          /* bytecode files written (SQVFR_MVS_DUMP_SHADERS; the process's) */
+    SQVFR_MVS_COUNT_SHADERS_DUMPED = 25,         /* bytecode files written (SQVFR_MVS_DUMP_SHADERS; the process's) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS = 26,     /* pixel shaders given a sample-scale twin (SQVFR_MVS_SAMPLE_SCALE_TWINS) */
+    SQVFR_MVS_COUNT_SAMPLE_SCALE_SHADERS = 27,   /* pixel shaders seen sampling a Texture2D (kMultiViewSampleScaleRegisters) */
+    SQVFR_MVS_COUNT_SHADER_RESOURCES = 28        /* shaders given kMultiViewShaderResources (SQVFR_MVS_SHADER_RESOURCES) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {

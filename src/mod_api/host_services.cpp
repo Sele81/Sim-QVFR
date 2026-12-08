@@ -371,6 +371,8 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_ADOPT_EXISTING_DEVICE: simqvfr::mvs::mvr_probe_adopt_existing(on != 0); break;
         case SQVFR_MVS_MARK_SEEN: simqvfr::mvs::mvr_probe_mark_seen(on != 0); break;
         case SQVFR_MVS_DUMP_SHADERS: simqvfr::mvs::mvr_probe_dump_shaders(on != 0); break;
+        case SQVFR_MVS_SAMPLE_SCALE_TWINS: simqvfr::mvs::mvr_probe_sample_scale_twins(on != 0); break;
+        case SQVFR_MVS_SHADER_RESOURCES: simqvfr::mvs::mvr_probe_shader_resources(on != 0); break;
         default: break;
     }
 }
@@ -422,6 +424,9 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE: return simqvfr::widen::getdesc_through_vtable();
         case SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE: return simqvfr::widen::getdesc_past_vtable();
         case SQVFR_MVS_COUNT_SHADERS_DUMPED: return mvs::mvr_probe_shaders_dumped();
+        case SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS: return mvs::mvr_probe_stats().sampleScaleTwins;
+        case SQVFR_MVS_COUNT_SAMPLE_SCALE_SHADERS: return mvs::mvr_probe_stats().sampleScaleShaders;
+        case SQVFR_MVS_COUNT_SHADER_RESOURCES: return mvs::mvr_probe_shader_resources_given();
         default: return 0;
     }
 }
