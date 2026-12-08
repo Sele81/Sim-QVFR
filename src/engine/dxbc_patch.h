@@ -309,4 +309,10 @@ struct PositionRemap {
 };
 PositionRemap add_position_remap(const uint8_t* data, size_t size, const PositionRemapOptions& options = {});
 
+// What a vertex or pixel shader's bytecode does, from one walk of its instructions (sqvfr::kMultiViewFact* bits of
+// mod_multi_view.hpp: resinfo on any / on a multisampled texture, sampleinfo, samplepos, ld, ld2dms, a load with an
+// immediate texel offset, sample / gather, a pixel shader's SV_Position input; kMultiViewFactVertex for a vertex
+// shader). 0 when the bytecode can't be walked (not DXBC, no program, another stage); kMultiViewFactExamined otherwise.
+uint32_t shader_facts(const uint8_t* data, size_t size);
+
 }  // namespace simqvfr::dxbc

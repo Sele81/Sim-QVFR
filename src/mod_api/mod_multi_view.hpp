@@ -183,4 +183,41 @@ inline void multi_view_ms_dims(MultiViewPixelConstants& c, std::uint32_t t, std:
 // size) changes what it reads instead (an asked-size copy). The service's own twins don't carry it.
 inline constexpr GUID kMultiViewShaderSeen = {0x4a9d2e61, 0xc03b, 0x4f7a, {0x9e, 0x15, 0x63, 0xb8, 0x0d, 0x47, 0xe2, 0x9c}};
 
+// ---- Added 2026-12-08: which shader a seen one is, and what its bytecode does (SQVFR_MVS_MARK_SEEN) ----
+
+// On every shader carrying kMultiViewShaderSeen (the same option, the same shaders; a second GUID so kMultiViewShaderSeen
+// stays the UINT older mods read): a MultiViewShaderIdentity, sized (read `size` bytes at most; a later core may append).
+// `hash` is the shader's name in the service's log ("pixel shader bc9c3b0a75416989": multi_view_shader_name below) and
+// in SQVFR_MVS_DUMP_SHADERS's file names: the DXBC container's checksum, its first 8 bytes. `facts` (kMultiViewFact*):
+// what the service's walk of the bytecode found, cheaply (the instructions present, not where they lead).
+inline constexpr GUID kMultiViewShaderIdentity = {0x9b1f4c72, 0x3e08, 0x4d61, {0xa7, 0x2c, 0x58, 0x0e, 0xd3, 0x91, 0x6b, 0x24}};
+struct MultiViewShaderIdentity {
+    std::uint32_t size = sizeof(MultiViewShaderIdentity);
+    std::uint32_t facts = 0;
+    std::uint64_t hash = 0;
+};
+static_assert(sizeof(MultiViewShaderIdentity) == 16, "size, facts, hash");
+enum : std::uint32_t {
+    kMultiViewFactExamined = 1u << 0,    // the bytecode was walked (the other bits mean something)
+    kMultiViewFactVertex = 1u << 1,      // a vertex shader (else a pixel shader)
+    kMultiViewFactResinfo = 1u << 2,     // resinfo (GetDimensions) on any texture
+    kMultiViewFactResinfoMs = 1u << 3,   // resinfo on a Texture2DMS / Texture2DMSArray
+    kMultiViewFactSampleInfo = 1u << 4,  // sampleinfo (GetDimensions' sample count, or GetRenderTargetSampleCount)
+    kMultiViewFactSamplePos = 1u << 5,   // samplepos (GetSamplePosition)
+    kMultiViewFactLoadMs = 1u << 6,      // ld2dms (Load of a multisampled texture)
+    kMultiViewFactLoad = 1u << 7,        // ld (Load of a single-sampled texture or buffer)
+    kMultiViewFactLoadOffset = 1u << 8,  // a ld / ld2dms with an immediate texel offset (a neighbour read: Load(p, s, o))
+    kMultiViewFactSample = 1u << 9,      // sample / gather of any kind
+    kMultiViewFactPosition = 1u << 10    // a pixel shader that reads SV_Position
+};
+// The hash as the service's log and file names write it: 16 hex digits (the checksum's first two words, in order).
+inline void multi_view_shader_name(std::uint64_t hash, char (&out)[17]) {
+    static const char digits[] = "0123456789abcdef";
+    const std::uint32_t words[2] = {static_cast<std::uint32_t>(hash), static_cast<std::uint32_t>(hash >> 32)};
+    for (int w = 0; w < 2; ++w)
+        for (int i = 0; i < 8; ++i)
+            out[w * 8 + i] = digits[(words[w] >> (28 - 4 * i)) & 0xf];
+    out[16] = 0;
+}
+
 }  // namespace sqvfr

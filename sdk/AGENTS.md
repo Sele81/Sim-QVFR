@@ -237,7 +237,16 @@ pass and switches them in. What each side does:
   so a shader without it was made unseen. Such a shader that reads a widened texture's size can't be twinned: change
   what it reads instead (Assetto Corsa's mod binds an asked-size, per-sample copy of the widened texture for its draw,
   `src/games/ac/mod_asked_copy.h`). `multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN)` counts the marks
-  (0 from an older core, which ignores the option: then treat every shader as seen).
+  (0 from an older core, which ignores the option: then treat every shader as seen). With the same option each such
+  shader also carries `sqvfr::kMultiViewShaderIdentity` (appended 2026-12-08; a sized `MultiViewShaderIdentity`: its
+  `hash`, the name the service's log gives it, `sqvfr::multi_view_shader_name`, and `facts`, `kMultiViewFact*`: what a
+  walk of its bytecode found, such as `resinfo` on a multisampled texture in a vertex shader, or a load with a texel
+  offset). An older core leaves it off: `GetPrivateData` fails.
+- **Shader bytecode for offline study** (appended 2026-12-08; a developer's diagnostic, off by default).
+  `multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines is written once to `<captures_dir>\shaders\vs-<hash>.dxbc` / `ps-<hash>.dxbc` (at most
+  4096 a process; `SQVFR_MVS_COUNT_SHADERS_DUMPED` counts them). A game's shaders are its own: keep the files local,
+  never in a repository or a release.
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with

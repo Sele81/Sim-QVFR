@@ -93,6 +93,12 @@ void mvr_probe_ms_dims_twins(bool on);
 // sqvfr::kMultiViewShaderSeen (the service's own twins don't). Off by default (no private data written); how many marked.
 void mvr_probe_mark_seen(bool on);
 uint64_t mvr_probe_seen_marked();
+// With the seen marks, each such shader also carries sqvfr::kMultiViewShaderIdentity (its hash, dxbc::shader_facts).
+// A mod's developer diagnostic (SQVFR_MVS_DUMP_SHADERS): every vertex and pixel shader examined from now on has its
+// bytecode written once to the captures folder's shaders folder as vs-<hash>.dxbc / ps-<hash>.dxbc (at most 4096 a
+// process; an existing file left alone; never throws). Off by default (nothing written); how many written.
+void mvr_probe_dump_shaders(bool on);
+uint64_t mvr_probe_shaders_dumped();
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and

@@ -183,12 +183,63 @@ std::unordered_map<uint64_t, MsDimsEntry> msDimsByCode;
 // Off (the default): nothing but this flag's load, no private data written.
 std::atomic<bool> markSeen{false};
 std::atomic<uint64_t> seenMarked{0};
-void mark_seen(ID3D11DeviceChild* shader) {
-    if (!shader || !markSeen.load(std::memory_order_relaxed))
+// A mod's shader dumps (SQVFR_MVS_DUMP_SHADERS, a developer's diagnostic): every shader examined written once to the
+// captures folder's shaders\ as vs-<hash>.dxbc / ps-<hash>.dxbc. Off (the default): nothing but this flag's load.
+std::atomic<bool> dumpShaders{false};
+std::atomic<uint64_t> shadersDumped{0};
+std::atomic<uint32_t> dumpAttempts{0};
+constexpr uint32_t kMaxShaderDumps = 4096;
+void dump_shader(const void* code, size_t size, bool pixel, uint64_t hash) {
+    if (!dumpShaders.load(std::memory_order_relaxed) || !code || size < 20)
         return;
-    const UINT one = 1;
-    if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewShaderSeen, sizeof(one), &one)))
-        seenMarked.fetch_add(1, std::memory_order_relaxed);
+    if (dumpAttempts.fetch_add(1, std::memory_order_relaxed) >= kMaxShaderDumps)
+        return;
+    try {
+        char name[17];
+        sqvfr::multi_view_shader_name(hash, name);
+        const std::filesystem::path dir = std::filesystem::path(simqvfr::captures_directory()) / L"shaders";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path path = dir / (std::string(pixel ? "ps-" : "vs-") + name + ".dxbc");
+        if (std::filesystem::exists(path, ec))
+            return;
+        // Written to a temporary name first, then renamed: a reader never sees half a file, and two threads writing
+        // the same shader leave one whole copy.
+        std::filesystem::path temp = path;
+        temp += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, temp.c_str(), L"wb") != 0 || !f)
+            return;
+        const bool ok = std::fwrite(code, 1, size, f) == size;
+        std::fclose(f);
+        if (ok && MoveFileExW(temp.c_str(), path.c_str(), 0))
+            shadersDumped.fetch_add(1, std::memory_order_relaxed);
+        else
+            DeleteFileW(temp.c_str());
+    } catch (...) {
+    }
+}
+// The seen mark and, with it, the shader's identity (sqvfr::kMultiViewShaderIdentity: its hash and its bytecode's facts);
+// the dump. `code` / `size` its creation's bytecode.
+void mark_seen(ID3D11DeviceChild* shader, const void* code, size_t size, bool pixel) {
+    const bool mark = markSeen.load(std::memory_order_relaxed), dumping = dumpShaders.load(std::memory_order_relaxed);
+    if (!shader || (!mark && !dumping))
+        return;
+    uint64_t hash = 0;
+    if (code && size >= 12)
+        std::memcpy(&hash, static_cast<const uint8_t*>(code) + 4, 8);  // as id_of: the log's name
+    if (mark) {
+        const UINT one = 1;
+        if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewShaderSeen, sizeof(one), &one)))
+            seenMarked.fetch_add(1, std::memory_order_relaxed);
+        sqvfr::MultiViewShaderIdentity identity;
+        identity.hash = hash;
+        identity.facts = code && size ? dxbc::shader_facts(static_cast<const uint8_t*>(code), size) : 0;
+        if (!pixel)
+            identity.facts |= sqvfr::kMultiViewFactVertex;
+        shader->SetPrivateData(sqvfr::kMultiViewShaderIdentity, sizeof(identity), &identity);
+    }
+    dump_shader(code, size, pixel, hash);
 }
 
 dxbc::SecondViewOptions second_view_options() {
@@ -797,7 +848,7 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
     if (SUCCEEDED(hr) && !inProbe)
         currentHook->vertexSeen.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && !inProbe && shader)
-        mark_seen(*shader);
+        mark_seen(*shader, code, size, false);
     if (SUCCEEDED(hr))  // after its twin is attached: a lookup that sees the new count sees the twin too
         shaderGeneration.fetch_add(1, std::memory_order_release);
     return hr;
@@ -857,7 +908,7 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
         return hr;
     if (!inProbe) {
         currentHook->pixelSeen.fetch_add(1, std::memory_order_relaxed);
-        mark_seen(*shader);
+        mark_seen(*shader, code, size, true);
     }
     if (code && size && dxbc::checksum_ok(static_cast<const uint8_t*>(code), size)) {
         const UINT vectors = dxbc::constant_buffer_vectors(static_cast<const uint8_t*>(code), size, 0);  // 0: none
@@ -2032,6 +2083,8 @@ void mvr_probe_pixel_position_twins(bool on) { pixelPositionTwins.store(on, std:
 void mvr_probe_ms_dims_twins(bool on) { msDimsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_mark_seen(bool on) { markSeen.store(on, std::memory_order_relaxed); }
 uint64_t mvr_probe_seen_marked() { return seenMarked.load(std::memory_order_relaxed); }
+void mvr_probe_dump_shaders(bool on) { dumpShaders.store(on, std::memory_order_relaxed); }
+uint64_t mvr_probe_shaders_dumped() { return shadersDumped.load(std::memory_order_relaxed); }
 void mvr_probe_keep_device_hooks(bool on) { keepDeviceHooks.store(on, std::memory_order_release); }
 bool mvr_probe_keeps_device_hooks() { return keepDeviceHooks.load(std::memory_order_acquire); }
 void mvr_probe_adopt_existing(bool on) {

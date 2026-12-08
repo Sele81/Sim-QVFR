@@ -2840,4 +2840,84 @@ PositionRemap add_position_remap(const uint8_t* data, size_t size, const Positio
     return r;
 }
 
+uint32_t shader_facts(const uint8_t* data, size_t size) {
+    // The bits are mod_multi_view.hpp's kMultiViewFact* (this file doesn't include the SDK's headers).
+    enum : uint32_t {
+        kExamined = 1u << 0, kVertex = 1u << 1, kResinfo = 1u << 2, kResinfoMs = 1u << 3, kSampleInfo = 1u << 4,
+        kSamplePos = 1u << 5, kLoadMs = 1u << 6, kLoad = 1u << 7, kLoadOffset = 1u << 8, kSampleAny = 1u << 9,
+        kPosition = 1u << 10
+    };
+    constexpr uint32_t kOpLdMs = 46, kOpResinfo = 61, kOpGather4 = 109, kOpSamplePos = 110, kOpSampleInfo = 111,
+                       kOpGather4C = 126, kOpGather4Po = 127, kOpGather4PoC = 128;
+    constexpr uint32_t kDimTexture2DMS = 4, kDimTexture2DMSArray = 9;
+    if (!data || size < 32)
+        return 0;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return 0;
+    const Chunk* program = nullptr;
+    for (const Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8)
+        return 0;
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    const uint32_t stage = version >> 16;  // 0 pixel, 1 vertex
+    if (size_t{length} * 4 > program->data.size() || length < 2 || stage > 1)
+        return 0;
+    uint32_t facts = kExamined | (stage == 1 ? kVertex : 0);
+    std::vector<bool> multisampled(128, false);
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length)
+            return facts;  // what was found before the walk broke off
+        const uint32_t op = opcode_of(tokens[i]);
+        // An extended opcode token of sample controls (type 1) with a non-zero offset: an immediate texel offset.
+        bool offset = false;
+        for (size_t at = 1, more = tokens[i] >> 31; more && at < n; ++at) {
+            const uint32_t ext = tokens[i + at];
+            if ((ext & 0x3f) == 1 && ((ext >> 9) & 0xfff) != 0)
+                offset = true;
+            more = ext >> 31;
+        }
+        if (op == kOpDclResource) {
+            const uint32_t dim = (tokens[i] >> 11) & 0x1f;
+            Operand o;
+            if (n >= 3 && read_operand(tokens + i + 1, n - 1, o) && o.type == kResource && o.index0Immediate &&
+                o.index0 < 128 && (dim == kDimTexture2DMS || dim == kDimTexture2DMSArray))
+                multisampled[o.index0] = true;
+        } else if (op == kOpDclInputPsSiv) {
+            if (n >= 2 && tokens[i + n - 1] == kNamePosition)
+                facts |= kPosition;
+        } else if (op == kOpResinfo) {
+            facts |= kResinfo;
+            // resinfo dest, mip, t#: the resource is the last operand.
+            size_t at = operands_at(tokens + i, n);
+            Operand o;
+            for (int k = 0; at && k < 3 && at < n; ++k) {
+                const size_t len = read_operand(tokens + i + at, n - at, o);
+                if (!len)
+                    break;
+                if (k == 2 && o.type == kResource && o.index0Immediate && o.index0 < 128 && multisampled[o.index0])
+                    facts |= kResinfoMs;
+                at += len;
+            }
+        } else if (op == kOpSampleInfo) {
+            facts |= kSampleInfo;
+        } else if (op == kOpSamplePos) {
+            facts |= kSamplePos;
+        } else if (op == kOpLd || op == kOpLdMs) {
+            facts |= op == kOpLd ? kLoad : kLoadMs;
+            if (offset)
+                facts |= kLoadOffset;
+        } else if ((op >= kOpSample && op <= kOpSampleB) || op == kOpGather4 || op == kOpGather4C || op == kOpGather4Po ||
+                   op == kOpGather4PoC) {
+            facts |= kSampleAny;
+        }
+        i += n;
+    }
+    return facts;
+}
+
 }  // namespace simqvfr::dxbc

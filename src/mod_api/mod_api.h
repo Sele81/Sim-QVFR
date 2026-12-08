@@ -389,7 +389,13 @@ enum {
      * the service examines (on a device hooked at its creation, hooked late or adopted) carries the mark
      * mod_multi_view.hpp kMultiViewShaderSeen, so a mod can tell a shader the service saw made from one made before it
      * hooked or adopted the device (whose twins and marks it can't have). The service's own twins don't carry it. */
-    SQVFR_MVS_MARK_SEEN = 8
+    SQVFR_MVS_MARK_SEEN = 8,
+    /* Appended 2026-12-08 (an older core ignores it: nothing written). Off by default; a developer's diagnostic. On
+     * (before the game makes its shaders): every vertex and pixel shader whose creation the service examines has its
+     * bytecode written once to <captures_dir>\shaders\vs-<hash>.dxbc or ps-<hash>.dxbc (<hash> the 16 hex digits the
+     * service's log names shaders by, mod_multi_view.hpp MultiViewShaderIdentity::hash; at most 4096 files a process; a
+     * file already there is left as it is; a failed write is skipped). SQVFR_MVS_COUNT_SHADERS_DUMPED counts them. */
+    SQVFR_MVS_DUMP_SHADERS = 9
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -425,7 +431,9 @@ enum {
      * reached; each caller reaching the function past the texture's own vtable entry is said once in the core's log. */
     SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK = 22,  /* 0 not asked yet, 1 hooked, 2 refused (the core's log says why) */
     SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE = 23, /* GetDesc(1) calls on widened textures through their own vtable entry */
-    SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE = 24     /* those that reached d3d11's function another way (answered asked) */
+    SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE = 24,    /* those that reached d3d11's function another way (answered asked) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SHADERS_DUMPED = 25          /* bytecode files written (SQVFR_MVS_DUMP_SHADERS; the process's) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {

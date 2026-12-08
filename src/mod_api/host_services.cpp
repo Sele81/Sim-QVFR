@@ -370,6 +370,7 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_MS_DIMS_TWINS: simqvfr::mvs::mvr_probe_ms_dims_twins(on != 0); break;
         case SQVFR_MVS_ADOPT_EXISTING_DEVICE: simqvfr::mvs::mvr_probe_adopt_existing(on != 0); break;
         case SQVFR_MVS_MARK_SEEN: simqvfr::mvs::mvr_probe_mark_seen(on != 0); break;
+        case SQVFR_MVS_DUMP_SHADERS: simqvfr::mvs::mvr_probe_dump_shaders(on != 0); break;
         default: break;
     }
 }
@@ -420,6 +421,7 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK: return static_cast<uint64_t>(simqvfr::widen::getdesc_hook_state());
         case SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE: return simqvfr::widen::getdesc_through_vtable();
         case SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE: return simqvfr::widen::getdesc_past_vtable();
+        case SQVFR_MVS_COUNT_SHADERS_DUMPED: return mvs::mvr_probe_shaders_dumped();
         default: return 0;
     }
 }

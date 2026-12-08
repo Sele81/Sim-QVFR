@@ -212,6 +212,94 @@ int SIM_QVFR_TEST_MAIN() {
         check(!seen_mark(bEarlyVs.Get()) && !seen_mark(bEarlyPs.Get()),
               "game B's shaders made before its adoption carry no seen mark (the service never saw them made)");
     }
+    // Beside the seen mark, each shader's identity (sqvfr::kMultiViewShaderIdentity): the hash the log names it by and
+    // its bytecode's facts. And SQVFR_MVS_DUMP_SHADERS: off (the default), nothing written; on, each shader examined
+    // written once to the captures folder's shaders\, byte for byte. The shaders carry a stamp of this run (distinct
+    // files from any other test's).
+    {
+        const unsigned stamp = (GetTickCount() ^ (GetCurrentProcessId() << 12)) & 0xffffff;
+        char source[512];
+        const auto stamped = [&](const char* body, const char* profile, unsigned k) {
+            std::snprintf(source, sizeof(source), body, static_cast<double>(stamp * 4 + k));
+            return compile(source, profile);
+        };
+        const char* psBody = "Texture2DMS<float> t : register(t3);"
+                             "float4 main(float4 p : SV_Position) : SV_Target { uint w, h, s; t.GetDimensions(w, h, s);"
+                             " return t.Load(int2(p.xy), 0, int2(1, 0)) * w + %.1f; }";
+        const char* vsBody = "Texture2DMS<float> t : register(t0);"
+                             "float4 main(uint id : SV_VertexID) : SV_Position { uint w, h, s; t.GetDimensions(w, h, s);"
+                             " return float4(w * %.1f, h, id, 1); }";
+        const std::vector<uint8_t> psOff = stamped(psBody, "ps_5_0", 0), psOn = stamped(psBody, "ps_5_0", 1),
+                                   vsOn = stamped(vsBody, "vs_5_0", 2);
+        const auto identity_of = [](ID3D11DeviceChild* s, sqvfr::MultiViewShaderIdentity& id) {
+            UINT size = sizeof(id);
+            return s && SUCCEEDED(s->GetPrivateData(sqvfr::kMultiViewShaderIdentity, &size, &id)) &&
+                   size == sizeof(id) && id.size == sizeof(id);
+        };
+        const auto hash_of = [](const std::vector<uint8_t>& code) {
+            uint64_t h = 0;
+            if (code.size() >= 12)
+                std::memcpy(&h, code.data() + 4, 8);
+            return h;
+        };
+        const auto file_of = [](const char* stage, uint64_t hash) {
+            char name[17];
+            sqvfr::multi_view_shader_name(hash, name);
+            return simqvfr::captures_directory() + L"\\shaders\\" + std::wstring(stage, stage + 2) + L"-" +
+                   std::wstring(name, name + 16) + L".dxbc";
+        };
+        check(!psOff.empty() && !psOn.empty() && !vsOn.empty(), "stamped shaders compiled");
+        ComPtr<ID3D11PixelShader> off;
+        gameB->CreatePixelShader(psOff.data(), psOff.size(), nullptr, &off);
+        sqvfr::MultiViewShaderIdentity id;
+        const uint32_t psFacts = sqvfr::kMultiViewFactExamined | sqvfr::kMultiViewFactResinfo |
+                                 sqvfr::kMultiViewFactResinfoMs | sqvfr::kMultiViewFactLoadMs |
+                                 sqvfr::kMultiViewFactLoadOffset | sqvfr::kMultiViewFactPosition;
+        char what[256];
+        const bool offId = identity_of(off.Get(), id);
+        std::snprintf(what, sizeof(what), "a pixel shader's identity: its hash (the log's name), facts 0x%x (resinfo on a "
+                                          "Texture2DMS, ld2dms with an offset, SV_Position; not a vertex shader)",
+                      id.facts);
+        check(offId && id.hash == hash_of(psOff) && (id.facts & psFacts) == psFacts &&
+                  !(id.facts & (sqvfr::kMultiViewFactVertex | sqvfr::kMultiViewFactSample)),
+              what);
+        check(GetFileAttributesW(file_of("ps", id.hash).c_str()) == INVALID_FILE_ATTRIBUTES &&
+                  host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_DUMPED) == 0,
+              "SQVFR_MVS_DUMP_SHADERS off (the default): no bytecode written");
+        host.multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1);
+        ComPtr<ID3D11PixelShader> on;
+        gameB->CreatePixelShader(psOn.data(), psOn.size(), nullptr, &on);
+        ComPtr<ID3D11VertexShader> vs = make_vs(gameB.Get(), vsOn);
+        ComPtr<ID3D11PixelShader> again;
+        gameB->CreatePixelShader(psOn.data(), psOn.size(), nullptr, &again);  // the same bytecode: one file
+        host.multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 0);
+        sqvfr::MultiViewShaderIdentity vid;
+        std::snprintf(what, sizeof(what), "a vertex shader's identity: facts 0x%x (a vertex shader, resinfo on a "
+                                          "Texture2DMS)",
+                      identity_of(vs.Get(), vid) ? vid.facts : 0u);
+        check(identity_of(vs.Get(), vid) && vid.hash == hash_of(vsOn) &&
+                  (vid.facts & (sqvfr::kMultiViewFactVertex | sqvfr::kMultiViewFactResinfoMs)) ==
+                      (sqvfr::kMultiViewFactVertex | sqvfr::kMultiViewFactResinfoMs),
+              what);
+        const std::wstring psFile = file_of("ps", hash_of(psOn)), vsFile = file_of("vs", hash_of(vsOn));
+        const auto bytes_of = [](const std::wstring& path) {
+            std::vector<uint8_t> b;
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
+                uint8_t buffer[4096];
+                for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f)) > 0;)
+                    b.insert(b.end(), buffer, buffer + n);
+                std::fclose(f);
+            }
+            return b;
+        };
+        check(bytes_of(psFile) == psOn && bytes_of(vsFile) == vsOn &&
+                  host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_DUMPED) == 2,
+              "SQVFR_MVS_DUMP_SHADERS on: each shader examined written once (2 files, the same bytecode twice: one), "
+              "identical to its creation bytes, named vs-/ps-<the log's hash>.dxbc");
+        DeleteFileW(psFile.c_str());
+        DeleteFileW(vsFile.c_str());
+    }
 
     // A device hooked at its creation (made now): one service per call, through its copy (the function hooks pass on).
     ComPtr<ID3D11Device> hooked = warp();
