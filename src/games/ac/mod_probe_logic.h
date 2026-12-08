@@ -49,13 +49,25 @@ inline int draw_kind(int32_t entry) {
     }
 }
 
+// The whole formatted text, however long (a line past 1023 characters used to be cut there: 0.3.5's constants line).
 inline std::string printf_string(const char* format, ...) {
     char buffer[1024];
     va_list args;
     va_start(args, format);
+    va_list again;
+    va_copy(again, args);
     const int n = std::vsnprintf(buffer, sizeof(buffer), format, args);
     va_end(args);
-    return n < 0 ? std::string() : std::string(buffer);
+    std::string out;
+    if (n >= 0 && static_cast<size_t>(n) < sizeof(buffer)) {
+        out.assign(buffer, static_cast<size_t>(n));
+    } else if (n > 0) {
+        out.resize(static_cast<size_t>(n) + 1);
+        std::vsnprintf(out.data(), out.size(), format, again);
+        out.resize(static_cast<size_t>(n));
+    }
+    va_end(again);
+    return out;
 }
 
 // ---- Targets and passes ----

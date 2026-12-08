@@ -32,6 +32,18 @@
 // STRETCHED copy of the eye's part (mod_asked_copy.h: the eye's part over the whole real width, per sample, nearest), so
 // "TEXCOORD * real width" lands on the right eye texel; the asked width: nothing needed; neither: nothing done.
 //
+// The stretch by measurement (0.3.6, ac_stretch_measure, the default): the headset showed the mid-scene copy squeezed
+// with neither width in its pixel shader's constants and GetDesc not the leak (the mechanism unknown: its vertex shader?
+// a size encoded otherwise?). So the trigger is the squeeze itself, measured on each candidate pass's output
+// (mod_w0_logic.h "Stretch candidates": a plain full-screen draw in an eye's scene part or post into an eye-size
+// single-sampled target whose seen, unmarked pixel shader reads a widened multisampled texture; keyed by its pixel and
+// vertex shaders, its target's format and its widened sources): 1:1 -> left alone; squeezed -> its draws read the
+// stretched copy of each widened source, measured again: 1:1 -> verified, else the stretch off again (CHECK). One line per
+// candidate (its shaders' hashes and the service's facts about their bytecode, what it reads) and per judgement; the
+// constants of both stages (one line per buffer: floats and int32s, size-like values flagged) and both stages' shader
+// resources dumped at its first measured draw and on the check frames. ac_dump_shaders (ini only) has the core write
+// every shader's bytecode to the captures folder's shaders\ for offline study.
+//
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
 // thread-safe entries.
@@ -110,6 +122,9 @@ public:
 private:
     struct PsInfo {
         bool seen = false;         // the service saw it made (kMultiViewShaderSeen)
+        bool identified = false;   // carries kMultiViewShaderIdentity (its hash and facts below)
+        uint64_t hash = 0;
+        uint32_t facts = 0;
         bool marked = false;       // asks a multisampled texture its size (kMultiViewMsDimsRegisters)
         uint32_t registers[4] = {};
         ID3D11PixelShader* twin = nullptr;  // its MS-dims twin (a reference held while cached)
@@ -118,10 +133,46 @@ private:
     struct VsInfo {
         bool twin = false;  // the backend's vertex twin
         bool seen = false;  // the service saw it made (kMultiViewShaderSeen)
+        bool identified = false;
+        uint64_t hash = 0;
+        uint32_t facts = 0;
     };
     struct Widened {
         bool known = false, widened = false;
         uint32_t askedW = 0, askedH = 0, w = 0, h = 0, format = 0, samples = 0;
+    };
+    // A stretch candidate's widened multisampled source: its slot, its texture (compared only), sizes and view.
+    struct StretchSource {
+        uint32_t slot = 0;
+        const void* resource = nullptr;
+        Widened w;
+        uint32_t viewFormat = 0;
+        bool scalar = false;  // read for one value a texel (a depth, one channel): judged by sample 0 and the average
+    };
+    struct Candidate {
+        uint32_t id = 0;
+        const void* ps = nullptr;  // compared only
+        const void* vs = nullptr;
+        uint32_t targetFormat = 0;
+        StretchSource sources[4];
+        uint32_t nSources = 0;
+        StretchState state = StretchState::Undecided;
+        uint32_t tries = 0;        // measures in this state
+        uint64_t nextFrame = 0;    // the frame (current_) it may be measured again from
+        bool inFlight = false;     // a measure read back is pending
+        bool dumped = false;       // its constants and resources dumped (at its first measured draw)
+        uint64_t draws = 0, stretchedDraws = 0;
+        std::string what;          // its pass, target and sources, for its lines
+    };
+    struct MeasureRead {
+        ID3D11Texture2D* staging[2] = {};
+        uint32_t w = 0, h = 0;
+        uint64_t frame = 0;
+        uint32_t candidate = 0;  // its id
+        uint32_t session = 0;
+        bool sample0 = false;
+        StretchState during = StretchState::Undecided;
+        unsigned long long sceneFrame = 0;
     };
     struct CameraRead {
         ID3D11Buffer* staging = nullptr;
@@ -172,10 +223,23 @@ private:
     // ac_depth_copy_fix: such a draw whose seen, unmarked pixel shader reads a widened multisampled texture: its
     // constants read once; fed the real width: the stretched copy bound for the draw (put back in on_draw_after).
     void depth_copy_fix(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    // ac_stretch_measure (mod_w0_stretch.cpp): a stretch candidate's draw: found or made, measured after it when due
+    // (measure_after), its sources' stretched copies bound while it is Stretched or Verified (put back in on_draw_after).
+    bool candidate_shape(int32_t entry, uint32_t count, uint32_t instances) const;
+    void stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    void measure_after(ID3D11DeviceContext* context);
+    bool make_measure_tools();
+    void read_measures(ID3D11DeviceContext* context);
+    void release_measures();
+    Candidate* candidate_by_id(uint32_t id);
+    std::string shader_names(const PsInfo* ps, const VsInfo* vs) const;
     // The bound pixel shader's marks, the viewport and scissor, and each bound PS constant buffer's first 64 bytes (a GPU
     // copy, read back by read_dumps frames later), under `label`. `ps` the game's pixel shader (the fix's verdict is
     // kept for it when `forFix`).
-    void cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix);
+    // 0.3.6: the vertex stage's too (`vs`, or the bound one when null), one line per buffer (floats and int32s, size-like
+    // values flagged: mod_w0_logic.h flag_values), and both stages' shader resources listed at once.
+    void cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix,
+                 ID3D11VertexShader* vs = nullptr);
     void read_dumps(ID3D11DeviceContext* context);
     // The mid-scene check's grid (A, A squeezed, B at each point), right after the checked draw; read by read_grids.
     void grid_read(ID3D11DeviceContext* context);
@@ -303,20 +367,38 @@ private:
     std::vector<CameraRead> cameraReads_;
     // The constant buffer dumps in flight: per bound slot a staging copy of the whole buffer and the range bound.
     struct CbDump {
-        ID3D11Buffer* staging[14] = {};
-        uint32_t bytes[14] = {}, first[14] = {}, count[14] = {};
+        ID3D11Buffer* staging[2][14] = {};  // [0] the pixel stage's, [1] the vertex stage's
+        uint32_t bytes[2][14] = {}, first[2][14] = {}, count[2][14] = {};
         uint64_t frame = 0;
         const void* ps = nullptr;  // compared only
         bool forFix = false;
-        uint32_t realW = 0, askedW = 0;
-        std::string head;
+        uint32_t realW = 0, askedW = 0, realH = 0, askedH = 0;
+        unsigned long long sceneFrame = 0;  // the scene frame dumped (the lines come frames later)
+        std::string head, label;
     };
     std::vector<CbDump> dumps_;
     // What each seen, unmarked pixel shader of the mid-scene copy's shape is fed (by address; cleared each session).
     std::unordered_map<const void*, SizeHint> sizeHint_;
     std::vector<const void*> fixSaid_;
     bool stretchDraw_ = false;  // the draw in flight reads W0's stretched copy (ac_depth_copy_fix)
+    bool stretchMeasured_ = false;  // ... because its squeeze was measured (ac_stretch_measure)
     uint64_t stretchDraws_ = 0, stretchCopies_ = 0;
+    // Stretch candidates (ac_stretch_measure; the session's), the measure in flight, the reads pending, the tools.
+    std::vector<Candidate> candidates_;
+    uint32_t nextCandidate_ = 1;
+    bool candidatesFullSaid_ = false;
+    int measureCandidate_ = -1;                       // index of the draw in flight's candidate to measure after it
+    ID3D11ShaderResourceView* measureSrv_ = nullptr;  // its primary source as the game bound it (a reference)
+    bool measureSample0_ = false;
+    uint64_t measureFrameCounted_ = UINT64_MAX;
+    uint32_t measuresThisFrame_ = 0;
+    std::vector<MeasureRead> measures_;
+    bool measureTried_ = false;
+    ID3D11PixelShader* measurePs_ = nullptr;
+    ID3D11Buffer* measureCb_ = nullptr;
+    ID3D11Texture2D* measureTex_[2] = {};
+    ID3D11RenderTargetView* measureRtv_[2] = {};
+    uint32_t measureW_ = 0, measureH_ = 0;
     // The grids in flight (the mid-scene check's and the ac_save frames').
     struct GridRead {
         ID3D11Texture2D* staging = nullptr;
@@ -353,6 +435,10 @@ private:
         double gameCopyMs = 0;  // the copy observer's own time (the replacements' issue included)
         double copyIssueMs = 0;  // the copies' CPU time (record, execute), inside checkMs
         double checkMs = 0;  // the draw observer's own time (the PS look-up, the swap, the copies)
+        // Stretch candidates: draws reading a stretched copy, the copies made and reused, their CPU time to issue, the
+        // measures issued (ac_stretch_measure).
+        uint64_t stretchDraws = 0, stretchCopies = 0, stretchReused = 0, measures = 0;
+        double stretchIssueMs = 0;
         std::string lastOtherViewport, dimsPasses;
     } counts_, sinceSummary_;
     bool cameraRead_ = false;

@@ -198,8 +198,14 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     copyNotSaid_ = 0;
     sizeHint_.clear();
     fixSaid_.clear();
-    stretchDraw_ = false;
+    stretchDraw_ = stretchMeasured_ = false;
     stretchDraws_ = stretchCopies_ = 0;
+    candidates_.clear();  // each session learns its candidates again
+    nextCandidate_ = 1;
+    candidatesFullSaid_ = false;
+    measureCandidate_ = -1;
+    measuresThisFrame_ = 0;
+    measureFrameCounted_ = UINT64_MAX;
     midWaiting_ = false;
     counts_ = sinceSummary_ = Counts();
     verdictSaid_ = false;
@@ -245,9 +251,11 @@ void W0::detach() {
         release(r.staging);
     cameraReads_.clear();
     for (CbDump& d : dumps_)
-        for (ID3D11Buffer*& b : d.staging)
-            release(b);
+        for (auto& stage : d.staging)
+            for (ID3D11Buffer*& b : stage)
+                release(b);
     dumps_.clear();
+    release_measures();
     for (GridRead& g : grids_)
         release(g.staging);
     grids_.clear();
@@ -373,6 +381,8 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         read_dumps(context);
     if (!grids_.empty())
         read_grids(context);
+    if (!measures_.empty())
+        read_measures(context);
     if (frame && frame % kSummaryEvery == 0)
         summary();
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
@@ -462,6 +472,14 @@ W0Tally W0::tally() const {
     t.postCheck = postResult_;
     t.midCheck = midResult_;
     t.negativeCheck = negResult_;
+    for (const Candidate& c : candidates_) {
+        switch (c.state) {
+            case StretchState::Fine: ++t.stretchFine; break;
+            case StretchState::Verified: ++t.stretchVerified; break;
+            case StretchState::Reverted: ++t.stretchReverted; break;
+            default: ++t.stretchUndecided; break;
+        }
+    }
     return t;
 }
 
@@ -613,6 +631,33 @@ void W0::summary() {
                       past ? " (the core's \"reached d3d11's function past\" lines name the callers)"
                            : " (none: GetDesc is not how the real size leaks)",
                       settings_.depthCopyFix ? 1 : 0, u(stretchDraws_), u(stretchCopies_), real, asked, neither, unread));
+    if (settings_.depthCopyFix && settings_.stretchMeasure) {
+        unsigned fine = 0, stretched = 0, verifying = 0, undecided = 0, reverted = 0;
+        for (const Candidate& c : candidates_)
+            (c.state == StretchState::Fine       ? fine
+             : c.state == StretchState::Verified ? stretched
+             : c.state == StretchState::Stretched ? verifying
+             : c.state == StretchState::Reverted ? reverted
+                                                 : undecided) += 1;
+        const double perFrame = s.sceneFrames ? 1.0 / static_cast<double>(s.sceneFrames) : 0.0;
+        log(printf_string("summary frame %llu: stretch candidates (ac_stretch_measure 1, session %u): %zu: %u judged fine, %u "
+                          "stretched and verified, %u stretched and verifying, %u undecided, %u reverted; stretched "
+                          "draws %.2f a frame, stretched copies %.2f made / %.2f reused a frame, their CPU time %.3f ms a "
+                          "frame, the copies' GPU time %s; measures %llu since the last summary",
+                          u(current_), sessions_, candidates_.size(), fine, stretched, verifying, undecided, reverted,
+                          s.stretchDraws * perFrame, s.stretchCopies * perFrame, s.stretchReused * perFrame,
+                          frames ? s.stretchIssueMs / frames : 0.0,
+                          copies_.gpu_timings()
+                              ? printf_string("%s depth, %s colour a copy (the last sampled, unseen readers' asked-size "
+                                              "copies included)",
+                                              copies_.last_gpu_ms(true) >= 0
+                                                  ? printf_string("%.3f ms", copies_.last_gpu_ms(true)).c_str() : "-",
+                                              copies_.last_gpu_ms(false) >= 0
+                                                  ? printf_string("%.3f ms", copies_.last_gpu_ms(false)).c_str() : "-")
+                                    .c_str()
+                              : "not sampled yet",
+                          u(s.measures)));
+    }
     sinceSummary_ = Counts();
     summaryTime_ = now;
     summaryFrame_ = current_ == UINT64_MAX ? 0 : current_;
@@ -813,11 +858,16 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         release(vs);
         release(ps);
     }
-    stretchDraw_ = false;
+    stretchDraw_ = stretchMeasured_ = false;
+    measureCandidate_ = -1;
     if (sceneWide_.widened || depthWide_.widened)
         dims_check(context);
-    if (settings_.depthCopyFix && (sceneWide_.widened || depthWide_.widened) && !swapped_ && unseenSwaps_.empty())
-        depth_copy_fix(context, entry, drawCount, instances);
+    if (settings_.depthCopyFix && (sceneWide_.widened || depthWide_.widened) && !swapped_ && unseenSwaps_.empty()) {
+        if (settings_.stretchMeasure)
+            stretch_candidates(context, entry, drawCount, instances);
+        else
+            depth_copy_fix(context, entry, drawCount, instances);
+    }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
     const double ms = ms_since(start);
@@ -827,7 +877,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
 
 void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    if (check_ == Check::None && !swapped_ && unseenSwaps_.empty())
+    if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
     if (check_ != Check::None)
         self_check(context);  // the pass's output as the draw left it
@@ -835,6 +885,8 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
         grid_read(context);
     if (check_ == Check::Mid && midSave_)
         save_mid(context);
+    if (measureCandidate_ >= 0)
+        measure_after(context);  // the stretch candidate's output as the draw left it
     if (swapped_)
         restore(context);
     if (!unseenSwaps_.empty())
@@ -858,6 +910,13 @@ const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
         UINT ts = sizeof(info.twin);
         if (FAILED(ps->GetPrivateData(sqvfr::kMultiViewMsDimsTwin, &ts, &info.twin)))
             info.twin = nullptr;
+    }
+    sqvfr::MultiViewShaderIdentity id;
+    UINT idSize = sizeof(id);
+    if (SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewShaderIdentity, &idSize, &id)) && idSize >= 16) {
+        info.identified = true;
+        info.hash = id.hash;
+        info.facts = id.facts;
     }
     IUnknown* position = nullptr;
     UINT ps2 = sizeof(position);
@@ -892,6 +951,13 @@ const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
     VsInfo info;
     info.twin = twin;
     info.seen = SUCCEEDED(vs->GetPrivateData(sqvfr::kMultiViewShaderSeen, &seenSize, &seen)) && seen == 1;
+    sqvfr::MultiViewShaderIdentity id;
+    UINT idSize = sizeof(id);
+    if (SUCCEEDED(vs->GetPrivateData(sqvfr::kMultiViewShaderIdentity, &idSize, &id)) && idSize >= 16) {
+        info.identified = true;
+        info.hash = id.hash;
+        info.facts = id.facts;
+    }
     if (vsInfo_.size() >= kCacheMax)
         vsInfo_.clear();
     return vsInfo_[vs] = info;
@@ -1683,6 +1749,8 @@ void W0::self_check(ID3D11DeviceContext* context) {
     }
     const char* how = !mid                     ? "drawn by its MS-dims twin"
                       : swapped_               ? "drawn by its MS-dims twin"
+                      : stretchDraw_ && stretchMeasured_ ? "measured squeezed, reading W0's stretched copy "
+                                                           "(ac_depth_copy_fix, ac_stretch_measure)"
                       : stretchDraw_           ? "its shader fed the real width, reading W0's stretched copy "
                                                  "(ac_depth_copy_fix)"
                       : !unseenSwaps_.empty()  ? "its shader never seen made, reading W0's asked-size copy"
@@ -1888,56 +1956,74 @@ void W0::depth_copy_fix(ID3D11DeviceContext* context, int32_t entry, uint32_t co
     stretchDraws_ += stretchDraw_ ? 1 : 0;
     if (std::find(fixSaid_.begin(), fixSaid_.end(), ps) == fixSaid_.end() && fixSaid_.size() < kSaidMax) {
         fixSaid_.push_back(ps);
-        log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1): pixel shader %p in %s: path STRETCH active "
+        log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1, ac_stretch_measure 0): pixel shader %p in %s: "
+                          "path STRETCH active "
                           "(its constants hold the real width): %s",
                           static_cast<const void*>(ps), pass_kind().c_str(), said.c_str()));
     }
     done();
 }
 
-void W0::cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix) {
+void W0::cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std::string& label, bool forFix,
+                 ID3D11VertexShader* vsGiven) {
     if (dumps_.size() >= 16)
         return;
     CbDump d;
     d.ps = ps;
     d.forFix = forFix;
     d.frame = current_;
+    d.label = label;
+    d.sceneFrame = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
     const Widened& wide = depthWide_.widened ? depthWide_ : sceneWide_;
     d.realW = wide.w;
     d.askedW = wide.askedW;
-    ID3D11Buffer* cbs[14] = {};
-    UINT first[14] = {}, num[14] = {};
-    ID3D11DeviceContext1* c1 = nullptr;
-    if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) && c1)
-        c1->PSGetConstantBuffers1(0, 14, cbs, first, num);
+    d.realH = wide.h;
+    d.askedH = wide.askedH;
+    ID3D11VertexShader* vs = vsGiven;
+    if (vs)
+        vs->AddRef();
     else
-        context->PSGetConstantBuffers(0, 14, cbs);
-    release(c1);
+        context->VSGetShader(&vs, nullptr, nullptr);
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (FAILED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))))
+        c1 = nullptr;
     uint32_t slots = 0;
-    for (uint32_t i = 0; i < 14; ++i) {
-        if (!cbs[i])
-            continue;
-        D3D11_BUFFER_DESC bd = {};
-        cbs[i]->GetDesc(&bd);
-        D3D11_BUFFER_DESC sd = {};
-        sd.ByteWidth = bd.ByteWidth;
-        sd.Usage = D3D11_USAGE_STAGING;
-        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (bd.ByteWidth && SUCCEEDED(device_->CreateBuffer(&sd, nullptr, &d.staging[i])) && d.staging[i]) {
-            context->CopyResource(d.staging[i], cbs[i]);  // the whole buffer (read back frames later, never mapped here)
-            d.bytes[i] = bd.ByteWidth;
-            d.first[i] = first[i] * 16;
-            d.count[i] = num[i] * 16;
-            ++slots;
+    for (int stage = 0; stage < 2; ++stage) {
+        ID3D11Buffer* cbs[14] = {};
+        UINT first[14] = {}, num[14] = {};
+        if (c1)
+            stage == 0 ? c1->PSGetConstantBuffers1(0, 14, cbs, first, num) : c1->VSGetConstantBuffers1(0, 14, cbs, first, num);
+        else
+            stage == 0 ? context->PSGetConstantBuffers(0, 14, cbs) : context->VSGetConstantBuffers(0, 14, cbs);
+        for (uint32_t i = 0; i < 14; ++i) {
+            if (!cbs[i])
+                continue;
+            D3D11_BUFFER_DESC bd = {};
+            cbs[i]->GetDesc(&bd);
+            D3D11_BUFFER_DESC sd = {};
+            sd.ByteWidth = bd.ByteWidth;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (bd.ByteWidth && SUCCEEDED(device_->CreateBuffer(&sd, nullptr, &d.staging[stage][i])) && d.staging[stage][i]) {
+                context->CopyResource(d.staging[stage][i], cbs[i]);  // the whole buffer (read back frames later)
+                d.bytes[stage][i] = bd.ByteWidth;
+                d.first[stage][i] = first[i] * 16;
+                d.count[stage][i] = num[i] * 16;
+                ++slots;
+            }
+            release(cbs[i]);
         }
-        release(cbs[i]);
     }
+    release(c1);
     std::string marks = "none bound";
     if (ps) {
         const PsInfo& info = ps_info(ps);
         marks = printf_string("%p (seen %s, MS-dims mark %s)", static_cast<const void*>(ps), info.seen ? "yes" : "NO",
                               info.marked ? "yes" : "no");
     }
+    PsInfo psCopy = ps ? ps_info(ps) : PsInfo();
+    VsInfo vsCopy = vs ? vs_info(vs) : VsInfo();
+    const std::string names = shader_names(ps ? &psCopy : nullptr, vs ? &vsCopy : nullptr);
     D3D11_VIEWPORT vp[2] = {};
     UINT nvp = 2;
     context->RSGetViewports(&nvp, vp);
@@ -1953,14 +2039,53 @@ void W0::cb_dump(ID3D11DeviceContext* context, ID3D11PixelShader* ps, const std:
     const std::string scissor = !rd.ScissorEnable ? std::string("off")
                                 : nsc ? printf_string("%ld,%ld..%ld,%ld", sc[0].left, sc[0].top, sc[0].right, sc[0].bottom)
                                       : std::string("on, none set");
-    d.head = printf_string("%s (scene frame %llu, %s): pixel shader %s, viewport %s, scissor %s", label.c_str(),
+    d.head = printf_string("%s (scene frame %llu, %s): pixel shader %s, %s, viewport %s, scissor %s", label.c_str(),
                            static_cast<unsigned long long>(sceneFramesTotal_ + 1), pass_kind().c_str(), marks.c_str(),
+                           names.c_str(),
                            nvp ? printf_string("%g,%g %gx%g", vp[0].TopLeftX, vp[0].TopLeftY, vp[0].Width, vp[0].Height)
                                          .c_str()
                                : "none",
                            scissor.c_str());
+    // Both stages' shader resources, now (one line a stage; eight a line at most).
+    for (int stage = 0; stage < 2; ++stage) {
+        constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+        ID3D11ShaderResourceView* srvs[kSlots] = {};
+        stage == 0 ? context->PSGetShaderResources(0, kSlots, srvs) : context->VSGetShaderResources(0, kSlots, srvs);
+        std::string list;
+        uint32_t inLine = 0, lines = 0;
+        for (uint32_t slot = 0; slot < kSlots; ++slot) {
+            ID3D11ShaderResourceView* srv = srvs[slot];
+            if (!srv)
+                continue;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            srv->GetDesc(&sd);
+            ID3D11Resource* res = nullptr;
+            srv->GetResource(&res);
+            const CopySide side = side_of(res);
+            release(res);
+            const bool ms = sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
+                            sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            list += printf_string("%st%u %s%s view of %s%s", list.empty() ? "" : ", ", slot, format_name(sd.Format).c_str(),
+                                  ms ? " MS" : "", side_text(side).c_str(),
+                                  side.widened ? printf_string(" asked %ux%u", side.askedW, side.askedH).c_str() : "");
+            if (++inLine == 8) {
+                log(printf_string("cb dump %s (scene frame %llu): %s shader resources%s: %s", label.c_str(),
+                                  static_cast<unsigned long long>(sceneFramesTotal_ + 1), stage ? "VS" : "PS",
+                                  lines ? " (more)" : "", list.c_str()));
+                list.clear();
+                inLine = 0;
+                ++lines;
+            }
+            release(srvs[slot]);
+        }
+        if (!list.empty() || !lines)
+            log(printf_string("cb dump %s (scene frame %llu): %s shader resources%s: %s", label.c_str(),
+                              static_cast<unsigned long long>(sceneFramesTotal_ + 1), stage ? "VS" : "PS",
+                              lines ? " (more)" : "", list.empty() ? "none bound" : list.c_str()));
+    }
+    release(vs);
     if (!slots) {
-        log(d.head + ": no pixel-shader constant buffer bound");
+        log(d.head + ": no constant buffer bound in either stage");
         if (forFix)
             sizeHint_[ps] = SizeHint::None;
         return;
@@ -1976,73 +2101,93 @@ void W0::read_dumps(ID3D11DeviceContext* context) {
             continue;
         }
         // Every slot's copy done (the GPU runs them in order: the last one done, all are), else later.
-        D3D11_MAPPED_SUBRESOURCE m[14] = {};
+        D3D11_MAPPED_SUBRESOURCE m[2][14] = {};
         bool waiting = false, failed = false;
-        int mapped = -1;
-        for (int i = 0; i < 14 && !waiting; ++i) {
-            if (!d.staging[i])
-                continue;
-            const HRESULT hr = context->Map(d.staging[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[i]);
-            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-                waiting = true;
-            } else if (FAILED(hr) || !m[i].pData) {
-                failed = true;
-                m[i].pData = nullptr;
+        for (int stage = 0; stage < 2 && !waiting; ++stage)
+            for (int i = 0; i < 14 && !waiting; ++i) {
+                if (!d.staging[stage][i])
+                    continue;
+                const HRESULT hr =
+                    context->Map(d.staging[stage][i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[stage][i]);
+                if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    waiting = true;
+                    m[stage][i].pData = nullptr;
+                } else if (FAILED(hr) || !m[stage][i].pData) {
+                    failed = true;
+                    m[stage][i].pData = nullptr;
+                }
             }
-            if (!waiting)
-                mapped = i;
-        }
         if (waiting) {
-            for (int i = 0; i <= mapped; ++i)
-                if (d.staging[i] && m[i].pData)
-                    context->Unmap(d.staging[i], 0);
+            for (int stage = 0; stage < 2; ++stage)
+                for (int i = 0; i < 14; ++i)
+                    if (d.staging[stage][i] && m[stage][i].pData) {
+                        context->Unmap(d.staging[stage][i], 0);
+                        m[stage][i].pData = nullptr;
+                    }
             if (current_ < d.frame + kReadGiveUp) {
                 ++it;
                 continue;
             }
             failed = true;
         }
-        std::string slots, flags;
+        const SizeSet sizes = {d.realW, d.askedW, d.realH, d.askedH};
         SizeHint hint = SizeHint::None;
-        for (int i = 0; i < 14; ++i) {
-            if (!d.staging[i])
-                continue;
-            if (!waiting && m[i].pData) {
-                const uint32_t from = d.first[i] < d.bytes[i] ? d.first[i] : 0;
-                const uint32_t range = d.count[i] ? std::min(d.count[i], d.bytes[i] - from) : d.bytes[i] - from;
-                const uint32_t n = std::min<uint32_t>(16, range / 4);
-                float f[16] = {};
-                std::memcpy(f, static_cast<const uint8_t*>(m[i].pData) + from, n * 4);
-                context->Unmap(d.staging[i], 0);
-                std::string values;
-                for (uint32_t k = 0; k < n; ++k)
-                    values += printf_string("%s%g", k ? " " : "", f[k]);
-                slots += printf_string("%sPS cb slot %d (%u bytes%s): %s", slots.empty() ? "" : "; ", i, d.bytes[i],
-                                       from || range != d.bytes[i]
-                                           ? printf_string(", bound +%u..+%u", from, from + range).c_str()
-                                           : "",
-                                       values.c_str());
-                std::string text;
-                const SizeHint h = flag_sizes(f, n, from, d.realW, d.askedW, text);
-                if (!text.empty())
-                    flags += printf_string("%sslot %d: %s", flags.empty() ? "" : "; ", i, text.c_str());
-                if (h == SizeHint::Real || (h == SizeHint::Asked && hint != SizeHint::Real))
-                    hint = h;
+        bool anyRead = false, anyFlag = false;
+        log(printf_string("%s (real %ux%u, asked %ux%u): its constant buffers follow, one line each (the first 64 bytes "
+                          "bound, as floats then int32s; size-like values flagged)",
+                          d.head.c_str(), d.realW, d.realH, d.askedW, d.askedH));
+        for (int stage = 0; stage < 2; ++stage)
+            for (int i = 0; i < 14; ++i) {
+                if (!d.staging[stage][i])
+                    continue;
+                if (!waiting && m[stage][i].pData) {
+                    anyRead = true;
+                    const uint32_t bytes = d.bytes[stage][i];
+                    const uint32_t from = d.first[stage][i] < bytes ? d.first[stage][i] : 0;
+                    const uint32_t range = d.count[stage][i] ? std::min(d.count[stage][i], bytes - from) : bytes - from;
+                    const uint32_t n = std::min<uint32_t>(16, range / 4);
+                    uint32_t w[16] = {};
+                    std::memcpy(w, static_cast<const uint8_t*>(m[stage][i].pData) + from, n * 4);
+                    context->Unmap(d.staging[stage][i], 0);
+                    float f[16] = {};
+                    std::memcpy(f, w, sizeof(f));
+                    std::string floats, ints;
+                    for (uint32_t k = 0; k < n; ++k) {
+                        floats += printf_string("%s%g", k ? " " : "", f[k]);
+                        ints += printf_string("%s%d", k ? " " : "", static_cast<int32_t>(w[k]));
+                    }
+                    std::string flags = flag_values(w, n, from, sizes);
+                    if (flags.size() > 600)
+                        flags = flags.substr(0, 600) + " ...";
+                    anyFlag = anyFlag || !flags.empty();
+                    log(printf_string("cb dump %s (scene frame %llu): %s cb slot %d (%u bytes%s): f %s | i %s; %s",
+                                      d.label.c_str(), d.sceneFrame, stage ? "VS" : "PS", i, bytes,
+                                      from || range != bytes ? printf_string(", bound +%u..+%u", from, from + range).c_str()
+                                                             : "",
+                                      floats.c_str(), ints.c_str(),
+                                      flags.empty() ? "no size-like value" : ("flags: " + flags).c_str()));
+                    if (stage == 0) {  // 0.3.5's trigger (ac_stretch_measure 0): the pixel stage's widths as floats
+                        std::string text;
+                        const SizeHint h = flag_sizes(f, n, from, d.realW, d.askedW, text);
+                        if (h == SizeHint::Real || (h == SizeHint::Asked && hint != SizeHint::Real))
+                            hint = h;
+                    }
+                }
+                release(d.staging[stage][i]);
             }
-            release(d.staging[i]);
-        }
-        if (failed && slots.empty()) {
+        if (failed && !anyRead) {
             log(d.head + ": its constant buffers couldn't be read back");
             if (d.forFix)
                 sizeHint_[d.ps] = SizeHint::None;
         } else {
-            log(printf_string("%s: %s; %s (real width %u, asked %u)", d.head.c_str(), slots.c_str(),
-                              flags.empty() ? "no width-like value in the first 64 bytes of any" : flags.c_str(), d.realW,
-                              d.askedW));
+            if (!anyFlag)
+                log(printf_string("cb dump %s: no size-like value in the first 64 bytes of any bound buffer of either "
+                                  "stage (real width %u, asked %u)",
+                                  d.label.c_str(), d.realW, d.askedW));
             if (d.forFix) {
                 sizeHint_[d.ps] = hint;
-                log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1): pixel shader %p's constants hold %s: "
-                                  "path %s",
+                log(printf_string("mid-scene depth copy fix (ac_depth_copy_fix 1, ac_stretch_measure 0): pixel shader "
+                                  "%p's constants hold %s: path %s",
                                   d.ps, size_hint_name(hint),
                                   hint == SizeHint::Real    ? "STRETCH (its draws read W0's stretched copy of the eye's part)"
                                   : hint == SizeHint::Asked ? "none needed (it reads the eye's part as it is)"

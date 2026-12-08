@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -33,14 +34,24 @@ struct W0Settings {
                                   // (which D3D11 drops) done by W0 on the eye's part; 0: observed and logged only
     bool depthCopyFix = true;     // ac_depth_copy_fix: the mid-scene depth copy whose shader is fed the REAL width by
                                   // the game (its constants, read back) reads a stretched copy of the eye's part
-                                  // (mod_asked_copy.h); 0: observed and logged only
+                                  // (mod_asked_copy.h); 0: observed and logged only. The master switch of the stretch
+    bool stretchMeasure = true;   // ac_stretch_measure (0.3.6): the stretch turned on by a MEASURED squeeze of each
+                                  // candidate pass's output (stretch candidates, below); 0: 0.3.5's trigger (the real
+                                  // width found in the pixel shader's constants), for comparison
+    bool dumpShaders = false;     // ac_dump_shaders (ini only, a developer's): the core writes every shader it sees made
+                                  // to the captures folder's shaders\ (SQVFR_MVS_DUMP_SHADERS), for offline study
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
 inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1,
-                              int anyBind = -1, int copyFix = -1, int depthCopyFix = -1) {
+                              int anyBind = -1, int copyFix = -1, int depthCopyFix = -1, int stretchMeasure = -1,
+                              int dumpShaders = -1) {
     W0Settings s;
+    if (stretchMeasure >= 0)
+        s.stretchMeasure = stretchMeasure != 0;
+    if (dumpShaders >= 0)
+        s.dumpShaders = dumpShaders != 0;
     if (depthCopyFix >= 0)
         s.depthCopyFix = depthCopyFix != 0;
     if (anyBind >= 0)
@@ -293,6 +304,308 @@ inline int mid_outcome(int compare, GridKind grid) {
     return compare;
 }
 
+// ---- The constants dump (0.3.6): size-like values among a constant buffer's words ----
+
+// The sizes a pass's constants are looked through for: the widened texture's real and asked width and height.
+struct SizeSet {
+    uint32_t realW = 0, askedW = 0, realH = 0, askedH = 0;
+};
+
+// Each 32-bit word of `words` (`n`, the first at byte `base` of the buffer) read as a float and as an int32, flagged when
+// it equals (within 0.5) the real or asked width, their halves, or the height(s) and their halves; as a float also when
+// it is the reciprocal of one of those (within 1e-6) or the ratio real / asked or asked / real (within 1e-5). One entry
+// per hit, "; "-joined: "+16 float 4435 = the REAL width", "+24 int 2084 = the height".
+inline std::string flag_values(const uint32_t* words, size_t n, uint32_t base, const SizeSet& s) {
+    struct Target {
+        double value;
+        const char* name;
+    };
+    Target whole[8];
+    size_t nw = 0;
+    const auto add = [&](double v, const char* name) {
+        if (v > 0 && nw < 8)
+            whole[nw++] = {v, name};
+    };
+    add(s.realW, "the REAL width");
+    if (s.askedW != s.realW)
+        add(s.askedW, "the asked width");
+    add(s.realW / 2.0, s.askedW != s.realW ? "half the REAL width" : "half the width");
+    if (s.askedW != s.realW)
+        add(s.askedW / 2.0, "half the asked width");
+    add(s.realH, s.askedH != s.realH ? "the REAL height" : "the height");
+    if (s.askedH != s.realH)
+        add(s.askedH, "the asked height");
+    add(s.realH / 2.0, s.askedH != s.realH ? "half the REAL height" : "half the height");
+    if (s.askedH != s.realH)
+        add(s.askedH / 2.0, "half the asked height");
+    Target ratios[4];
+    size_t nr = 0;
+    if (s.realW && s.askedW && s.realW != s.askedW) {
+        ratios[nr++] = {static_cast<double>(s.realW) / s.askedW, "real / asked width"};
+        ratios[nr++] = {static_cast<double>(s.askedW) / s.realW, "asked / real width"};
+    }
+    if (s.realH && s.askedH && s.realH != s.askedH) {
+        ratios[nr++] = {static_cast<double>(s.realH) / s.askedH, "real / asked height"};
+        ratios[nr++] = {static_cast<double>(s.askedH) / s.realH, "asked / real height"};
+    }
+    std::string text;
+    const auto hit = [&](uint32_t at, const char* as, const std::string& v, const char* what) {
+        text += printf_string("%s+%u %s %s = %s", text.empty() ? "" : "; ", at, as, v.c_str(), what);
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t at = base + static_cast<uint32_t>(i * 4);
+        float f = 0;
+        std::memcpy(&f, &words[i], 4);
+        const double v = f;
+        if (std::isfinite(v) && std::fabs(v) > 1e-20) {
+            for (size_t k = 0; k < nw; ++k) {
+                if (std::fabs(v - whole[k].value) <= 0.5)
+                    hit(at, "float", printf_string("%g", v), whole[k].name);
+                else if (std::fabs(v - 1.0 / whole[k].value) <= 1e-6)
+                    hit(at, "float", printf_string("%g", v), (std::string("1 / ") + whole[k].name).c_str());
+            }
+            for (size_t k = 0; k < nr; ++k)
+                if (std::fabs(v - ratios[k].value) <= 1e-5)
+                    hit(at, "float", printf_string("%g", v), ratios[k].name);
+        }
+        const auto iv = static_cast<int32_t>(words[i]);
+        if (iv > 0 && iv < (1 << 20))
+            for (size_t k = 0; k < nw; ++k)
+                if (std::fabs(iv - whole[k].value) <= 0.5)
+                    hit(at, "int", printf_string("%d", iv), whole[k].name);
+    }
+    return text;
+}
+
+// ---- Stretch candidates (0.3.6): the squeeze MEASURED on the pass's output ----
+//
+// A candidate is a plain full-screen draw (3, 4 or 6 vertices, one instance, one viewport 0,0 WxH) in an eye's scene part
+// or post into an eye-size single-sampled target, whose pixel shader the service saw made, has no MS-dims mark, and has a
+// widened multisampled texture bound. Once (and again on later frames while it can't tell), W0 reads back a grid of
+// points right after its draw: B its output at the eye pixel; A the source's eye part there (sample 0 and the samples'
+// average; a colour source by its luminance); S the source where a pass that maps its whole width onto the whole REAL
+// width reads for that pixel (x' = (x + 0.5) * real / asked, y alike: valid while inside the eye's part). The output may
+// be a function of the source rather than a copy (a tone-weighted resolve, a linearised depth): so the GEOMETRY is
+// judged, two ways (measure_verdict):
+//  - by value (a copy, or near one): the closest 95% of |B - A| over every point at most 5% of A's spread (p95 - p5) and
+//    at most 0.2 of |B - S| over the valid points, which itself must exceed 5% (the two geometries told apart): 1:1; the
+//    same the other way round over the valid points: squeezed;
+//  - else by rank (Spearman's correlation, its absolute value: any monotone function of the source), when A and S don't
+//    resemble each other (|rho(A, S)| under 0.9 over the valid points): 1:1 when rho(B, A) is at least 0.9 over every
+//    point and over the valid ones and beats rho(B, S) by 0.1; squeezed when rho(B, S) is at least 0.9 and beats
+//    rho(B, A) by 0.1; else neither.
+// Too few distinct values of A (under 16) or no spread: low contrast (tried again later). Fewer than 64 points: not
+// judged.
+struct MeasurePoint {
+    float a0 = 0, aAvg = 0, s0 = 0, sAvg = 0;  // the source: sample 0 and the average, at 1:1 and squeezed
+    float b = 0, valid = 0;                    // the pass's output; whether the squeezed point lies inside the eye
+};
+enum class Geometry { Undecided = 0, LowContrast = 1, OneToOne = 2, Squeezed = 3, Neither = 4 };
+inline const char* geometry_name(Geometry g) {
+    switch (g) {
+        case Geometry::LowContrast: return "low contrast";
+        case Geometry::OneToOne: return "1:1";
+        case Geometry::Squeezed: return "SQUEEZED";
+        case Geometry::Neither: return "neither 1:1 nor squeezed";
+        default: return "not judged";
+    }
+}
+struct MeasureVerdict {
+    Geometry kind = Geometry::Undecided;
+    bool byRank = false;
+    size_t points = 0, pointsS = 0, distinct = 0;
+    double spread = 0;
+    double d1All = 0, d1 = 0, dS = 0;                 // closest-95% mean |B - A| (every point, valid ones), |B - S|
+    double rho1All = 0, rho1 = 0, rhoS = 0, rhoAS = 0;  // |Spearman| (filled when the value route didn't decide)
+};
+inline constexpr double kMeasureClose = 0.05, kMeasureApart = 0.2;
+inline constexpr double kRankMatch = 0.9, kRankGap = 0.1, kRankAlike = 0.9;
+inline constexpr size_t kMeasureMinPoints = 64, kMeasureMinDistinct = 16;
+
+// The ranks of `v` (ties: their average rank).
+inline std::vector<double> ranks_of(const std::vector<float>& v) {
+    std::vector<size_t> order(v.size());
+    for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return v[a] < v[b]; });
+    std::vector<double> r(v.size());
+    for (size_t i = 0; i < order.size();) {
+        size_t j = i;
+        while (j + 1 < order.size() && v[order[j + 1]] == v[order[i]])
+            ++j;
+        const double rank = (static_cast<double>(i) + static_cast<double>(j)) / 2.0;
+        for (size_t k = i; k <= j; ++k)
+            r[order[k]] = rank;
+        i = j + 1;
+    }
+    return r;
+}
+// |Pearson| of two equally long series (0 when either is constant).
+inline double abs_correlation(const std::vector<double>& x, const std::vector<double>& y) {
+    const size_t n = std::min(x.size(), y.size());
+    if (n < 2)
+        return 0;
+    double mx = 0, my = 0;
+    for (size_t i = 0; i < n; ++i) {
+        mx += x[i];
+        my += y[i];
+    }
+    mx /= n;
+    my /= n;
+    double sxy = 0, sxx = 0, syy = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sxy += (x[i] - mx) * (y[i] - my);
+        sxx += (x[i] - mx) * (x[i] - mx);
+        syy += (y[i] - my) * (y[i] - my);
+    }
+    return sxx > 0 && syy > 0 ? std::fabs(sxy / std::sqrt(sxx * syy)) : 0;
+}
+
+// `sample0`: the source is read for one value a texel (a depth, a single channel): A and S taken as sample 0 or the
+// average, whichever fits better; else (colour) the average alone.
+inline MeasureVerdict measure_verdict(const MeasurePoint* p, size_t n, bool sample0) {
+    MeasureVerdict v;
+    std::vector<const MeasurePoint*> all, in;
+    for (size_t i = 0; p && i < n; ++i) {
+        const MeasurePoint& q = p[i];
+        if (!std::isfinite(q.a0) || !std::isfinite(q.aAvg) || !std::isfinite(q.b))
+            continue;
+        all.push_back(&q);
+        if (q.valid > 0.5f && std::isfinite(q.s0) && std::isfinite(q.sAvg))
+            in.push_back(&q);
+    }
+    v.points = all.size();
+    v.pointsS = in.size();
+    if (v.points < kMeasureMinPoints || v.pointsS < kMeasureMinPoints)
+        return v;
+    std::vector<float> a;
+    a.reserve(all.size());
+    for (const MeasurePoint* q : all)
+        a.push_back(q->aAvg);
+    std::sort(a.begin(), a.end());
+    v.distinct = a.empty() ? 0 : 1;
+    for (size_t i = 1; i < a.size(); ++i)
+        v.distinct += a[i] != a[i - 1] ? 1 : 0;
+    const double p5 = a[static_cast<size_t>((a.size() - 1) * 0.05)], p95 = a[static_cast<size_t>((a.size() - 1) * 0.95)];
+    v.spread = p95 - p5;
+    if (v.distinct < kMeasureMinDistinct || !(v.spread > 0)) {
+        v.kind = Geometry::LowContrast;
+        return v;
+    }
+    const int refs = sample0 ? 2 : 1;  // 0: the average, 1: sample 0
+    const auto ref_a = [](const MeasurePoint* q, int r) { return r ? q->a0 : q->aAvg; };
+    const auto ref_s = [](const MeasurePoint* q, int r) { return r ? q->s0 : q->sAvg; };
+    const auto mean_diff = [](const std::vector<const MeasurePoint*>& set, auto&& ref, int r) {
+        std::vector<float> d;
+        d.reserve(set.size());
+        for (const MeasurePoint* q : set)
+            d.push_back(std::fabs(q->b - ref(q, r)));
+        return trimmed_mean(d);
+    };
+    v.d1All = v.d1 = v.dS = 1e300;
+    for (int r = 0; r < refs; ++r) {
+        v.d1All = std::min(v.d1All, mean_diff(all, ref_a, r));
+        v.d1 = std::min(v.d1, mean_diff(in, ref_a, r));
+        v.dS = std::min(v.dS, mean_diff(in, ref_s, r));
+    }
+    const double close = kMeasureClose * v.spread;
+    if (v.d1All <= close && v.dS > close && v.d1 <= kMeasureApart * v.dS) {
+        v.kind = Geometry::OneToOne;
+        return v;
+    }
+    if (v.dS <= close && v.d1 > close && v.dS <= kMeasureApart * v.d1) {
+        v.kind = Geometry::Squeezed;
+        return v;
+    }
+    // By rank.
+    v.byRank = true;
+    const auto series = [](const std::vector<const MeasurePoint*>& set, auto&& f) {
+        std::vector<float> s;
+        s.reserve(set.size());
+        for (const MeasurePoint* q : set)
+            s.push_back(f(q));
+        return ranks_of(s);
+    };
+    const std::vector<double> bAll = series(all, [](const MeasurePoint* q) { return q->b; }),
+                              bIn = series(in, [](const MeasurePoint* q) { return q->b; });
+    for (int r = 0; r < refs; ++r) {
+        const std::vector<double> aAll = series(all, [&](const MeasurePoint* q) { return ref_a(q, r); }),
+                                  aIn = series(in, [&](const MeasurePoint* q) { return ref_a(q, r); }),
+                                  sIn = series(in, [&](const MeasurePoint* q) { return ref_s(q, r); });
+        v.rho1All = std::max(v.rho1All, abs_correlation(bAll, aAll));
+        v.rho1 = std::max(v.rho1, abs_correlation(bIn, aIn));
+        v.rhoS = std::max(v.rhoS, abs_correlation(bIn, sIn));
+        if (r == 0)
+            v.rhoAS = abs_correlation(aIn, sIn);
+    }
+    if (v.rhoAS >= kRankAlike)
+        v.kind = Geometry::Undecided;  // the 1:1 and squeezed pictures alike here: can't tell
+    else if (v.rho1All >= kRankMatch && v.rho1 >= kRankMatch && v.rho1 - v.rhoS >= kRankGap)
+        v.kind = Geometry::OneToOne;
+    else if (v.rhoS >= kRankMatch && v.rhoS - v.rho1 >= kRankGap)
+        v.kind = Geometry::Squeezed;
+    else
+        v.kind = Geometry::Neither;
+    return v;
+}
+
+inline std::string measure_text(const MeasureVerdict& v) {
+    if (v.points < kMeasureMinPoints || v.pointsS < kMeasureMinPoints)
+        return printf_string("%zu points (%zu inside the squeezed reach): too few to judge", v.points, v.pointsS);
+    std::string s = printf_string("%zu points (%zu inside the squeezed reach), A spans %.6g (p5..p95), %zu distinct", v.points,
+                                  v.pointsS, v.spread, v.distinct);
+    if (v.kind == Geometry::LowContrast)
+        return s + printf_string(" -> low contrast (under %zu distinct values or no spread): tried again later",
+                                 kMeasureMinDistinct);
+    s += printf_string("; by value |B - A| %.6g (every point) / %.6g, |B - S| %.6g (5%% of the spread: %.6g)", v.d1All,
+                       v.d1, v.dS, kMeasureClose * v.spread);
+    if (v.byRank)
+        s += printf_string("; by rank rho(B, A) %.3f (every point) / %.3f, rho(B, S) %.3f, rho(A, S) %.3f", v.rho1All, v.rho1,
+                           v.rhoS, v.rhoAS);
+    s += printf_string(" -> %s%s", geometry_name(v.kind),
+                       v.kind == Geometry::Undecided ? " (the 1:1 and squeezed pictures alike here)"
+                       : v.kind == Geometry::OneToOne || v.kind == Geometry::Squeezed
+                           ? (v.byRank ? " (by rank)" : " (by value)")
+                           : "");
+    return s;
+}
+
+// A candidate's state: Undecided (left as it is) -> Fine (1:1: never touched again) | Stretched (squeezed: the stretched
+// copy bound for its draws, verifying) -> Verified (1:1 with the stretch) | Reverted (still not 1:1: the stretch off
+// again, CHECK). Low contrast or a draw that can't be told is tried again after kStretchRetryFrames, at most
+// kStretchMaxTries times per state (then it stays Undecided, or Stretched unverified: both CHECK).
+enum class StretchState { Undecided = 0, Fine = 1, Stretched = 2, Verified = 3, Reverted = 4 };
+inline const char* stretch_state_name(StretchState s) {
+    switch (s) {
+        case StretchState::Fine: return "FINE (1:1, untouched)";
+        case StretchState::Stretched: return "STRETCHED (verifying)";
+        case StretchState::Verified: return "STRETCHED (verified 1:1)";
+        case StretchState::Reverted: return "REVERTED (the stretch didn't correct it: CHECK)";
+        default: return "undecided (left as it is)";
+    }
+}
+inline constexpr uint32_t kStretchMaxTries = 20, kStretchRetryFrames = 30;
+// The next state after a measure that judged `g`; `tries` the tries in this state so far, this one counted. `retry`: try
+// again later; `gaveUp`: the tries are spent.
+inline StretchState stretch_next(StretchState s, Geometry g, uint32_t tries, bool& retry, bool& gaveUp) {
+    retry = gaveUp = false;
+    if (s == StretchState::Undecided) {
+        if (g == Geometry::OneToOne)
+            return StretchState::Fine;
+        if (g == Geometry::Squeezed)
+            return StretchState::Stretched;
+    } else if (s == StretchState::Stretched) {
+        if (g == Geometry::OneToOne)
+            return StretchState::Verified;
+        if (g == Geometry::Squeezed || g == Geometry::Neither)
+            return StretchState::Reverted;
+    } else {
+        return s;
+    }
+    (tries < kStretchMaxTries ? retry : gaveUp) = true;
+    return s;
+}
+
 // ---- The verdict ----
 
 struct W0Tally {
@@ -320,6 +633,9 @@ struct W0Tally {
     // particles'), and the negative control (the mid-scene draw again without what W0 changed: 1 when it FAILS, as it
     // must for the check to tell a squeezed copy).
     int postCheck = 0, midCheck = 0, negativeCheck = 0;
+    // Stretch candidates (0.3.6, ac_stretch_measure): judged 1:1 (left alone), squeezed and verified 1:1 with the
+    // stretch, not judged yet (or stretched, not verified yet), and squeezed but not corrected by it (the stretch off).
+    uint64_t stretchFine = 0, stretchVerified = 0, stretchUndecided = 0, stretchReverted = 0;
 };
 
 inline const char* check_word(int outcome) {
@@ -364,7 +680,23 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
         fail(std::string("the post's depth copy ") + (t.postCheck == 2 ? "isn't the eye's depth" : "wasn't checked"));
     if (t.midCheck != 1)
         fail(std::string("the mid-scene depth copy ") + (t.midCheck == 2 ? "isn't the eye's depth" : "wasn't checked"));
+    if (t.stretchUndecided)
+        fail(printf_string("%llu stretch candidates not judged yet (or stretched, not verified): the \"stretch candidate\" "
+                           "lines say why",
+                           static_cast<unsigned long long>(t.stretchUndecided)));
+    if (t.stretchReverted)
+        fail(printf_string("%llu stretch candidates squeezed and not corrected by the stretch (\"stretch did not "
+                           "correct\")",
+                           static_cast<unsigned long long>(t.stretchReverted)));
     pass = failed.empty();
+    const uint64_t candidates = t.stretchFine + t.stretchVerified + t.stretchUndecided + t.stretchReverted;
+    const std::string stretch =
+        candidates ? printf_string(", stretch candidates %llu fine / %llu stretched / %llu undecided / %llu reverted",
+                                   static_cast<unsigned long long>(t.stretchFine),
+                                   static_cast<unsigned long long>(t.stretchVerified),
+                                   static_cast<unsigned long long>(t.stretchUndecided),
+                                   static_cast<unsigned long long>(t.stretchReverted))
+                   : std::string();
     const double perFrame = t.sceneFrames ? static_cast<double>(t.dimsDraws) / t.sceneFrames : 0.0;
     const double copiesPerFrame = t.sceneFrames ? static_cast<double>(t.copies) / t.sceneFrames : 0.0;
     const std::string negative = t.negativeCheck == 1   ? ", negative control FAIL as it must"
@@ -373,14 +705,14 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
                                                         : "";
     return printf_string("W0: %llu textures widened (+%.1f MB), eye viewports %s, dims twin on %.2f draws a frame, %llu "
                          "unhandled size readers, unseen readers %llu (copies %.2f a frame), twins %.1f%% of scene draws, "
-                         "the game's copies and resolves on widened textures %llu through / %llu replaced / %llu dropped "
-                         "-> %s",
+                         "the game's copies and resolves on widened textures %llu through / %llu replaced / %llu dropped"
+                         "%s -> %s",
                          static_cast<unsigned long long>(t.texturesWidened), t.extraBytes / (1024.0 * 1024.0),
                          t.sceneViewportsOther ? "NOT stock" : "stock", perFrame,
                          static_cast<unsigned long long>(t.unhandled), static_cast<unsigned long long>(t.unseenReaders),
                          copiesPerFrame, twins, static_cast<unsigned long long>(t.copiesThrough),
                          static_cast<unsigned long long>(t.copiesReplaced),
-                         static_cast<unsigned long long>(t.copiesFailed),
+                         static_cast<unsigned long long>(t.copiesFailed), stretch.c_str(),
                          pass ? ("PASS (post copy, mid-scene copy" + negative + ")").c_str()
                               : ("CHECK (" + failed + "; checks: post copy " + check_word(t.postCheck) +
                                  ", mid-scene copy " + check_word(t.midCheck) + negative + ")")

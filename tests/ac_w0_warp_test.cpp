@@ -17,8 +17,18 @@
 // TEXCOORD * gSize, Load; no resinfo, so no MS-dims mark), gSize fed from a pointer to d3d11's GetDesc the "game" took
 // from a texture's vtable and calls directly (past the widened texture's own vtable): the core's function-level GetDesc
 // answers the asked size, the constants read show it, no fix needed, PASS, the final byte-identical.
-// ac_w0_csp_real_warp_test (SQVFR_AC_W0_CSP=2): the same reader fed the REAL width (as the headset showed): the constants
-// read show it, ac_depth_copy_fix binds the stretched copy, PASS, the negative control FAILS, the final byte-identical.
+// ac_w0_csp_real_warp_test (SQVFR_AC_W0_CSP=2): the same reader fed the REAL width (as the headset showed): measured
+// squeezed (a stretch candidate, 0.3.6), the stretched copy bound and measured 1:1, PASS, the negative control FAILS,
+// the final byte-identical; with ac_stretch_measure=0 0.3.5's trigger (the real width in its constants) still does it.
+// ac_w0_vs_texel_warp_test (SQVFR_AC_W0_CSP=3): the mid-scene copy by a mechanism no constant shows (the headset's
+// 2026-12-08 case): its VERTEX shader asks the widened depth its size (resinfo in the VS) and hands texel coordinates
+// down, its pixel shader loads (ftoi, ld2dms) and averages the four samples. The first frames' picture is uniform (low
+// contrast: undecided, tried again), then measured squeezed, the stretch on, measured 1:1 (verified), the final
+// byte-identical; the tone-weighted resolve (reads by SV_Position) judged 1:1 and left alone; the candidates' lines name
+// their shaders' hashes and facts (resinfo on MS in the VS), the constants dump's lines are whole; ac_dump_shaders=1 has
+// the core write the shaders' bytecode (identical to the creation bytes). A second session (re-learned) with a reader
+// that clamps its texel to the asked width: squeezed, not corrected by the stretch: reverted, CHECK.
+// Every variant: the post's tone-weighted resolve (a candidate reading the widened colour by SV_Position) judged 1:1.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -28,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -84,11 +95,59 @@ float DepthCopy(V v) : SV_Target {
 cbuffer cbData : register(b10) { float4 gRegion; float2 gSize; };
 float CspCopy(V v) : SV_Target { return depth.Load(int2((v.uv * gRegion.zw + gRegion.xy) * gSize), 0); }
 Texture2DMS<float4> scene : register(t0);
+// The post's resolve, tone-weighted (each sample by 1 / (1 + its luminance)), read by SV_Position.
 float4 Resolve(V v) : SV_Target {
     int2 p = int2(v.pos.xy);
     float4 c = 0;
-    for (int s = 0; s < 4; ++s) c += scene.Load(p, s);
-    return c / 4;
+    float wsum = 0;
+    for (int s = 0; s < 4; ++s) {
+        float4 x = scene.Load(p, s);
+        float w = 1 / (1 + dot(x.rgb, float3(0.2126, 0.7152, 0.0722)));
+        c += x * w;
+        wsum += w;
+    }
+    return c / wsum;
+}
+// The headset's unknown mechanism: the VERTEX shader asks the widened depth its size and hands texel coordinates down;
+// the pixel shader loads them (ftoi, ld2dms) and averages the samples.
+Texture2DMS<float> vdepth : register(t1);
+struct VT { float4 pos : SV_Position; float2 texel : TEXCOORD0; };
+VT VsTexel(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    uint w, h, n;
+    vdepth.GetDimensions(w, h, n);
+    VT v;
+    v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    v.texel = uv * float2(w, h);
+    return v;
+}
+float TexelCopy(VT v) : SV_Target {
+    int2 p = int2(v.texel);
+    float d = 0;
+    for (int s = 0; s < 4; ++s) d += depth.Load(p, s);
+    return d * 0.25;
+}
+// The same with its texel clamped to the asked width (gClamp.x: the asked width - 1): squeezed, and not corrected by a
+// stretch (past the clamp it reads one texel).
+cbuffer cbClamp : register(b10) { float4 gClamp; };
+float ClampCopy(VT v) : SV_Target {
+    int2 p = int2(v.texel);
+    p.x = min(p.x, int(gClamp.x));
+    float d = 0;
+    for (int s = 0; s < 4; ++s) d += depth.Load(p, s);
+    return d * 0.25;
+}
+// A scene with structure in its depth (SV_Depth, not a plane), uniform while flat.x is 1 (low contrast).
+cbuffer cbFlat : register(b1) { float4 flat; };
+struct SceneDepthOut { float4 colour : SV_Target0; float4 mask : SV_Target1; float depth : SV_Depth; };
+SceneDepthOut SceneDepth(V v) {
+    float2 q = v.uv * 8.0;
+    float s = flat.x > 0.5 ? 0.5 : 0.5 + 0.25 * sin(q.x * 1.3) * cos(q.y * 1.1);
+    SceneDepthOut o;
+    o.colour = float4(s, s * 0.8, s * 0.6, 1);
+    o.mask = float4(v.uv.x, 0, 0, 1);
+    o.depth = flat.x > 0.5 ? 0.5 : 0.3 + 0.15 * sin(v.uv.x * 23.0) * cos(v.uv.y * 7.0) + 0.2 * v.uv.x;
+    return o;
 }
 Texture2D<float4> resolved : register(t2);
 Texture2D<float> copy : register(t3);
@@ -115,6 +174,13 @@ struct Game {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> scenePs, copyPs, resolvePs, finalPs, cspPs;
     ComPtr<ID3D11Buffer> cbData;
+    // Variant 3: the side pass's vertex shader (texel coordinates from the depth's size), the clamp's constants, the
+    // flat scene's switch and for how many of this game's frames the scene is uniform.
+    ComPtr<ID3D11VertexShader> sideVs;
+    ComPtr<ID3D11PixelShader> texelPs, clampPs;
+    ComPtr<ID3D11Buffer> clampCb, flatCb;
+    bool clamp = false;
+    int flatFrames = 0, frames = 0;
     GetDescFn cachedGetDesc = nullptr;  // d3d11's GetDesc as a texture's vtable names it, called directly (CSP-style)
     ID3D11PixelShader* sidePs = nullptr;  // the mid-scene copy's shader: copyPs, or one made before the layer loaded
     ComPtr<ID3D11Buffer> camera;
@@ -171,7 +237,22 @@ struct Game {
              SUCCEEDED(d->CreateShaderResourceView(postCopy.Get(), nullptr, &postCopySrv));
         if (!sidePs)
             sidePs = copyPs.Get();
-#if SQVFR_AC_W0_CSP
+#if SQVFR_AC_W0_CSP == 3
+        const auto vt = compile("VsTexel", "vs_5_0"), tc = compile("TexelCopy", "ps_5_0"),
+                   cc = compile("ClampCopy", "ps_5_0"), sdp = compile("SceneDepth", "ps_5_0");
+        D3D11_BUFFER_DESC kd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const float clampAt[4] = {static_cast<float>(W) - 1, 0, 0, 0};
+        D3D11_SUBRESOURCE_DATA init = {clampAt, 0, 0};
+        scenePs.Reset();
+        ok = ok && !vt.empty() && !tc.empty() && !cc.empty() && !sdp.empty() &&
+             SUCCEEDED(d->CreateVertexShader(vt.data(), vt.size(), nullptr, &sideVs)) &&
+             SUCCEEDED(d->CreatePixelShader(tc.data(), tc.size(), nullptr, &texelPs)) &&
+             SUCCEEDED(d->CreatePixelShader(cc.data(), cc.size(), nullptr, &clampPs)) &&
+             SUCCEEDED(d->CreatePixelShader(sdp.data(), sdp.size(), nullptr, &scenePs)) &&
+             SUCCEEDED(d->CreateBuffer(&kd, &init, &clampCb)) && SUCCEEDED(d->CreateBuffer(&kd, nullptr, &flatCb));
+        if (ok)
+            sidePs = clamp ? clampPs.Get() : texelPs.Get();
+#elif SQVFR_AC_W0_CSP
         const auto csp = compile("CspCopy", "ps_5_0");
         D3D11_BUFFER_DESC cd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         ok = ok && !csp.empty() && SUCCEEDED(d->CreatePixelShader(csp.data(), csp.size(), nullptr, &cspPs)) &&
@@ -207,6 +288,13 @@ struct Game {
     void frame() {
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->VSSetShader(vs.Get(), nullptr, 0);
+        if (flatCb) {  // variant 3's scene: uniform for its first flatFrames frames
+            const float flat[4] = {frames < flatFrames ? 1.0f : 0.0f, 0, 0, 0};
+            c->UpdateSubresource(flatCb.Get(), 0, nullptr, flat, 0, 0);
+            ID3D11Buffer* fb = flatCb.Get();
+            c->PSSetConstantBuffers(1, 1, &fb);
+        }
+        ++frames;
         const float black[4] = {0, 0, 0, 0};
         ID3D11ShaderResourceView* none[5] = {};
         for (int eye = 0; eye < 2; ++eye) {
@@ -237,7 +325,18 @@ struct Game {
             c->PSSetShaderResources(1, 1, csrv);
             if (cspPs)
                 csp_size();
+            if (sideVs) {  // variant 3: the side pass's own vertex shader reads the depth's size
+                c->VSSetShader(sideVs.Get(), nullptr, 0);
+                c->VSSetShaderResources(1, 1, csrv);
+                ID3D11Buffer* k = clampCb.Get();
+                c->PSSetConstantBuffers(10, 1, &k);
+            }
             draw(sidePs);
+            if (sideVs) {
+                ID3D11ShaderResourceView* noView = nullptr;
+                c->VSSetShaderResources(1, 1, &noView);
+                c->VSSetShader(vs.Get(), nullptr, 0);
+            }
             ID3D11ShaderResourceView* back = nullptr;
             c->PSGetShaderResources(1, 1, &back);
             viewBack = viewBack && back == cspCopySrv.Get();
@@ -334,6 +433,14 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a frame described, eye 0 saved there
     WritePrivateProfileStringW(L"mod_ac", L"ac_save", L"1", ini.c_str());
+#if SQVFR_AC_W0_CSP == 3
+    WritePrivateProfileStringW(L"mod_ac", L"ac_dump_shaders", L"1", ini.c_str());  // the shaders' bytecode written
+    const std::wstring shadersDir = simqvfr::captures_directory() + L"\\shaders";  // this test's own (its log folder's)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(shadersDir, ec);  // a run before this one's files: none counted again
+    }
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
 
@@ -432,6 +539,9 @@ int SIM_QVFR_TEST_MAIN() {
     g.H = H;
     check(g.make(), "the game's shaders and targets (made after the rule was armed)");
 #endif
+#if SQVFR_AC_W0_CSP == 3
+    g.flatFrames = 45;  // a uniform picture first: the candidates' first measures can't tell (low contrast)
+#endif
     SqvfrTextureWidened ws = {}, wm = {}, wd = {}, wc = {};
     check(widened(host, g.scene.Get(), ws) && ws.askedWidth == W && ws.width == W + 160 && ws.height == H &&
               widened(host, g.mask.Get(), wm) && widened(host, g.depth.Get(), wd) && wd.width == W + 160,
@@ -516,6 +626,108 @@ int SIM_QVFR_TEST_MAIN() {
                                                       "%zu of %zu bytes of its final differ from the plain run's",
                   controlDiffer, squashed.size());
     check(controlDiffer > squashed.size() / 4, control_what);
+#if SQVFR_AC_W0_CSP == 2
+    // 0.3.5's trigger kept for comparison (ac_stretch_measure=0): the real width found in the reader's constants turns
+    // the stretch on (no candidate measured); the final still the plain run's.
+    {
+        const size_t beforeOldPath = log_text().size();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_stretch_measure", L"0", ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        for (int f = 0; f < 12; ++f) {
+            g.frame();
+            a->frame_end();
+        }
+        const std::vector<uint8_t> oldPath = g.read(g.finalTex[0].Get());
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_stretch_measure", nullptr, ini.c_str());
+        const std::string l = log_text().substr(beforeOldPath);
+        check(oldPath == stock && l.find("'s constants hold the REAL width: path STRETCH (its draws read W0's stretched "
+                                         "copy of the eye's part)") != std::string::npos &&
+                  l.find("path STRETCH active (its constants hold the real width): t1 (R32_TYPELESS x4, the eye's 200x160 "
+                         "stretched over 360x160)") != std::string::npos &&
+                  l.find("stretch candidate") == std::string::npos,
+              "ac_stretch_measure=0: 0.3.5's trigger (the real width in the constants) binds the stretched copy, no "
+              "candidate measured, the final the plain run's");
+    }
+#endif
+#if SQVFR_AC_W0_CSP == 3
+    // The candidates' shaders: their identity (the hash the log names them by) and, with ac_dump_shaders=1, their
+    // bytecode written by the core, byte for byte.
+    {
+        const auto hash_of = [](const std::vector<uint8_t>& code) {
+            uint64_t h = 0;
+            if (code.size() >= 12)
+                std::memcpy(&h, code.data() + 4, 8);
+            return h;
+        };
+        const auto name_of = [](uint64_t h) {
+            char n[17];
+            sqvfr::multi_view_shader_name(h, n);
+            return std::string(n);
+        };
+        const auto file_bytes = [](const std::wstring& path) {
+            std::vector<uint8_t> b;
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
+                uint8_t buffer[4096];
+                for (size_t n; (n = std::fread(buffer, 1, sizeof(buffer), f)) > 0;)
+                    b.insert(b.end(), buffer, buffer + n);
+                std::fclose(f);
+            }
+            return b;
+        };
+        const std::vector<uint8_t> vsCode = compile("VsTexel", "vs_5_0"), psCode = compile("TexelCopy", "ps_5_0");
+        sqvfr::MultiViewShaderIdentity id;
+        UINT size = sizeof(id);
+        check(SUCCEEDED(g.texelPs->GetPrivateData(sqvfr::kMultiViewShaderIdentity, &size, &id)) &&
+                  id.hash == hash_of(psCode),
+              "the side pass's pixel shader carries its identity: the hash of its bytecode");
+        const std::wstring dir = simqvfr::captures_directory() + L"\\shaders\\";
+        const std::string vsName = name_of(hash_of(vsCode)), psName = name_of(hash_of(psCode));
+        const std::wstring vsFile = dir + L"vs-" + std::wstring(vsName.begin(), vsName.end()) + L".dxbc",
+                           psFile = dir + L"ps-" + std::wstring(psName.begin(), psName.end()) + L".dxbc";
+        check(file_bytes(vsFile) == vsCode && file_bytes(psFile) == psCode &&
+                  host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_DUMPED) > 0,
+              "ac_dump_shaders=1: the side pass's vertex and pixel shaders written to the captures folder's shaders "
+              "folder (vs-/ps-<hash>.dxbc), identical to their creation bytes");
+        const std::string l = log_text().substr(logStart);
+        check(l.find(": PS " + psName + " [ld2dms") != std::string::npos &&
+                  l.find(" VS " + vsName + " [resinfo, resinfo on MS") != std::string::npos,
+              "the candidate's line names its shaders by hash, the VS's facts: resinfo on a multisampled texture");
+    }
+    // A second session (the candidates learned again) with a reader that clamps its texel to the asked width: squeezed,
+    // the stretch doesn't correct it (past the clamp it reads one texel): the stretch off again, CHECK.
+    {
+        const size_t beforeClamp = log_text().size();
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game cl;
+        cl.d = device.Get();
+        cl.c = context.Get();
+        cl.W = W;
+        cl.H = H;
+        cl.clamp = true;
+        check(cl.make() && widened(host, cl.depth.Get(), wc), "the clamping reader's game: widened targets");
+        for (int f = 0; f < 605; ++f) {
+            cl.frame();
+            a->frame_end();
+        }
+        a->session_destroyed();
+        const std::string l = log_text().substr(beforeClamp);
+        const auto lHas = [&](const char* t) { return l.find(t) != std::string::npos; };
+        check(lHas("=> STRETCHED (verifying): its draws read W0's stretched copy of each widened source from now on") &&
+                  lHas("stretch did not correct candidate 1 (eye 0 side pass, R32_FLOAT x1 200x160 <- t1 R32_FLOAT view of "
+                       "a widened R32_TYPELESS x4 360x160 (asked 200x160) (one value a texel)): measure at scene frame ") &&
+                  lHas("=> the stretch OFF again: REVERTED (the stretch didn't correct it: CHECK)"),
+              "the clamping reader: measured squeezed, stretched, measured again not 1:1: reverted");
+        check(lHas("stretch candidate 2: ") && lHas("=> FINE (1:1, untouched)"),
+              "the second session learned its candidates again (the resolve judged 1:1 again)");
+        check(lHas(" 0 dropped, stretch candidates 1 fine / 0 stretched / 0 undecided / 1 reverted -> CHECK (") &&
+                  lHas("1 stretch candidates squeezed and not corrected by the stretch (\"stretch did not correct\")"),
+              "its verdict: CHECK, the reverted candidate named");
+    }
+#endif
 #if !SQVFR_AC_W0_ADOPT && !SQVFR_AC_W0_CSP
     // 0.3.3's rule (ac_widen_any_bind=0: render targets and depths only): CSP's read-only copy of the depth stays at the
     // asked size, so its CopyResource from the widened depth is one D3D11 drops: the copy is stale, the mid-scene check
@@ -675,8 +887,10 @@ int SIM_QVFR_TEST_MAIN() {
     check(has("ac mvr: W0: 4 textures widened (+") &&
               has("eye viewports stock, dims twin on 2.00 draws a frame, 0 unhandled size readers, unseen readers 1 "
                   "(copies 2.00 a frame), twins 100.0% of scene draws, the game's copies and resolves on widened textures ") &&
-              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
-          "the verdict after 600 scene frames: PASS, both copies checked, one unseen reader copied twice a frame");
+              has(" through / 0 replaced / 0 dropped, stretch candidates 1 fine / 0 stretched / 0 undecided / 0 reverted -> "
+                  "PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
+          "the verdict after 600 scene frames: PASS, both copies checked, one unseen reader copied twice a frame, the "
+          "resolve judged 1:1");
     check(has("unseen reader: pixel shader ") &&
               has("reads a widened multisampled colour, view R32_FLOAT x4 (asked 200x160, made 360x160), at t1 in eye 0 "
                   "side pass, drawing into R32_FLOAT x1 200x160: its asked-size copy bound for its draws") &&
@@ -694,9 +908,11 @@ int SIM_QVFR_TEST_MAIN() {
               has("eye viewports stock, dims twin on 2.00 draws a frame, 0 unhandled size readers, unseen readers 0 "
                   "(copies 0.00 a frame), twins 100.0% of scene draws, the game's copies and resolves on widened textures ") &&
 #if SQVFR_AC_W0_CSP == 1
-              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy)"),
+              has(" through / 0 replaced / 0 dropped, stretch candidates 2 fine / 0 stretched / 0 undecided / 0 reverted -> "
+                  "PASS (post copy, mid-scene copy)"),
 #else
-              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
+              has(" through / 0 replaced / 0 dropped, stretch candidates 1 fine / 1 stretched / 0 undecided / 0 reverted -> "
+                  "PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
 #endif
           "the verdict after 600 scene frames: PASS, both copies checked (the post's by its twin, the mid-scene CSP-style "
           "reader as fed), no unseen reader");
@@ -706,34 +922,68 @@ int SIM_QVFR_TEST_MAIN() {
                   "entry, called by ") &&
               has("past it (the core's \"reached d3d11's function past\" lines name the callers)"),
           "the core hooked GetDesc at the function level, named the caller past the vtable; the summary counts it");
-    check(has("ac mvr: the mid-scene depth copy's shape in eye 0 (ac_depth_copy_fix: its constants read at the shader's "
-              "first such draw) (scene frame ") &&
-              has("(seen yes, MS-dims mark no), viewport 0,0 200x160, scissor off: ") &&
-              has("PS cb slot 10 (32 bytes): 0 0 1 1 200 160 0 0; slot 10: gSize-like value 200 at +16 (the asked width) "
-                  "(real width 360, asked 200)") &&
-              has("pixel shader ") && has("'s constants hold the asked width: path none needed"),
-          "the CSP-style reader's constants read back: gSize the asked width (the function-level GetDesc's answer), no fix");
+    check(has("ac mvr: stretch candidate 1 (scene frame ") && has("(seen yes, MS-dims mark no), PS ") &&
+              has("viewport 0,0 200x160, scissor off (real 360x160, asked 200x160): its constant buffers follow") &&
+              has("cb dump stretch candidate 1 (scene frame ") &&
+              has("PS cb slot 10 (32 bytes): f 0 0 1 1 200 160 0 0 | i 0 0 1065353216 1065353216 1128792064 1126170624 0 "
+                  "0; flags: +16 float 200 = the asked width; +20 float 160 = the height") &&
+              has("=> FINE (1:1, untouched)"),
+          "the CSP-style reader's constants dumped (gSize the asked width: the function-level GetDesc's answer), "
+          "measured 1:1, left alone");
     check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, W0 changed nothing it reads) "
               "reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160 (widened, bind 0x8)"),
           "the mid-scene check: the CSP-style reader's draw as the game bound it");
 #else
-    check(has("PS cb slot 10 (32 bytes): 0 0 1 1 360 160 0 0; slot 10: gSize-like value 360 at +16 (the REAL width) "
-              "(real width 360, asked 200)") &&
-              has("'s constants hold the REAL width: path STRETCH (its draws read W0's stretched copy of the eye's part)") &&
-              has(": path STRETCH active (its constants hold the real width): t1 (R32_TYPELESS x4, the eye's 200x160 "
-                  "stretched over 360x160)"),
-          "the reader fed the real width: its constants say so, ac_depth_copy_fix's stretched copy bound");
-    check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, its shader fed the real width, "
-              "reading W0's stretched copy (ac_depth_copy_fix)) reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160"),
+#if SQVFR_AC_W0_CSP == 2
+    check(has("PS cb slot 10 (32 bytes): f 0 0 1 1 360 160 0 0 | i ") &&
+              has("; flags: +16 float 360 = the REAL width; +20 float 160 = the height"),
+          "the reader fed the real width: its constants (dumped at the candidate's first measure) say so");
+#else
+    // The headset's case: no width in any constant; the squeeze found by measuring.
+    check(has("-> low contrast (under 16 distinct values or no spread): tried again later => undecided (left as it is): "
+              "tried again in 30 frames"),
+          "the uniform first frames: the candidates not judged, tried again");
+    {
+        // Every line of the constants dump whole (no line cut by the logger) and short; a VS buffer among them.
+        size_t lines = 0, longest = 0, vsLines = 0;
+        bool whole = true;
+        for (size_t at = log.find("cb dump "); at != std::string::npos; at = log.find("cb dump ", at + 1)) {
+            const size_t start = log.rfind('\n', at), end = log.find('\n', at);
+            const std::string line = log.substr(start == std::string::npos ? 0 : start + 1,
+                                                (end == std::string::npos ? log.size() : end) - (start + 1));
+            ++lines;
+            longest = std::max(longest, line.size());
+            whole = whole && line.find("[cut]") == std::string::npos &&
+                    (line.find(" cb slot ") == std::string::npos || line.find(" | i ") != std::string::npos);
+            vsLines += line.find(": VS cb slot ") != std::string::npos ? 1 : 0;
+        }
+        char dumpWhat[256];
+        std::snprintf(dumpWhat, sizeof(dumpWhat), "the constants dump: %zu lines, the longest %zu characters, each whole "
+                                                  "(floats and int32s), %zu of the vertex stage's buffers",
+                      lines, longest, vsLines);
+        check(lines >= 6 && longest < 1024 && whole && vsLines >= 1, dumpWhat);
+    }
+#endif
+    check(has("=> STRETCHED (verifying): its draws read W0's stretched copy of each widened source from now on") &&
+              has("(try 1, with the stretch): ") && has("=> STRETCHED (verified 1:1)") &&
+              has("=> FINE (1:1, untouched)"),
+          "the reader measured squeezed, the stretch on, measured 1:1 with it (verified); the resolve judged 1:1");
+    check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, measured squeezed, reading W0's "
+              "stretched copy (ac_depth_copy_fix, ac_stretch_measure)) reading t1 R32_FLOAT view of R32_TYPELESS x4 "
+              "360x160"),
           "the mid-scene check: the reader's draw through the stretched copy");
-    check(has("draws read W0's stretched copy ("), "the summary counts the stretched draws");
+    check(has("draws read W0's stretched copy (") && has("stretch candidates (ac_stretch_measure 1, session ") &&
+              has(" judged fine, 1 stretched and verified, 0 stretched and verifying, 0 undecided, 0 reverted;"),
+          "the summary counts the stretched draws and the candidates");
 #endif
 #else
     check(has("ac mvr: W0: 4 textures widened (+") &&
               has("eye viewports stock, dims twin on 4.00 draws a frame, 0 unhandled size readers, unseen readers 0 "
                   "(copies 0.00 a frame), twins 100.0% of scene draws, the game's copies and resolves on widened textures ") &&
-              has(" through / 0 replaced / 0 dropped -> PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
-          "the verdict after 600 scene frames: PASS, both copies checked (each by its twin), no unseen reader");
+              has(" through / 0 replaced / 0 dropped, stretch candidates 1 fine / 0 stretched / 0 undecided / 0 reverted -> "
+                  "PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
+          "the verdict after 600 scene frames: PASS, both copies checked (each by its twin), no unseen reader, the "
+          "resolve judged 1:1");
     check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, drawn by its MS-dims twin) "
               "reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160 (widened, bind 0x8), against W0's own read of the "
               "eye's multisampled depth (R32_TYPELESS x4 360x160 (widened, bind 0x48)), its sample 0 at 0,0 200x160"),
@@ -790,6 +1040,12 @@ int SIM_QVFR_TEST_MAIN() {
               has("texture widen: the rule cleared"),
           "ac_widen=0 at the next session: the rule cleared");
     check(!has("an exception in"), "no exception in any observer");
+#if SQVFR_AC_W0_CSP == 3
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(shadersDir, ec);  // the game-like shaders' bytecode not left behind
+    }
+#endif
     DeleteFileW(ini.c_str());
     return test_result();
 }

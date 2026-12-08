@@ -23,7 +23,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.5";
+constexpr const char* kVersion = "0.3.6";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -103,10 +103,12 @@ public:
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
-                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d, ac_depth_copy_fix %d",
+                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d, ac_depth_copy_fix %d, "
+                                     "ac_stretch_measure %d, ac_dump_shaders %d",
                                      l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
                                      s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0,
-                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0, s.depthCopyFix ? 1 : 0));
+                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0, s.depthCopyFix ? 1 : 0,
+                                     s.stretchMeasure ? 1 : 0, s.dumpShaders ? 1 : 0));
         });
         return ok;
     }
@@ -186,7 +188,8 @@ private:
         w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
                                          toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy"),
                                          toggle("ac_widen_any_bind"), toggle("ac_copy_fix"),
-                                         toggle("ac_depth_copy_fix")));
+                                         toggle("ac_depth_copy_fix"), toggle("ac_stretch_measure"),
+                                         toggle("ac_dump_shaders")));
         w0_.save_at(p.at);
     }
     int toggle(const char* key) const {
@@ -212,14 +215,22 @@ private:
             host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1);
+            // ac_dump_shaders (ini only, a developer's): every shader the service sees made written to the captures
+            // folder's shaders folder (an older core ignores the option).
+            if (w0_.settings().dumpShaders)
+                host_->multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1);
         }
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
                                  "game's existing device adopted at its first call; device creation kept hooked past the "
-                                 "first session; pixel-position and MS-dims twins on, shaders seen made marked); the "
+                                 "first session; pixel-position and MS-dims twins on, shaders seen made marked%s); the "
                                  "scene twins not bound in W0",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
-                                 kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay"));
+                                 kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay",
+                                 w0_.settings().dumpShaders
+                                     ? "; ac_dump_shaders 1: every shader seen made written to the captures folder's "
+                                       "shaders folder as vs-/ps-<hash>.dxbc"
+                                     : ""));
     }
     void end_session() {
         acmod::hooks_uninstall(host_);  // the observers waited out: the parts are let go after it

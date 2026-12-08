@@ -568,7 +568,7 @@ endif()
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
-  src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
+  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1206,12 +1206,17 @@ target_compile_options(ac_w0_adopt_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w0_adopt_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # The same with Custom Shaders Patch's region reader as the mid-scene copy (its size from its constants): fed through a
 # pointer to d3d11's GetDesc called directly (the core's function-level GetDesc: the asked size), and fed the real width
-# (ac_depth_copy_fix's stretched copy). Both PASS, the final byte-identical to the plain run's.
-foreach(_variant IN ITEMS 1 2)
+# (measured squeezed: the stretched copy; and 0.3.5's constant trigger with ac_stretch_measure=0); and (variant 3) a
+# reader whose vertex shader asks the widened depth its size and hands texel coordinates down (no constant shows it:
+# measured squeezed, stretched, verified; a clamping one reverted). All PASS but the clamping session, the final
+# byte-identical to the plain run's.
+foreach(_variant IN ITEMS 1 2 3)
   if(_variant EQUAL 1)
     set(_name ac_w0_csp_warp_test)
-  else()
+  elseif(_variant EQUAL 2)
     set(_name ac_w0_csp_real_warp_test)
+  else()
+    set(_name ac_w0_vs_texel_warp_test)
   endif()
   sim_qvfr_test(${_name} tests/ac_w0_warp_test.cpp)
   target_compile_definitions(${_name} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W0_CSP=${_variant}

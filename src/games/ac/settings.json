@@ -61,9 +61,17 @@
       "key": "ac_depth_copy_fix",
       "type": "toggle",
       "label": "Fix the depth copy fed the widened size",
-      "help": "A depth copy whose shader the game feeds the widened buffer's size (Custom Shaders Patch's region reader) reads the eye's part stretched over the whole widened width, so it lands on the right texels. Off: only logged, for comparison.",
+      "help": "A copy pass that reads a widened buffer squeezed (its output mapped over the buffer's whole widened width) reads the eye's part stretched over that width instead, so it lands on the right texels. Off: only logged, for comparison.",
       "default": true,
       "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
+      "key": "ac_stretch_measure",
+      "type": "toggle",
+      "label": "Find the squeezed passes by measuring",
+      "help": "Each full-screen pass that reads a widened buffer has its output measured once: only a pass found squeezed gets the stretch, and is measured again to confirm it. Off: the stretch only for a depth copy whose constants hold the widened width (0.3.5's rule), for comparison.",
+      "default": true,
+      "enable_if": { "key": "ac_depth_copy_fix", "equals": true }
     },
     {
       "type": "section",

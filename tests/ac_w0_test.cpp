@@ -230,6 +230,154 @@ int SIM_QVFR_TEST_MAIN() {
                   mid_outcome(1, GridKind::Unknown) == 1,
               "the mid-scene outcome: not judged on a uniform depth, FAIL when squeezed, else the compare's");
     }
+    // ---- The constants dump's size-like values (0.3.6) ----
+    {
+        check(w0_settings(-1, -1, -1, -1).stretchMeasure && !w0_settings(-1, -1, -1, -1).dumpShaders &&
+                  !w0_settings(-1, -1, -1, -1, -1, -1, -1, -1, 0).stretchMeasure &&
+                  w0_settings(-1, -1, -1, -1, -1, -1, -1, -1, -1, 1).dumpShaders,
+              "ac_stretch_measure on and ac_dump_shaders off unless set");
+        const SizeSet sizes = {4435, 2595, 2084, 2084};
+        uint32_t w[12] = {};
+        const float fl[8] = {4435, 1.0f / 2595, 2217.5f, 4435.0f / 2595, 2084, 0.5f, 1.0f / 1042, 7};
+        std::memcpy(w, fl, sizeof(fl));
+        w[8] = 2595;  // as int32
+        w[9] = 1297;  // half the asked width, as int32 (1297.5 within 0.5)
+        w[10] = 1;
+        w[11] = 0;
+        const std::string f = flag_values(w, 12, 16, sizes);
+        std::snprintf(what, sizeof(what), "flag_values: %s", f.c_str());
+        check(f.find("+16 float 4435 = the REAL width") != std::string::npos &&
+                  f.find("+20 float 0.000385356 = 1 / the asked width") != std::string::npos &&
+                  f.find("+24 float 2217.5 = half the REAL width") != std::string::npos &&
+                  f.find("+28 float 1.70906 = real / asked width") != std::string::npos &&
+                  f.find("+32 float 2084 = the height") != std::string::npos &&
+                  f.find("+40 float 0.000959693 = 1 / half the height") != std::string::npos &&
+                  f.find("+48 int 2595 = the asked width") != std::string::npos &&
+                  f.find("+52 int 1297 = half the asked width") != std::string::npos && f.find("+36 ") == std::string::npos &&
+                  f.find("+44 ") == std::string::npos && f.find("+56 ") == std::string::npos,
+              what);
+    }
+    // ---- Stretch candidates: the measured geometry (0.3.6) ----
+    {
+        // A structured picture (not monotone along x) over a 128-wide eye, real 219 (the headset's 0.585).
+        const uint32_t eyeW = 128, realW = 219, rows = 32;
+        const auto pic = [](uint32_t x, uint32_t y) {
+            return 0.5f + 0.3f * static_cast<float>(std::sin(0.37 * x) * std::cos(0.23 * y)) + 0.001f * static_cast<float>(x);
+        };
+        const auto ramp = [](uint32_t x, uint32_t) { return 0.1f + 0.004f * static_cast<float>(x); };
+        // `out`: B from (a, s, x, y, valid). `picture` the source.
+        const auto make = [&](auto&& picture, auto&& out) {
+            std::vector<MeasurePoint> p;
+            for (uint32_t y = 0; y < rows; ++y)
+                for (uint32_t x = 0; x < eyeW; ++x) {
+                    const uint32_t sx = static_cast<uint32_t>((x + 0.5) * realW / eyeW);
+                    MeasurePoint q;
+                    q.a0 = q.aAvg = picture(x, y);
+                    q.s0 = q.sAvg = picture(std::min(sx, eyeW - 1), y);
+                    q.valid = sx < eyeW ? 1.0f : 0.0f;
+                    q.b = out(q.aAvg, q.sAvg, x, y, sx < eyeW);
+                    p.push_back(q);
+                }
+            return p;
+        };
+        struct Case {
+            const char* name;
+            std::vector<MeasurePoint> p;
+            bool sample0;
+            Geometry want;
+            bool byRank;
+        };
+        const auto copy1 = [](float a, float, uint32_t, uint32_t, bool) { return a; };
+        const auto copyS = [](float, float s, uint32_t, uint32_t, bool in) { return in ? s : 1.0f; };
+        const auto tone1 = [](float a, float, uint32_t, uint32_t, bool) { return std::exp(3.0f * a); };
+        const auto toneS = [](float, float s, uint32_t, uint32_t, bool in) { return in ? std::exp(3.0f * s) : 20.0f; };
+        std::vector<Case> cases;
+        cases.push_back({"a copy 1:1", make(pic, copy1), true, Geometry::OneToOne, false});
+        cases.push_back({"a copy squeezed (the room past the eye: 1.0)", make(pic, copyS), true, Geometry::Squeezed, false});
+        cases.push_back({"a tone function 1:1", make(pic, tone1), false, Geometry::OneToOne, true});
+        cases.push_back({"a tone function squeezed", make(pic, toneS), false, Geometry::Squeezed, true});
+        cases.push_back({"a uniform picture", make([](uint32_t, uint32_t) { return 0.9995f; }, copy1), true,
+                         Geometry::LowContrast, false});
+        cases.push_back({"a ramp along x, a tone function squeezed (1:1 and squeezed pictures alike)", make(ramp, toneS),
+                         true, Geometry::Undecided, true});
+        // The stretch that didn't correct it: the eye's own up to x 70, then the texel there over the rest (a reader
+        // that clamps its texel to the asked width, stretched).
+        const auto clamp = [&](float a, float, uint32_t x, uint32_t y, bool) { return x < 70 ? a : pic(69, y); };
+        cases.push_back({"1:1 on the left only (a clamped reader, stretched)", make(pic, clamp), true, Geometry::Neither,
+                         true});
+        for (const Case& c : cases) {
+            const MeasureVerdict v = measure_verdict(c.p.data(), c.p.size(), c.sample0);
+            std::snprintf(what, sizeof(what), "%s: %s", c.name, measure_text(v).c_str());
+            check(v.kind == c.want && (c.want == Geometry::LowContrast || v.byRank == c.byRank), what);
+        }
+        // A colour (the average alone): sample 0 differs from the average, the output is the average.
+        std::vector<MeasurePoint> colour = make(pic, copy1);
+        for (MeasurePoint& q : colour) {
+            q.a0 += 0.2f;
+            q.s0 -= 0.2f;
+        }
+        check(measure_verdict(colour.data(), colour.size(), false).kind == Geometry::OneToOne,
+              "a colour source judged by its samples' average");
+        check(measure_verdict(colour.data(), 10, true).kind == Geometry::Undecided, "too few points: not judged");
+        // The state machine.
+        bool retry = false, gaveUp = false;
+        check(stretch_next(StretchState::Undecided, Geometry::OneToOne, 1, retry, gaveUp) == StretchState::Fine &&
+                  stretch_next(StretchState::Undecided, Geometry::Squeezed, 1, retry, gaveUp) == StretchState::Stretched &&
+                  stretch_next(StretchState::Stretched, Geometry::OneToOne, 1, retry, gaveUp) == StretchState::Verified &&
+                  stretch_next(StretchState::Stretched, Geometry::Neither, 1, retry, gaveUp) == StretchState::Reverted &&
+                  stretch_next(StretchState::Stretched, Geometry::Squeezed, 1, retry, gaveUp) == StretchState::Reverted &&
+                  stretch_next(StretchState::Fine, Geometry::Squeezed, 1, retry, gaveUp) == StretchState::Fine &&
+                  stretch_next(StretchState::Verified, Geometry::Neither, 1, retry, gaveUp) == StretchState::Verified,
+              "undecided -> fine | stretched -> verified | reverted; fine and verified stay");
+        const StretchState low = stretch_next(StretchState::Undecided, Geometry::LowContrast, 3, retry, gaveUp);
+        check(low == StretchState::Undecided && retry && !gaveUp, "low contrast: tried again");
+        const StretchState spent = stretch_next(StretchState::Stretched, Geometry::LowContrast, kStretchMaxTries, retry,
+                                                gaveUp);
+        check(spent == StretchState::Stretched && !retry && gaveUp,
+              "the tries spent: left as it is (stretched, not verified)");
+    }
+    // ---- The stretched copy's exactness (mod_asked_copy.h), as the GPU computes it in float ----
+    {
+        const uint32_t sizes[2][2] = {{2595, 4435}, {200, 360}};
+        for (const auto& sz : sizes) {
+            const uint32_t asked = sz[0], real = sz[1];
+            const float scale = static_cast<float>(asked) / static_cast<float>(real);  // the copy's cbuffer
+            const auto held = [&](uint32_t j) { return static_cast<uint32_t>(std::floor((j + 0.5f) * scale)); };
+            uint32_t wrong = 0, neighbourSame = 0;
+            for (uint32_t i = 0; i < asked; ++i) {
+                const float u = (i + 0.5f) / static_cast<float>(asked);  // a full-screen pass's texture coordinate
+                const auto j = static_cast<uint32_t>(std::floor(u * static_cast<float>(real)));  // floor(u * realW)
+                wrong += held(j) != i ? 1 : 0;
+                neighbourSame += j + 1 < real && held(j + 1) == i ? 1 : 0;  // a filter's "next texel" in source units
+            }
+            std::snprintf(what, sizeof(what), "asked %u, real %u: a reader taking floor(u * real) reads the eye's own texel "
+                                              "at every pixel (%u wrong); its next texel in source units is the same eye "
+                                              "texel at %u of %u pixels (a neighbour-reading filter's limit)",
+                          asked, real, wrong, neighbourSame, asked);
+            check(wrong == 0 && neighbourSame > 0 && neighbourSame < asked, what);
+        }
+    }
+    // ---- The verdict with stretch candidates ----
+    {
+        W0Tally t;
+        t.texturesWidened = 3;
+        t.sceneWidened = t.depthWidened = true;
+        t.sceneFrames = 600;
+        t.postCheck = t.midCheck = 1;
+        t.stretchFine = 3;
+        t.stretchVerified = 1;
+        bool pass = false;
+        std::string line = w0_verdict(t, pass);
+        check(pass && line.find(" 0 dropped, stretch candidates 3 fine / 1 stretched / 0 undecided / 0 reverted -> PASS") !=
+                          std::string::npos,
+              ("every candidate judged: PASS, the counts said: " + line).c_str());
+        t.stretchUndecided = 1;
+        t.stretchReverted = 2;
+        line = w0_verdict(t, pass);
+        check(!pass && line.find("1 stretch candidates not judged yet") != std::string::npos &&
+                  line.find("2 stretch candidates squeezed and not corrected by the stretch") != std::string::npos,
+              ("a candidate undecided or reverted: CHECK: " + line).c_str());
+    }
     // ---- Its identity on this path ----
     check(!ac::kGame.features.multiView && !ac::kGame.features.multiViewSwitch &&
               ac::kGame.qvfrImage == simqvfr::games::QvfrImage::SeparateViews,
