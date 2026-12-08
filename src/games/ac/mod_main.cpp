@@ -23,7 +23,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.6";
+constexpr const char* kVersion = "0.3.7";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -104,11 +104,13 @@ public:
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
                                      "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d, ac_depth_copy_fix %d, "
-                                     "ac_stretch_measure %d, ac_dump_shaders %d",
+                                     "ac_stretch_measure %d, ac_dump_shaders %d, ac_sample_scale %d%s",
                                      l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
                                      s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0,
                                      s.anyBind ? 1 : 0, s.copyFix ? 1 : 0, s.depthCopyFix ? 1 : 0,
-                                     s.stretchMeasure ? 1 : 0, s.dumpShaders ? 1 : 0));
+                                     s.stretchMeasure ? 1 : 0, s.dumpShaders ? 1 : 0, s.sampleScale ? 1 : 0,
+                                     s.sampleScaleFail ? " (ac_sample_scale_fail 1: the twin bound with scale 1, a test)"
+                                                       : ""));
         });
         return ok;
     }
@@ -189,7 +191,8 @@ private:
                                          toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy"),
                                          toggle("ac_widen_any_bind"), toggle("ac_copy_fix"),
                                          toggle("ac_depth_copy_fix"), toggle("ac_stretch_measure"),
-                                         toggle("ac_dump_shaders")));
+                                         toggle("ac_dump_shaders"), toggle("ac_sample_scale"),
+                                         toggle("ac_sample_scale_fail")));
         w0_.save_at(p.at);
     }
     int toggle(const char* key) const {
@@ -215,6 +218,12 @@ private:
             host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
             host_->multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1);
+            // ac_sample_scale (0.3.7): the sample-scale twins and the shaders' declared registers (an older core ignores
+            // both: the stretch alone, as 0.3.6).
+            if (w0_.settings().sampleScale) {
+                host_->multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1);
+                host_->multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1);
+            }
             // ac_dump_shaders (ini only, a developer's): every shader the service sees made written to the captures
             // folder's shaders folder (an older core ignores the option).
             if (w0_.settings().dumpShaders)
@@ -223,10 +232,12 @@ private:
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
                                  "game's existing device adopted at its first call; device creation kept hooked past the "
-                                 "first session; pixel-position and MS-dims twins on, shaders seen made marked%s); the "
+                                 "first session; pixel-position and MS-dims twins on%s, shaders seen made marked%s); the "
                                  "scene twins not bound in W0",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay",
+                                 w0_.settings().sampleScale ? ", sample-scale twins and resource records on (ac_sample_scale)"
+                                                            : "",
                                  w0_.settings().dumpShaders
                                      ? "; ac_dump_shaders 1: every shader seen made written to the captures folder's "
                                        "shaders folder as vs-/ps-<hash>.dxbc"

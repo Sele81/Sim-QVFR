@@ -1220,12 +1220,16 @@ target_link_libraries(ac_w0_adopt_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcomp
 # (measured squeezed: the stretched copy; and 0.3.5's constant trigger with ac_stretch_measure=0); and (variant 3) a
 # reader whose vertex shader asks the widened depth its size and hands texel coordinates down (no constant shows it:
 # measured squeezed, stretched, verified; a clamping one reverted). All PASS but the clamping session, the final
-# byte-identical to the plain run's.
-foreach(_variant IN ITEMS 1 2 3)
+# byte-identical to the plain run's. Variant 4 (0.3.7): Assetto Corsa's side pass as its dumps showed it (a multisampled
+# view sampled through a Texture2D declaration): measured squeezed, drawn by its sample-scale twin, verified, the final
+# byte-identical; a post pass that doesn't declare the widened source NOT READ; the fallback and ac_sample_scale=0.
+foreach(_variant IN ITEMS 1 2 3 4)
   if(_variant EQUAL 1)
     set(_name ac_w0_csp_warp_test)
   elseif(_variant EQUAL 2)
     set(_name ac_w0_csp_real_warp_test)
+  elseif(_variant EQUAL 4)
+    set(_name ac_w0_sample_scale_warp_test)
   else()
     set(_name ac_w0_vs_texel_warp_test)
   endif()
@@ -1803,7 +1807,7 @@ set(SIM_QVFR_GPU_TESTS
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
-  ac_w0_csp_real_warp_test sample_scale_twin_test)
+  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

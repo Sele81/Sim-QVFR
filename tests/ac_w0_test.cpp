@@ -335,6 +335,19 @@ int SIM_QVFR_TEST_MAIN() {
                                                 gaveUp);
         check(spent == StretchState::Stretched && !retry && gaveUp,
               "the tries spent: left as it is (stretched, not verified)");
+        // 0.3.7: a rescalable candidate (its sample-scale twin): squeezed -> rescaled -> verified | the stretch.
+        check(stretch_next(StretchState::Undecided, Geometry::Squeezed, 1, retry, gaveUp, true) == StretchState::Rescaled &&
+                  stretch_next(StretchState::Undecided, Geometry::OneToOne, 1, retry, gaveUp, true) == StretchState::Fine &&
+                  stretch_next(StretchState::Rescaled, Geometry::OneToOne, 1, retry, gaveUp, true) ==
+                      StretchState::RescaleVerified &&
+                  stretch_next(StretchState::Rescaled, Geometry::Squeezed, 1, retry, gaveUp, true) == StretchState::Stretched &&
+                  stretch_next(StretchState::Rescaled, Geometry::Neither, 1, retry, gaveUp, true) == StretchState::Stretched &&
+                  stretch_next(StretchState::RescaleVerified, Geometry::Squeezed, 1, retry, gaveUp, true) ==
+                      StretchState::RescaleVerified &&
+                  stretch_next(StretchState::NotRead, Geometry::Squeezed, 1, retry, gaveUp, true) == StretchState::NotRead,
+              "rescalable: squeezed -> rescaled -> verified | the stretch (the fallback); verified and not read stay");
+        const StretchState lowR = stretch_next(StretchState::Rescaled, Geometry::LowContrast, 2, retry, gaveUp, true);
+        check(lowR == StretchState::Rescaled && retry && !gaveUp, "rescaled, low contrast: tried again");
     }
     // ---- The stretched copy's exactness (mod_asked_copy.h), as the GPU computes it in float ----
     {
@@ -377,6 +390,14 @@ int SIM_QVFR_TEST_MAIN() {
         check(!pass && line.find("1 stretch candidates not judged yet") != std::string::npos &&
                   line.find("2 stretch candidates squeezed and not corrected by the stretch") != std::string::npos,
               ("a candidate undecided or reverted: CHECK: " + line).c_str());
+        // 0.3.7: rescaled-and-verified and not-read candidates pass; the line names them only when there are any.
+        t.stretchUndecided = t.stretchReverted = 0;
+        t.stretchRescaled = 2;
+        t.stretchNotRead = 1;
+        line = w0_verdict(t, pass);
+        check(pass && line.find(" 0 dropped, stretch candidates 3 fine / 1 stretched / 0 undecided / 0 reverted / 2 rescaled "
+                                "/ 1 not read -> PASS") != std::string::npos,
+              ("rescaled and not-read candidates: PASS, counted: " + line).c_str());
     }
     // ---- Its identity on this path ----
     check(!ac::kGame.features.multiView && !ac::kGame.features.multiViewSwitch &&

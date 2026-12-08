@@ -217,8 +217,10 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
 }
 
 void W0::release_caches() {
-    for (auto& [ps, info] : psInfo_)
+    for (auto& [ps, info] : psInfo_) {
         release(info.twin);
+        release(info.scaleTwin);
+    }
     psInfo_.clear();
     vsInfo_.clear();
 }
@@ -247,6 +249,9 @@ void W0::detach() {
     release(scratch_);
     release(dimsCb_);
     dimsUploaded_.clear();
+    release(scaleCb_);
+    scaleUploaded_.clear();
+    scaleDraw_ = false;
     for (CameraRead& r : cameraReads_)
         release(r.staging);
     cameraReads_.clear();
@@ -389,8 +394,10 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     const uint64_t psGen = count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION),
                    vsGen = count(host_, SQVFR_MVS_COUNT_SHADER_GENERATION);
     if (psGen != psGeneration_) {
-        for (auto& [ps, info] : psInfo_)
+        for (auto& [ps, info] : psInfo_) {
             release(info.twin);
+            release(info.scaleTwin);
+        }
         psInfo_.clear();
         psGeneration_ = psGen;
     }
@@ -477,6 +484,8 @@ W0Tally W0::tally() const {
             case StretchState::Fine: ++t.stretchFine; break;
             case StretchState::Verified: ++t.stretchVerified; break;
             case StretchState::Reverted: ++t.stretchReverted; break;
+            case StretchState::RescaleVerified: ++t.stretchRescaled; break;
+            case StretchState::NotRead: ++t.stretchNotRead; break;
             default: ++t.stretchUndecided; break;
         }
     }
@@ -632,19 +641,26 @@ void W0::summary() {
                            : " (none: GetDesc is not how the real size leaks)",
                       settings_.depthCopyFix ? 1 : 0, u(stretchDraws_), u(stretchCopies_), real, asked, neither, unread));
     if (settings_.depthCopyFix && settings_.stretchMeasure) {
-        unsigned fine = 0, stretched = 0, verifying = 0, undecided = 0, reverted = 0;
+        unsigned fine = 0, stretched = 0, verifying = 0, undecided = 0, reverted = 0, rescaled = 0, rescaling = 0,
+                 notRead = 0;
         for (const Candidate& c : candidates_)
-            (c.state == StretchState::Fine       ? fine
-             : c.state == StretchState::Verified ? stretched
-             : c.state == StretchState::Stretched ? verifying
-             : c.state == StretchState::Reverted ? reverted
-                                                 : undecided) += 1;
+            (c.state == StretchState::Fine              ? fine
+             : c.state == StretchState::Verified        ? stretched
+             : c.state == StretchState::Stretched       ? verifying
+             : c.state == StretchState::Reverted        ? reverted
+             : c.state == StretchState::RescaleVerified ? rescaled
+             : c.state == StretchState::Rescaled        ? rescaling
+             : c.state == StretchState::NotRead         ? notRead
+                                                        : undecided) += 1;
         const double perFrame = s.sceneFrames ? 1.0 / static_cast<double>(s.sceneFrames) : 0.0;
         log(printf_string("summary frame %llu: stretch candidates (ac_stretch_measure 1, session %u): %zu: %u judged fine, %u "
-                          "stretched and verified, %u stretched and verifying, %u undecided, %u reverted; stretched "
+                          "stretched and verified, %u stretched and verifying, %u undecided, %u reverted; %u not read, %u "
+                          "rescaled by their sample-scale twin and verified, %u rescaled and verifying, twin draws %.2f a "
+                          "frame (ac_sample_scale %d); stretched "
                           "draws %.2f a frame, stretched copies %.2f made / %.2f reused a frame, their CPU time %.3f ms a "
                           "frame, the copies' GPU time %s; measures %llu since the last summary",
                           u(current_), sessions_, candidates_.size(), fine, stretched, verifying, undecided, reverted,
+                          notRead, rescaled, rescaling, s.scaleDraws * perFrame, settings_.sampleScale ? 1 : 0,
                           s.stretchDraws * perFrame, s.stretchCopies * perFrame, s.stretchReused * perFrame,
                           frames ? s.stretchIssueMs / frames : 0.0,
                           copies_.gpu_timings()
@@ -858,7 +874,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         release(vs);
         release(ps);
     }
-    stretchDraw_ = stretchMeasured_ = false;
+    stretchDraw_ = stretchMeasured_ = scaleDraw_ = false;
     measureCandidate_ = -1;
     if (sceneWide_.widened || depthWide_.widened)
         dims_check(context);
@@ -923,9 +939,28 @@ const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
     info.positionTwin = SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewPixelPositionTwin, &ps2, &position)) && position;
     if (position)
         position->Release();
+    // 0.3.7: the registers it declares, those it samples through a Texture2D declaration, its sample-scale twin.
+    sqvfr::MultiViewShaderResources resources;
+    UINT resourcesSize = sizeof(resources);
+    if (SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewShaderResources, &resourcesSize, &resources)) &&
+        resourcesSize >= sizeof(resources)) {
+        info.resourcesKnown = true;
+        std::memcpy(info.declared, resources.declared, sizeof(info.declared));
+    }
+    UINT scaleSize = sizeof(info.scaleRegisters);
+    if (SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewSampleScaleRegisters, &scaleSize, info.scaleRegisters)) &&
+        scaleSize == sizeof(info.scaleRegisters)) {
+        UINT ts = sizeof(info.scaleTwin);
+        if (FAILED(ps->GetPrivateData(sqvfr::kMultiViewSampleScaleTwin, &ts, &info.scaleTwin)))
+            info.scaleTwin = nullptr;
+    } else {
+        std::memset(info.scaleRegisters, 0, sizeof(info.scaleRegisters));
+    }
     if (psInfo_.size() >= kCacheMax) {
-        for (auto& [p, i] : psInfo_)
+        for (auto& [p, i] : psInfo_) {
             release(i.twin);
+            release(i.scaleTwin);
+        }
         psInfo_.clear();
     }
     return psInfo_.emplace(ps, info).first->second;
@@ -1085,6 +1120,44 @@ void W0::dims_check(ID3D11DeviceContext* context) {
     if (sinceSummary_.dimsPasses.find(where) == std::string::npos && sinceSummary_.dimsPasses.size() < 400)
         sinceSummary_.dimsPasses += (sinceSummary_.dimsPasses.empty() ? "" : "; ") + where;
     check_before(context, nullptr);
+}
+
+bool W0::bind_scale_twin(ID3D11DeviceContext* context, ID3D11PixelShader* twin, const Candidate& c) {
+    if (!twin || swapped_ || !device_)
+        return false;
+    // Each widened source's row: asked / real (ac_sample_scale_fail: every row 1, the twin repairing nothing).
+    sqvfr::MultiViewPixelConstantsScaled k = {};
+    if (!settings_.sampleScaleFail)
+        for (uint32_t i = 0; i < c.nSources; ++i) {
+            const StretchSource& s = c.sources[i];
+            sqvfr::multi_view_sample_scale(k, s.slot, s.w.askedW, s.w.askedH, s.w.w, s.w.h);
+        }
+    if (!scaleCb_) {
+        D3D11_BUFFER_DESC bd = {sizeof(k), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(device_->CreateBuffer(&bd, nullptr, &scaleCb_)))
+            scaleCb_ = nullptr;
+    }
+    if (!scaleCb_)
+        return false;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&k);
+    if (scaleUploaded_.size() != sizeof(k) || std::memcmp(scaleUploaded_.data(), bytes, sizeof(k)) != 0) {
+        context->UpdateSubresource(scaleCb_, 0, nullptr, &k, 0, 0);
+        scaleUploaded_.assign(bytes, bytes + sizeof(k));
+    }
+    // The game's pixel shader (with its class instances) and pixel slot kept for draw_after (restore); the twin bound.
+    ID3D11ClassInstance* instances[16] = {};
+    UINT n = 16;
+    ID3D11PixelShader* ps = nullptr;
+    context->PSGetShader(&ps, instances, &n);
+    prevPs_ = ps;
+    std::memcpy(prevInstances_, instances, sizeof(instances));
+    prevInstanceCount_ = n;
+    prevCb_ = nullptr;
+    context->PSGetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    context->PSSetConstantBuffers(kPixelSlot, 1, &scaleCb_);
+    context->PSSetShader(twin, instances, n);
+    swapped_ = true;
+    return true;
 }
 
 std::string W0::pass_kind() const {
@@ -1748,6 +1821,7 @@ void W0::self_check(ID3D11DeviceContext* context) {
         midGrid_ = GridKind::Pending;
     }
     const char* how = !mid                     ? "drawn by its MS-dims twin"
+                      : scaleDraw_             ? "measured squeezed, drawn by its sample-scale twin (ac_sample_scale)"
                       : swapped_               ? "drawn by its MS-dims twin"
                       : stretchDraw_ && stretchMeasured_ ? "measured squeezed, reading W0's stretched copy "
                                                            "(ac_depth_copy_fix, ac_stretch_measure)"

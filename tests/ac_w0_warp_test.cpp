@@ -28,6 +28,13 @@
 // their shaders' hashes and facts (resinfo on MS in the VS), the constants dump's lines are whole; ac_dump_shaders=1 has
 // the core write the shaders' bytecode (identical to the creation bytes). A second session (re-learned) with a reader
 // that clamps its texel to the asked width: squeezed, not corrected by the stretch: reverted, CHECK.
+// ac_w0_sample_scale_warp_test (SQVFR_AC_W0_CSP=4, 0.3.7): the mid-scene copy as the headset's dumps showed Assetto
+// Corsa's side passes (PS 6acbc1cc / 14376b0f): the multisampled depth's view bound where the pixel shader declares a
+// plain Texture2D, sampled at TEXCOORD (read as a texture of the REAL width: squeezed). Measured squeezed, drawn by its
+// sample-scale twin (the core's SQVFR_MVS_SAMPLE_SCALE_TWINS: the UV scaled to the eye's part, no copy), measured 1:1
+// (verified), the final byte-identical, PASS; a post pass that leaves the widened depth bound at a register its shader
+// doesn't declare (PS 1e3ccbec's shape) is NOT READ, never measured. Then ac_sample_scale_fail=1 (the twin bound with
+// scale 1): squeezed with the twin, the stretch takes over and is verified; and ac_sample_scale=0: 0.3.6's stretch alone.
 // Every variant: the post's tone-weighted resolve (a candidate reading the widened colour by SV_Position) judged 1:1.
 #include <windows.h>
 #include <d3d11.h>
@@ -137,6 +144,14 @@ float ClampCopy(VT v) : SV_Target {
     for (int s = 0; s < 4; ++s) d += depth.Load(p, s);
     return d * 0.25;
 }
+// Assetto Corsa's side pass (its PS 6acbc1cc): the multisampled depth's view through a Texture2D declaration, sampled at
+// TEXCOORD with a linear sampler.
+Texture2D<float> sdepth : register(t1);
+SamplerState lin : register(s5);
+float SampleCopy(V v) : SV_Target { return sdepth.SampleLevel(lin, v.uv, 0); }
+// Its post pass that leaves the widened depth bound at t1 and declares t0 alone (its PS 1e3ccbec).
+Texture2D<float4> hdr : register(t0);
+float4 Gamma(V v) : SV_Target { return pow(saturate(hdr.SampleLevel(lin, v.uv, 0) * 0.8), 1.0 / 2.2); }
 // A scene with structure in its depth (SV_Depth, not a plane), uniform while flat.x is 1 (low contrast).
 cbuffer cbFlat : register(b1) { float4 flat; };
 struct SceneDepthOut { float4 colour : SV_Target0; float4 mask : SV_Target1; float depth : SV_Depth; };
@@ -179,6 +194,12 @@ struct Game {
     ComPtr<ID3D11VertexShader> sideVs;
     ComPtr<ID3D11PixelShader> texelPs, clampPs;
     ComPtr<ID3D11Buffer> clampCb, flatCb;
+    // Variant 4: the side pass sampling the depth through a Texture2D declaration, the post pass not declaring it, their
+    // sampler and the post pass's target.
+    ComPtr<ID3D11PixelShader> samplePs, gammaPs;
+    ComPtr<ID3D11SamplerState> linear;
+    ComPtr<ID3D11Texture2D> bright;
+    ComPtr<ID3D11RenderTargetView> brightRtv;
     bool clamp = false;
     int flatFrames = 0, frames = 0;
     GetDescFn cachedGetDesc = nullptr;  // d3d11's GetDesc as a texture's vtable names it, called directly (CSP-style)
@@ -252,6 +273,23 @@ struct Game {
              SUCCEEDED(d->CreateBuffer(&kd, &init, &clampCb)) && SUCCEEDED(d->CreateBuffer(&kd, nullptr, &flatCb));
         if (ok)
             sidePs = clamp ? clampPs.Get() : texelPs.Get();
+#elif SQVFR_AC_W0_CSP == 4
+        const auto sc = compile("SampleCopy", "ps_5_0"), gm = compile("Gamma", "ps_5_0"),
+                   sdp = compile("SceneDepth", "ps_5_0");
+        D3D11_BUFFER_DESC kd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_SAMPLER_DESC smp = {};
+        smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        smp.MaxLOD = D3D11_FLOAT32_MAX;
+        scenePs.Reset();
+        ok = ok && !sc.empty() && !gm.empty() && !sdp.empty() &&
+             SUCCEEDED(d->CreatePixelShader(sc.data(), sc.size(), nullptr, &samplePs)) &&
+             SUCCEEDED(d->CreatePixelShader(gm.data(), gm.size(), nullptr, &gammaPs)) &&
+             SUCCEEDED(d->CreatePixelShader(sdp.data(), sdp.size(), nullptr, &scenePs)) &&
+             SUCCEEDED(d->CreateSamplerState(&smp, &linear)) && SUCCEEDED(d->CreateBuffer(&kd, nullptr, &flatCb)) &&
+             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, bright, &brightRtv);
+        if (ok)
+            sidePs = samplePs.Get();
 #elif SQVFR_AC_W0_CSP
         const auto csp = compile("CspCopy", "ps_5_0");
         D3D11_BUFFER_DESC cd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -295,6 +333,10 @@ struct Game {
             c->PSSetConstantBuffers(1, 1, &fb);
         }
         ++frames;
+        if (linear) {  // variant 4's sampler (the game's samLinearSimple at s5)
+            ID3D11SamplerState* s = linear.Get();
+            c->PSSetSamplers(5, 1, &s);
+        }
         const float black[4] = {0, 0, 0, 0};
         ID3D11ShaderResourceView* none[5] = {};
         for (int eye = 0; eye < 2; ++eye) {
@@ -354,6 +396,15 @@ struct Game {
             c->PSSetShaderResources(0, 1, s);
             draw(resolvePs.Get());
             c->PSSetShaderResources(0, 5, none);
+            if (gammaPs) {  // variant 4: a post pass reading t0, the widened depth left bound at t1 (not declared)
+                r = brightRtv.Get();
+                c->OMSetRenderTargets(1, &r, nullptr);
+                viewport();
+                ID3D11ShaderResourceView* gs[] = {resolveSrv.Get(), depthSrv.Get()};
+                c->PSSetShaderResources(0, 2, gs);
+                draw(gammaPs.Get());
+                c->PSSetShaderResources(0, 5, none);
+            }
             // The post's own depth copy (CSP's: a shader seen made, drawn by its twin).
             r = postCopyRtv.Get();
             c->OMSetRenderTargets(1, &r, nullptr);
@@ -626,6 +677,57 @@ int SIM_QVFR_TEST_MAIN() {
                                                       "%zu of %zu bytes of its final differ from the plain run's",
                   controlDiffer, squashed.size());
     check(controlDiffer > squashed.size() / 4, control_what);
+#if SQVFR_AC_W0_CSP == 4
+    // ac_sample_scale_fail=1 (the twin bound with scale 1, repairing nothing): squeezed with the twin, the stretch takes
+    // over and is verified; then ac_sample_scale=0: 0.3.6's stretch alone (no twin, no "not read").
+    for (int pass = 0; pass < 2; ++pass) {
+        const size_t before = log_text().size();
+        WritePrivateProfileStringW(L"mod_ac", pass == 0 ? L"ac_sample_scale_fail" : L"ac_sample_scale", pass == 0 ? L"1" : L"0",
+                                   ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game v;
+        v.d = device.Get();
+        v.c = context.Get();
+        v.W = W;
+        v.H = H;
+        check(v.make() && widened(host, v.depth.Get(), wc), "a fresh game: widened targets");
+        for (int f = 0; f < 40; ++f) {
+            v.frame();
+            a->frame_end();
+        }
+        const std::vector<uint8_t> fin = v.read(v.finalTex[0].Get());
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", pass == 0 ? L"ac_sample_scale_fail" : L"ac_sample_scale", nullptr, ini.c_str());
+        const std::string l = log_text().substr(before);
+        const auto lHas = [&](const char* s) { return l.find(s) != std::string::npos; };
+        size_t off = 0;
+        for (size_t i = 0; i < fin.size() && i < stock.size(); ++i)
+            off += fin[i] != stock[i];
+        char passWhat[320];
+        if (pass == 0) {
+            std::snprintf(passWhat, sizeof(passWhat), "ac_sample_scale_fail=1: rescaled, measured squeezed with the twin, "
+                                                      "the stretch takes over and is verified (%zu of %zu final bytes off "
+                                                      "the plain run's)",
+                          off, fin.size());
+            check(lHas("=> RESCALED (its sample-scale twin, verifying): its draws use its sample-scale twin") &&
+                      lHas("(try 1, with its sample-scale twin): ") &&
+                      lHas("=> STRETCHED (verifying): the twin didn't correct it: the fallback, its draws read W0's "
+                           "stretched copy of each widened source from now on") &&
+                      lHas("(try 1, with the stretch): ") && lHas("=> STRETCHED (verified 1:1)"),
+                  passWhat);
+        } else {
+            std::snprintf(passWhat, sizeof(passWhat), "ac_sample_scale=0: 0.3.6's stretch alone (verified), no twin, the "
+                                                      "post pass measured like any candidate (%zu of %zu final bytes off)",
+                          off, fin.size());
+            check(lHas("ac_sample_scale 0") &&
+                  lHas("=> STRETCHED (verifying): its draws read W0's stretched copy of each widened source from now on") &&
+                      lHas("=> STRETCHED (verified 1:1)") && !lHas("RESCALED") && !lHas("NOT READ") &&
+                      !lHas("its sample-scale twin"),
+                  passWhat);
+        }
+    }
+#endif
 #if SQVFR_AC_W0_CSP == 2
     // 0.3.5's trigger kept for comparison (ac_stretch_measure=0): the real width found in the reader's constants turns
     // the stretch on (no candidate measured); the final still the plain run's.
@@ -910,6 +1012,9 @@ int SIM_QVFR_TEST_MAIN() {
 #if SQVFR_AC_W0_CSP == 1
               has(" through / 0 replaced / 0 dropped, stretch candidates 2 fine / 0 stretched / 0 undecided / 0 reverted -> "
                   "PASS (post copy, mid-scene copy)"),
+#elif SQVFR_AC_W0_CSP == 4
+              has(" through / 0 replaced / 0 dropped, stretch candidates 1 fine / 0 stretched / 0 undecided / 0 reverted / "
+                  "1 rescaled / 1 not read -> PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
 #else
               has(" through / 0 replaced / 0 dropped, stretch candidates 1 fine / 1 stretched / 0 undecided / 0 reverted -> "
                   "PASS (post copy, mid-scene copy, negative control FAIL as it must)"),
@@ -933,6 +1038,31 @@ int SIM_QVFR_TEST_MAIN() {
     check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, W0 changed nothing it reads) "
               "reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160 (widened, bind 0x8)"),
           "the mid-scene check: the CSP-style reader's draw as the game bound it");
+#elif SQVFR_AC_W0_CSP == 4
+    check(has(" [sample/gather] VS ") &&
+              has("its pixel shader samples it through a Texture2D declaration and has its sample-scale twin (squeezed -> "
+                  "the twin, the stretch the fallback)") &&
+              has("=> RESCALED (its sample-scale twin, verifying): its draws use its sample-scale twin from now on (the UV "
+                  "scaled to the eye's part, no copy)") &&
+              has("(try 1, with its sample-scale twin): ") && has("=> RESCALED (its sample-scale twin, verified 1:1)") &&
+              has("=> FINE (1:1, untouched)"),
+          "the sampling reader measured squeezed, drawn by its sample-scale twin, measured 1:1 with it (verified); the "
+          "resolve judged 1:1");
+    check(has("eye 0 post, R16G16B16A16_FLOAT x1 200x160 <- t1 R32_FLOAT view of a widened R32_TYPELESS x4 360x160 "
+              "(asked 200x160) (one value a texel): its pixel shader declares none of these registers (the core's resource "
+              "record), so nothing it draws reads them => NOT READ (its pixel shader doesn't declare the widened source: "
+              "fine)"),
+          "the post pass that leaves the widened depth bound at t1 and declares t0 alone: NOT READ, never measured");
+    check(has("the mid-scene depth copy (the side pass the soft particles read) (eye 0, measured squeezed, drawn by its "
+              "sample-scale twin (ac_sample_scale)) reading t1 R32_FLOAT view of R32_TYPELESS x4 360x160"),
+          "the mid-scene check: the reader's draw by its sample-scale twin");
+    check(has(" judged fine, 0 stretched and verified, 0 stretched and verifying, 0 undecided, 0 reverted; 1 not read, 1 "
+              "rescaled by their sample-scale twin and verified, 0 rescaled and verifying, twin draws ") &&
+              has("frame (ac_sample_scale 1); stretched draws 0.00 a frame, stretched copies 0.00 made"),
+          "the summary: the twin's draws, no stretched copy at all");
+    check(host.multi_view_shaders_count(SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS) > 0 &&
+              host.multi_view_shaders_count(SQVFR_MVS_COUNT_SHADER_RESOURCES) > 0,
+          "the core made sample-scale twins and resource records (the mod asked for both)");
 #else
 #if SQVFR_AC_W0_CSP == 2
     check(has("PS cb slot 10 (32 bytes): f 0 0 1 1 360 160 0 0 | i ") &&

@@ -180,8 +180,13 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
     constexpr UINT kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
     ID3D11ShaderResourceView* srvs[kSlots] = {};
     context->PSGetShaderResources(0, kSlots, srvs);
-    StretchSource found[4];
-    uint32_t nFound = 0;
+    StretchSource found[4], unread[4];
+    uint32_t nFound = 0, nUnread = 0;
+    // 0.3.7 (ac_sample_scale, the core's resource record): a widened source at a register the pixel shader doesn't
+    // declare is never read by it: kept apart (a candidate of those alone is NOT READ, never measured).
+    const auto declares = [&](uint32_t slot) {
+        return !settings_.sampleScale || !psi.resourcesKnown || ((psi.declared[slot / 32] >> (slot % 32)) & 1) != 0;
+    };
     for (uint32_t slot = 0; slot < kSlots && nFound < 4; ++slot) {
         if (!srvs[slot])
             continue;
@@ -192,9 +197,21 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         ID3D11Resource* res = nullptr;
         srvs[slot]->GetResource(&res);
         const Widened w = widened_of(res);
-        if (w.widened)
-            found[nFound++] = {slot, res, w, static_cast<uint32_t>(sd.Format), one_channel(sd.Format)};
+        if (w.widened) {
+            const StretchSource s = {slot, res, w, static_cast<uint32_t>(sd.Format), one_channel(sd.Format)};
+            if (declares(slot))
+                found[nFound++] = s;
+            else if (nUnread < 4)
+                unread[nUnread++] = s;
+        }
         let_go(res);  // compared only from here (the view holds it while bound)
+    }
+    // A candidate whose widened sources its shader reads none of: not read (one line when first seen, never measured).
+    const bool notRead = !nFound && nUnread;
+    if (notRead) {
+        nFound = nUnread;
+        std::copy(unread, unread + nUnread, found);
+        nUnread = 0;
     }
     const auto done = [&] {
         for (ID3D11ShaderResourceView*& v : srvs)
@@ -250,15 +267,41 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         }
         k.what = printf_string("%s, %s x1 %ux%u <- %s", pass_kind().c_str(), format_name(boundFormat_).c_str(), boundW_,
                                boundH_, reads.c_str());
-        log(printf_string("session %u: stretch candidate %u: %s; pixel shader %p, vertex shader %p (%s, %u vertices); %s: "
-                          "measured right after its draw (its output against the source's eye part at 1:1 and squeezed "
-                          "to %.3f of its width)",
-                          sessions_, k.id, shader_names(&psi, vs ? &vsi : nullptr).c_str(), static_cast<const void*>(ps),
-                          static_cast<const void*>(vs),
-                          entry == SQVFR_D3D11_DRAW ? "Draw" : entry == SQVFR_D3D11_DRAW_INDEXED ? "DrawIndexed"
-                                                                                                 : "an instanced draw",
-                          count, k.what.c_str(),
-                          found[0].w.w ? static_cast<double>(found[0].w.askedW) / found[0].w.w : 0.0));
+        // 0.3.7: its sources all sampled through a Texture2D declaration, a twin there: squeezed -> its twin.
+        k.rescalable = settings_.sampleScale && !notRead && psi.scaleTwin != nullptr;
+        for (uint32_t i = 0; i < nFound && k.rescalable; ++i)
+            k.rescalable = ((psi.scaleRegisters[found[i].slot / 32] >> (found[i].slot % 32)) & 1) != 0;
+        std::string unreadText;
+        for (uint32_t i = 0; i < nUnread; ++i)
+            unreadText += printf_string("%st%u", i ? ", " : "", unread[i].slot);
+        const std::string how =
+            !settings_.sampleScale ? std::string()
+            : !psi.resourcesKnown  ? std::string("; its declared registers not known (no resource record: an older core)")
+            : printf_string("; its pixel shader %s%s%s", k.rescalable ? "samples it through a Texture2D declaration and "
+                                                                       "has its sample-scale twin (squeezed -> the twin, "
+                                                                       "the stretch the fallback)"
+                                                         : "has no sample-scale twin for it (squeezed -> the stretch)",
+                            unreadText.empty() ? "" : "; not declared by it (never read): ", unreadText.c_str());
+        if (notRead) {
+            k.state = StretchState::NotRead;
+            log(printf_string("session %u: stretch candidate %u: %s; pixel shader %p, vertex shader %p; %s: its pixel shader "
+                              "declares none of these registers (the core's resource record), so nothing it draws reads "
+                              "them => %s",
+                              sessions_, k.id, shader_names(&psi, vs ? &vsi : nullptr).c_str(),
+                              static_cast<const void*>(ps), static_cast<const void*>(vs), k.what.c_str(),
+                              stretch_state_name(k.state)));
+        } else {
+            log(printf_string("session %u: stretch candidate %u: %s; pixel shader %p, vertex shader %p (%s, %u vertices); "
+                              "%s: measured right after its draw (its output against the source's eye part at 1:1 and "
+                              "squeezed to %.3f of its width)%s",
+                              sessions_, k.id, shader_names(&psi, vs ? &vsi : nullptr).c_str(),
+                              static_cast<const void*>(ps), static_cast<const void*>(vs),
+                              entry == SQVFR_D3D11_DRAW         ? "Draw"
+                              : entry == SQVFR_D3D11_DRAW_INDEXED ? "DrawIndexed"
+                                                                  : "an instanced draw",
+                              count, k.what.c_str(),
+                              found[0].w.w ? static_cast<double>(found[0].w.askedW) / found[0].w.w : 0.0, how.c_str()));
+        }
         candidates_.push_back(k);
         c = &candidates_.back();
     }
@@ -268,7 +311,9 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         measureFrameCounted_ = current_;
         measuresThisFrame_ = 0;
     }
-    if ((c->state == StretchState::Undecided || c->state == StretchState::Stretched) && !c->inFlight &&
+    if ((c->state == StretchState::Undecided || c->state == StretchState::Stretched ||
+         c->state == StretchState::Rescaled) &&
+        !c->inFlight &&
         current_ >= c->nextFrame && measuresThisFrame_ < kMaxMeasuresAFrame && measures_.size() < kMaxMeasuresPending) {
         measureCandidate_ = static_cast<int>(c - candidates_.data());
         let_go(measureSrv_);
@@ -281,6 +326,14 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
             c->dumped = true;
             cb_dump(context, ps, printf_string("stretch candidate %u", c->id), false, vs);
         }
+    }
+    // Rescaled (0.3.7): its sample-scale twin bound for this draw, each source's row asked / real (no copy).
+    if ((c->state == StretchState::Rescaled || c->state == StretchState::RescaleVerified) &&
+        bind_scale_twin(context, psi.scaleTwin, *c)) {
+        scaleDraw_ = true;
+        ++c->scaledDraws;
+        ++counts_.scaleDraws;
+        ++sinceSummary_.scaleDraws;
     }
     // Stretched: each widened source's stretched copy (the eye's part over the whole real size) for this draw.
     if (c->state == StretchState::Stretched || c->state == StretchState::Verified) {
@@ -534,9 +587,11 @@ void W0::read_measures(ID3D11DeviceContext* context) {
             bool retry = false, gaveUp = false;
             const Geometry g = read ? v.kind : Geometry::Undecided;
             const StretchState before = c->state;
-            const StretchState after = stretch_next(before, g, c->tries, retry, gaveUp);
+            const StretchState after = stretch_next(before, g, c->tries, retry, gaveUp, c->rescalable);
             const std::string numbers = read ? measure_text(v) : std::string("couldn't be read back");
-            const char* how = before == StretchState::Stretched ? "with the stretch" : "as the game draws it";
+            const char* how = before == StretchState::Stretched  ? "with the stretch"
+                              : before == StretchState::Rescaled ? "with its sample-scale twin"
+                                                                 : "as the game draws it";
             if (after == StretchState::Reverted) {
                 log(printf_string("session %u: stretch did not correct candidate %u (%s): measure at scene frame %llu (try "
                                   "%u, %s): %s => the stretch OFF again: %s",
@@ -548,6 +603,12 @@ void W0::read_measures(ID3D11DeviceContext* context) {
                                   stretch_state_name(after),
                                   after == StretchState::Stretched && before == StretchState::Undecided
                                       ? ": its draws read W0's stretched copy of each widened source from now on"
+                                  : after == StretchState::Rescaled
+                                      ? ": its draws use its sample-scale twin from now on (the UV scaled to the eye's "
+                                        "part, no copy)"
+                                  : after == StretchState::Stretched && before == StretchState::Rescaled
+                                      ? ": the twin didn't correct it: the fallback, its draws read W0's stretched copy "
+                                        "of each widened source from now on"
                                   : retry  ? printf_string(": tried again in %u frames", kStretchRetryFrames).c_str()
                                   : gaveUp ? printf_string(": no judgement after %u tries, left as it is (CHECK)",
                                                            kStretchMaxTries).c_str()

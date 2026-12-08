@@ -74,6 +74,14 @@
       "enable_if": { "key": "ac_depth_copy_fix", "equals": true }
     },
     {
+      "key": "ac_sample_scale",
+      "type": "toggle",
+      "label": "Repair squeezed passes in their shader",
+      "help": "A pass found squeezed that samples the widened buffer by screen coordinates draws with a copy of its own shader whose coordinates are scaled to the eye's part: exact, and no copy of the buffer each frame. The stretch stays the fallback when that measures wrong. Off: the stretch alone, for comparison. Takes effect at the game's next start.",
+      "default": true,
+      "enable_if": { "key": "ac_stretch_measure", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",

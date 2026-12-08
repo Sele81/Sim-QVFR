@@ -40,14 +40,25 @@ struct W0Settings {
                                   // width found in the pixel shader's constants), for comparison
     bool dumpShaders = false;     // ac_dump_shaders (ini only, a developer's): the core writes every shader it sees made
                                   // to the captures folder's shaders\ (SQVFR_MVS_DUMP_SHADERS), for offline study
+    bool sampleScale = true;      // ac_sample_scale (0.3.7): a candidate measured squeezed whose pixel shader samples the
+                                  // widened source through a Texture2D declaration draws with its sample-scale twin (the
+                                  // UV scaled to the eye's part: exact, no copy), measured again, the stretch the
+                                  // fallback; and a widened source its pixel shader doesn't declare is "not read" (no
+                                  // measure). 0: 0.3.6's stretch alone, for A/B
+    bool sampleScaleFail = false; // ac_sample_scale_fail (ini only, a test of the fallback): the twin bound with scale 1
+                                  // (no repair): measured squeezed again, the stretch takes over
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
 inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1,
                               int anyBind = -1, int copyFix = -1, int depthCopyFix = -1, int stretchMeasure = -1,
-                              int dumpShaders = -1) {
+                              int dumpShaders = -1, int sampleScale = -1, int sampleScaleFail = -1) {
     W0Settings s;
+    if (sampleScale >= 0)
+        s.sampleScale = sampleScale != 0;
+    if (sampleScaleFail >= 0)
+        s.sampleScaleFail = sampleScaleFail != 0;
     if (stretchMeasure >= 0)
         s.stretchMeasure = stretchMeasure != 0;
     if (dumpShaders >= 0)
@@ -574,26 +585,44 @@ inline std::string measure_text(const MeasureVerdict& v) {
 // copy bound for its draws, verifying) -> Verified (1:1 with the stretch) | Reverted (still not 1:1: the stretch off
 // again, CHECK). Low contrast or a draw that can't be told is tried again after kStretchRetryFrames, at most
 // kStretchMaxTries times per state (then it stays Undecided, or Stretched unverified: both CHECK).
-enum class StretchState { Undecided = 0, Fine = 1, Stretched = 2, Verified = 3, Reverted = 4 };
+//
+// 0.3.7 (ac_sample_scale): a candidate whose every widened source sits at a register its pixel shader samples through a
+// plain Texture2D declaration (the service's kMultiViewSampleScaleRegisters) and that has a sample-scale twin goes
+// Undecided -> Rescaled (squeezed: the twin bound, the UV scaled to the eye's part, no copy; verifying) -> RescaleVerified
+// (1:1 with the twin) | Stretched (still not 1:1: the stretch takes over, verified as above). A candidate whose widened
+// sources are all at registers its pixel shader doesn't declare (kMultiViewShaderResources) is NotRead: nothing reads
+// them, never measured (a copy of a source declares it).
+enum class StretchState {
+    Undecided = 0, Fine = 1, Stretched = 2, Verified = 3, Reverted = 4, Rescaled = 5, RescaleVerified = 6, NotRead = 7
+};
 inline const char* stretch_state_name(StretchState s) {
     switch (s) {
         case StretchState::Fine: return "FINE (1:1, untouched)";
         case StretchState::Stretched: return "STRETCHED (verifying)";
         case StretchState::Verified: return "STRETCHED (verified 1:1)";
         case StretchState::Reverted: return "REVERTED (the stretch didn't correct it: CHECK)";
+        case StretchState::Rescaled: return "RESCALED (its sample-scale twin, verifying)";
+        case StretchState::RescaleVerified: return "RESCALED (its sample-scale twin, verified 1:1)";
+        case StretchState::NotRead: return "NOT READ (its pixel shader doesn't declare the widened source: fine)";
         default: return "undecided (left as it is)";
     }
 }
 inline constexpr uint32_t kStretchMaxTries = 20, kStretchRetryFrames = 30;
 // The next state after a measure that judged `g`; `tries` the tries in this state so far, this one counted. `retry`: try
-// again later; `gaveUp`: the tries are spent.
-inline StretchState stretch_next(StretchState s, Geometry g, uint32_t tries, bool& retry, bool& gaveUp) {
+// again later; `gaveUp`: the tries are spent. `rescalable`: the candidate's twin can repair it (squeezed -> Rescaled).
+inline StretchState stretch_next(StretchState s, Geometry g, uint32_t tries, bool& retry, bool& gaveUp,
+                                 bool rescalable = false) {
     retry = gaveUp = false;
     if (s == StretchState::Undecided) {
         if (g == Geometry::OneToOne)
             return StretchState::Fine;
         if (g == Geometry::Squeezed)
-            return StretchState::Stretched;
+            return rescalable ? StretchState::Rescaled : StretchState::Stretched;
+    } else if (s == StretchState::Rescaled) {
+        if (g == Geometry::OneToOne)
+            return StretchState::RescaleVerified;
+        if (g == Geometry::Squeezed || g == Geometry::Neither)
+            return StretchState::Stretched;  // the fallback: the stretch, measured again
     } else if (s == StretchState::Stretched) {
         if (g == Geometry::OneToOne)
             return StretchState::Verified;
@@ -636,6 +665,8 @@ struct W0Tally {
     // Stretch candidates (0.3.6, ac_stretch_measure): judged 1:1 (left alone), squeezed and verified 1:1 with the
     // stretch, not judged yet (or stretched, not verified yet), and squeezed but not corrected by it (the stretch off).
     uint64_t stretchFine = 0, stretchVerified = 0, stretchUndecided = 0, stretchReverted = 0;
+    // 0.3.7: verified 1:1 with the sample-scale twin, and not read (their widened sources undeclared): both pass.
+    uint64_t stretchRescaled = 0, stretchNotRead = 0;
 };
 
 inline const char* check_word(int outcome) {
@@ -689,13 +720,20 @@ inline std::string w0_verdict(const W0Tally& t, bool& pass) {
                            "correct\")",
                            static_cast<unsigned long long>(t.stretchReverted)));
     pass = failed.empty();
-    const uint64_t candidates = t.stretchFine + t.stretchVerified + t.stretchUndecided + t.stretchReverted;
+    const uint64_t candidates = t.stretchFine + t.stretchVerified + t.stretchUndecided + t.stretchReverted +
+                                t.stretchRescaled + t.stretchNotRead;
+    // 0.3.7's kinds only when there are any (the line as 0.3.6 wrote it otherwise).
+    const std::string extra =
+        t.stretchRescaled || t.stretchNotRead
+            ? printf_string(" / %llu rescaled / %llu not read", static_cast<unsigned long long>(t.stretchRescaled),
+                            static_cast<unsigned long long>(t.stretchNotRead))
+            : std::string();
     const std::string stretch =
-        candidates ? printf_string(", stretch candidates %llu fine / %llu stretched / %llu undecided / %llu reverted",
+        candidates ? printf_string(", stretch candidates %llu fine / %llu stretched / %llu undecided / %llu reverted%s",
                                    static_cast<unsigned long long>(t.stretchFine),
                                    static_cast<unsigned long long>(t.stretchVerified),
                                    static_cast<unsigned long long>(t.stretchUndecided),
-                                   static_cast<unsigned long long>(t.stretchReverted))
+                                   static_cast<unsigned long long>(t.stretchReverted), extra.c_str())
                    : std::string();
     const double perFrame = t.sceneFrames ? static_cast<double>(t.dimsDraws) / t.sceneFrames : 0.0;
     const double copiesPerFrame = t.sceneFrames ? static_cast<double>(t.copies) / t.sceneFrames : 0.0;

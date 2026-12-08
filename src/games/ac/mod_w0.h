@@ -44,6 +44,15 @@
 // resources dumped at its first measured draw and on the check frames. ac_dump_shaders (ini only) has the core write
 // every shader's bytecode to the captures folder's shaders\ for offline study.
 //
+// The repair in the shader (0.3.7, ac_sample_scale, the default): the dumped shaders showed the squeezed candidates
+// declare the widened source as a plain Texture2D and sample it at TEXCOORD (a multisampled view read through a
+// Texture2D declaration is a 2D texture of the REAL width), and the undecided one doesn't declare the widened source at
+// all. With the core's sample-scale twins and resource records on: a candidate measured squeezed whose sources its pixel
+// shader samples through a Texture2D declaration draws with its sample-scale twin (each source's row asked / real in
+// MultiViewPixelConstantsScaled at pixel slot 9: the asked texture's texel coordinates, exact, no copy), measured again;
+// not 1:1 -> the stretch takes over as before. A candidate whose widened sources its pixel shader declares none of is
+// NOT READ (never measured; it can't be a copy of them). ac_sample_scale 0: 0.3.6's stretch alone.
+//
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
 // thread-safe entries.
@@ -129,6 +138,12 @@ private:
         uint32_t registers[4] = {};
         ID3D11PixelShader* twin = nullptr;  // its MS-dims twin (a reference held while cached)
         bool positionTwin = false;          // has a pixel-position twin (reads SV_Position)
+        // 0.3.7: the texture registers it declares (kMultiViewShaderResources; `resourcesKnown` false: not recorded),
+        // those it samples through a Texture2D declaration (kMultiViewSampleScaleRegisters) and its sample-scale twin.
+        bool resourcesKnown = false;
+        uint32_t declared[4] = {};
+        uint32_t scaleRegisters[4] = {};
+        ID3D11PixelShader* scaleTwin = nullptr;  // a reference held while cached
     };
     struct VsInfo {
         bool twin = false;  // the backend's vertex twin
@@ -163,6 +178,10 @@ private:
         bool dumped = false;       // its constants and resources dumped (at its first measured draw)
         uint64_t draws = 0, stretchedDraws = 0;
         std::string what;          // its pass, target and sources, for its lines
+        // 0.3.7: its sources are all sampled through a Texture2D declaration and its pixel shader has a sample-scale
+        // twin (squeezed -> Rescaled); draws with the twin bound.
+        bool rescalable = false;
+        uint64_t scaledDraws = 0;
     };
     struct MeasureRead {
         ID3D11Texture2D* staging[2] = {};
@@ -227,6 +246,9 @@ private:
     // (measure_after), its sources' stretched copies bound while it is Stretched or Verified (put back in on_draw_after).
     bool candidate_shape(int32_t entry, uint32_t count, uint32_t instances) const;
     void stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    // A Rescaled / RescaleVerified candidate's draw (0.3.7): its pixel shader swapped for its sample-scale twin, each
+    // widened source's row (asked / real) in the pixel slot's buffer (scaleCb_); put back in on_draw_after (restore).
+    bool bind_scale_twin(ID3D11DeviceContext* context, ID3D11PixelShader* twin, const Candidate& c);
     void measure_after(ID3D11DeviceContext* context);
     bool make_measure_tools();
     void read_measures(ID3D11DeviceContext* context);
@@ -380,6 +402,9 @@ private:
     // What each seen, unmarked pixel shader of the mid-scene copy's shape is fed (by address; cleared each session).
     std::unordered_map<const void*, SizeHint> sizeHint_;
     std::vector<const void*> fixSaid_;
+    bool scaleDraw_ = false;     // the draw in flight is drawn by its sample-scale twin (0.3.7)
+    ID3D11Buffer* scaleCb_ = nullptr;  // MultiViewPixelConstantsScaled for those draws
+    std::vector<uint8_t> scaleUploaded_;
     bool stretchDraw_ = false;  // the draw in flight reads W0's stretched copy (ac_depth_copy_fix)
     bool stretchMeasured_ = false;  // ... because its squeeze was measured (ac_stretch_measure)
     uint64_t stretchDraws_ = 0, stretchCopies_ = 0;
@@ -438,6 +463,7 @@ private:
         // Stretch candidates: draws reading a stretched copy, the copies made and reused, their CPU time to issue, the
         // measures issued (ac_stretch_measure).
         uint64_t stretchDraws = 0, stretchCopies = 0, stretchReused = 0, measures = 0;
+        uint64_t scaleDraws = 0;  // draws swapped to their sample-scale twin (ac_sample_scale)
         double stretchIssueMs = 0;
         std::string lastOtherViewport, dimsPasses;
     } counts_, sinceSummary_;
