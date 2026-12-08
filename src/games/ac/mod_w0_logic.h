@@ -226,8 +226,12 @@ struct GridVerdict {
     size_t points = 0, pointsS = 0;
     double ratio = 0;                      // asked / real (the share of its width a squeezed copy holds the eye in)
 };
-inline constexpr double kGridMinContrast = 0.01;  // A's p95 - p5 at least (raw depth): else not judged
+inline constexpr double kGridMinContrast = 0.01;  // A's p95 - p5 at least (raw depth): else judged relatively, below
 inline constexpr double kGridSame = 1e-4;         // mean |B - A| at most: the copy is the eye's depth 1:1
+// Under kGridMinContrast (0.4.0: a cockpit's raw depth spans ~0.005 near 1): judged still when the two geometries are
+// told apart, their mean differences (over the points where both are defined) at least this share of A's contrast
+// apart and the closer one under a quarter of the other; else not judged (tried again later).
+inline constexpr double kGridApart = 0.03;
 
 // The mean of the smallest 95% of `d` (the largest 5% left out: edges where a copy averaging its samples and A's sample 0
 // differ, whatever the copy's scale).
@@ -275,9 +279,16 @@ inline GridVerdict grid_verdict(const GridPoint* p, size_t n, uint32_t realW, ui
     v.mean1 = trimmed_mean(d1);
     v.mean1s = trimmed_mean(d1s);
     v.meanS = trimmed_mean(dS);
-    if (v.contrast < kGridMinContrast)
-        v.kind = GridKind::TooUniform;
-    else if (v.pointsS && v.mean1s > kGridSame && v.meanS < 0.25 * v.mean1s)
+    if (v.contrast < kGridMinContrast) {
+        // Low contrast: judged only when 1:1 and squeezed are told apart (relative to A's contrast).
+        const bool apart = v.pointsS && v.contrast > 0 && std::fabs(v.meanS - v.mean1s) >= kGridApart * v.contrast;
+        if (apart && v.meanS < 0.25 * v.mean1s)
+            v.kind = GridKind::Squeezed;
+        else if (apart && v.mean1s < 0.25 * v.meanS && v.mean1 <= kGridSame)
+            v.kind = GridKind::Same;
+        else
+            v.kind = GridKind::TooUniform;
+    } else if (v.pointsS && v.mean1s > kGridSame && v.meanS < 0.25 * v.mean1s)
         v.kind = GridKind::Squeezed;
     else if (v.mean1 <= kGridSame)
         v.kind = GridKind::Same;
@@ -295,8 +306,9 @@ inline std::string grid_text(const GridVerdict& v) {
                                            v.pointsS);
     switch (v.kind) {
         case GridKind::TooUniform:
-            return head + printf_string(" -> not judged: the depth is too uniform at this moment (contrast under %.2f)",
-                                        kGridMinContrast);
+            return head + printf_string(" -> not judged: the depth is too uniform at this moment (contrast under %.2f, "
+                                        "and 1:1 and squeezed not %.0f%% of it apart)",
+                                        kGridMinContrast, kGridApart * 100);
         case GridKind::Squeezed:
             return head + printf_string(" -> the copy is the eye's depth squeezed to %.3f of its width", v.ratio);
         case GridKind::Same: return head + " -> the copy matches the eye's depth 1:1";

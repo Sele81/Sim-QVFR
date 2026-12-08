@@ -10,6 +10,10 @@
 // them). The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
 // (ac_probe), two driving frames described by default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for
 // none). [mod_ac] keys: settings.json.
+//
+// Stage W1 (0.4.0, ac_w1, default 0; mod_w1_logic.h): every scene draw into the widened targets also draws a second view
+// into the room beside the eye (NVIDIA's multi-view rendering through the twins at vertex slot 8, or instancing), with
+// the eye's own camera, checked against the eye's part; the eye's part, and the headset, stay as W0's (stock).
 #include <cmath>
 #include <cstring>
 
@@ -23,7 +27,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.3.7";
+constexpr const char* kVersion = "0.4.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -75,11 +79,14 @@ public:
             std::string at;
             for (uint64_t n : probe_.at_pending())
                 at += acmod::printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
-            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): W0, the eye-size multisampled textures widened (%s); the "
-                                     "core's mode %ls; probe %s, scene frames described (ac_probe_at) %s",
+            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): W0, the eye-size multisampled textures widened (%s); W1 %s; "
+                                     "the core's mode %ls; probe %s, scene frames described (ac_probe_at) %s",
                                      kVersion, SQVFR_ABI_VERSION,
                                      core_has_w0(host_) ? "the game renders each eye at the periphery's size, as stock"
                                                         : "off: this core lacks entries it needs",
+                                     w0_.w1_settings().on ? "on (ac_w1 1: a second view into the room, the eye's own "
+                                                            "camera; the headset still shows the eyes as stock)"
+                                                          : "off (ac_w1 0)",
                                      mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off",
                                      at.empty() ? "none" : at.c_str()));
         });
@@ -111,6 +118,11 @@ public:
                                      s.stretchMeasure ? 1 : 0, s.dumpShaders ? 1 : 0, s.sampleScale ? 1 : 0,
                                      s.sampleScaleFail ? " (ac_sample_scale_fail 1: the twin bound with scale 1, a test)"
                                                        : ""));
+            const acmod::W1Settings& w1 = w0_.w1_settings();
+            log(acmod::printf_string("ac: W1: ac_w1 %d, ac_w1_instancing %d, ac_w1_ab %d, ac_w1_views_per_draw %d, "
+                                     "ac_w1_pixel_twins %d",
+                                     w1.on ? 1 : 0, w1.instancing ? 1 : 0, w1.ab ? 1 : 0, w1.viewsPerDraw ? 1 : 0,
+                                     w1.pixelTwins ? 1 : 0));
         });
         return ok;
     }
@@ -194,6 +206,8 @@ private:
                                          toggle("ac_dump_shaders"), toggle("ac_sample_scale"),
                                          toggle("ac_sample_scale_fail")));
         w0_.save_at(p.at);
+        w0_.configure_w1(acmod::w1_settings(toggle("ac_w1"), toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
+                                            toggle("ac_w1_views_per_draw"), toggle("ac_w1_pixel_twins")));
     }
     int toggle(const char* key) const {
         std::string v;
@@ -233,7 +247,7 @@ private:
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
                                  "game's existing device adopted at its first call; device creation kept hooked past the "
                                  "first session; pixel-position and MS-dims twins on%s, shaders seen made marked%s); the "
-                                 "scene twins not bound in W0",
+                                 "scene twins bound only by W1 (ac_w1)",
                                  mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
                                  kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay",
                                  w0_.settings().sampleScale ? ", sample-scale twins and resource records on (ac_sample_scale)"

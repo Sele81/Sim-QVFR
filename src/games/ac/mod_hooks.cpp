@@ -56,6 +56,15 @@ int32_t t_resolve_replace(void* c, void* dst, uint32_t dstSub, void* src, uint32
     to_w0("resolve_replace", [&](W0& x) { replaced = x.on_resolve_replace(c, dst, dstSub, src, srcSub, format); });
     return replaced ? 1 : 0;
 }
+// W1 (ac_w1): instancing's doubled draw in the game's place; NVIDIA's two views off before a command list runs.
+int32_t t_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
+    bool replaced = false;
+    to_w0("draw_replace", [&](W0& x) { replaced = x.on_draw_replace(c, entry, call); });
+    return replaced ? 1 : 0;
+}
+void t_execute(void* c, void*) {
+    to_w0("execute", [&](W0& x) { x.on_execute(c); });
+}
 void t_draw_after(void* c, int32_t entry, uint32_t count, uint32_t, uint32_t start) {
     to_w0("draw_after", [&](W0& x) { x.on_draw_after(c, entry, count, start); });
 }
@@ -105,8 +114,10 @@ constexpr uint32_t bit(int entry) { return 1u << entry; }
 
 }  // namespace
 
-uint32_t hooks_wanted(bool w0, bool probe) {
+uint32_t hooks_wanted(bool w0, bool probe, bool w1) {
     uint32_t w = 0;
+    if (w0 && w1)
+        w |= bit(SQVFR_D3D11_EXECUTE_COMMAND_LIST);
     if (w0)
         w |= bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS) | bit(SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS) |
              bit(SQVFR_D3D11_DRAW_INDEXED) | bit(SQVFR_D3D11_DRAW) | bit(SQVFR_D3D11_DRAW_INDEXED_INSTANCED) |
@@ -152,7 +163,11 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.clear_depth = t_clear_depth;
     o.copy = w0 ? t_copy : nullptr;
     o.resolve_replace = w0 ? t_resolve_replace : nullptr;
-    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr), &o) != 1) {
+    // W1 only (ac_w1 1): with it off the observer set is W0's as before.
+    const bool w1 = w0 && w0->w1_settings().on;
+    o.draw_replace = w1 ? t_draw_replace : nullptr;
+    o.execute = w1 ? t_execute : nullptr;
+    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1), &o) != 1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
         return false;

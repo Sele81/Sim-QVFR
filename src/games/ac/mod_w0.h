@@ -53,6 +53,11 @@
 // not 1:1 -> the stretch takes over as before. A candidate whose widened sources its pixel shader declares none of is
 // NOT READ (never measured; it can't be a copy of them). ac_sample_scale 0: 0.3.6's stretch alone.
 //
+// 0.4.0: the mid-scene depth check takes the pass in whichever eye draws it first in a check frame, and a check its grid
+// couldn't judge (a depth too uniform at that moment) is tried again 30 scene frames on (at most 20 times a session); the
+// grid judges a low-contrast depth (a cockpit's raw depth near 1) when 1:1 and squeezed are told apart. Stage W1 (the
+// second view into the room, ac_w1) lives in this class too, its code in mod_w1.cpp (mod_w1_logic.h says what it does).
+//
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
 // thread-safe entries.
@@ -69,6 +74,7 @@
 #include "mod_asked_copy.h"
 #include "mod_tracker.h"
 #include "mod_w0_logic.h"
+#include "mod_w1_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -80,6 +86,9 @@ struct ID3D11VertexShader;
 struct ID3D11ShaderResourceView;
 struct ID3D11RenderTargetView;
 struct ID3D11ClassInstance;
+struct ID3D11InputLayout;
+struct ID3D11Query;
+struct ID3D11DepthStencilView;
 
 namespace acmod {
 
@@ -128,6 +137,15 @@ public:
     void on_viewports(void* context, uint32_t count, const void* in);
     void on_resolve(void* context, void* dst, void* src);
 
+    // ---- W1 (mod_w1.cpp): the second view into the room, the eye's own camera ----
+    void configure_w1(const W1Settings& settings) { w1Settings_ = settings; }
+    const W1Settings& w1_settings() const { return w1Settings_; }
+    // The core's draw_replace (only installed with ac_w1): true when W1 drew the draw itself (instancing's doubled
+    // draw, the state set in on_draw), the game's call then not passed on.
+    bool on_draw_replace(void* context, int32_t entry, const SqvfrDrawCall* call);
+    // ExecuteCommandList (only observed with ac_w1): NVIDIA's two views off before the game's list runs.
+    void on_execute(void* context);
+
 private:
     struct PsInfo {
         bool seen = false;         // the service saw it made (kMultiViewShaderSeen)
@@ -144,6 +162,7 @@ private:
         uint32_t declared[4] = {};
         uint32_t scaleRegisters[4] = {};
         ID3D11PixelShader* scaleTwin = nullptr;  // a reference held while cached
+        ID3D11PixelShader* posTwin = nullptr;    // W1: its pixel-position twin (a reference held while cached)
     };
     struct VsInfo {
         bool twin = false;  // the backend's vertex twin
@@ -151,6 +170,9 @@ private:
         bool identified = false;
         uint64_t hash = 0;
         uint32_t facts = 0;
+        // W1: both twins (references held while cached; dropped with the cache).
+        ID3D11VertexShader* nvTwin = nullptr;
+        ID3D11VertexShader* instTwin = nullptr;
     };
     struct Widened {
         bool known = false, widened = false;
@@ -267,6 +289,7 @@ private:
     void grid_read(ID3D11DeviceContext* context);
     void read_grids(ID3D11DeviceContext* context);
     void mid_resolve();
+    void mid_retry();
     CopySide side_of(void* resource) const;
     std::string side_text(const CopySide& s) const;
     std::string place_text() const;
@@ -284,6 +307,8 @@ private:
     void collect_results(ID3D11DeviceContext* context);
     void eye0_final_done(ID3D11DeviceContext* context);
     void release_caches();
+    void clear_vs_cache();
+    void clear_ps_cache();
     W0Tally tally() const;
     // How the core's multi-view service saw the session's device (adopted, hooked at its creation, hooked late) and
     // what it saw made on it since (SQVFR_MVS_COUNT_SESSION_*).
@@ -476,6 +501,107 @@ private:
     uint64_t sampledLast_ = UINT64_MAX;
     uint64_t shapeChangesSaid_ = 0;
     bool faultSaid_ = false;
+    // W0's mid-scene check, tried again when its grid couldn't judge (a depth too uniform at that moment).
+    uint64_t midRetryAt_ = 0;  // the process's scene frame to try again at (0: none)
+    uint32_t midRetries_ = 0;
+    int midEye_ = -1;          // the eye whose pass the last mid-scene check took
+
+    // ---- W1 (mod_w1.cpp) ----
+    struct W1Counts {
+        uint64_t sceneDraws = 0, doubled = 0, outside = 0, positionTwins = 0, positionNoTwin = 0, pixelUnknown = 0;
+        uint64_t skips[static_cast<uint32_t>(W1Skip::Count)] = {};
+        uint64_t toggles = 0, frames = 0;
+        uint64_t clearsColour = 0, clearsDepth = 0;  // the game's clears of widened targets (the whole view: the room too)
+        double cpuMs = 0;
+        double gpuOn = 0, gpuOff = 0;
+        uint64_t gpuOnFrames = 0, gpuOffFrames = 0;
+    };
+    // The GPU time of the eyes' scene parts in a timed frame (timestamps at each eye's depth clear and at its post's
+    // first draw), read back frames later.
+    struct W1Timing {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[4] = {};  // eye 0 start, end, eye 1 start, end
+        bool stamped[4] = {};
+        uint64_t frame = 0;
+        bool on = true;  // the second view drawn in that frame
+        bool ended = false;
+        bool busy = false;  // begun, not read back yet
+    };
+    // The game's state a doubled draw changed, put back in on_draw_after.
+    struct W1Saved {
+        ID3D11VertexShader* vs = nullptr;
+        ID3D11ClassInstance* vsInstances[16] = {};
+        uint32_t vsInstanceCount = 0;
+        float vp[6] = {};       // the one viewport (x, y, w, h, min, max)
+        uint32_t scissorCount = 0;
+        long scissors[16][4] = {};  // the game's scissor rects (D3D11_RECT: left, top, right, bottom)
+        ID3D11Buffer* vsCb = nullptr;
+        bool ps = false;        // the pixel shader swapped for its pixel-position twin
+        ID3D11PixelShader* psShader = nullptr;
+        ID3D11ClassInstance* psInstances[16] = {};
+        uint32_t psInstanceCount = 0;
+        ID3D11Buffer* psCb = nullptr;
+        bool instanced = false; // drawn by instancing (draw_replace), with ...
+        ID3D11InputLayout* layout = nullptr;      // the game's layout (a reference) and
+        ID3D11InputLayout* layoutTwin = nullptr;  // its twin to bind around the doubled draw (raw: the layout holds it)
+    };
+    void w1_session_start();
+    void w1_session_end();
+    void w1_frame_begin(ID3D11DeviceContext* context);
+    // Whether the targets just bound take the second view: an eye scene bind (colour and depth, or one of them) whose
+    // every target is widened alike; the asked and real width.
+    void w1_targets(uint32_t count, void* const* rtvs, void* dsv, BindKind kind);
+    bool w1_candidate() const;
+    // Before a draw (the end of on_draw): a scene draw gets the twin, two viewports and scissors, the remap and its
+    // pixel shader's position twin (counted either way); any other draw turns NVIDIA's two views off first.
+    void w1_before(ID3D11DeviceContext* context, int32_t entry);
+    void w1_after(ID3D11DeviceContext* context);
+    void w1_views_off(ID3D11DeviceContext* context);
+    bool w1_views_on(ID3D11DeviceContext* context);
+    W1Skip w1_vertex(ID3D11DeviceContext* context, ID3D11VertexShader* vs, ID3D11VertexShader*& twin, bool instanced);
+    W1Skip w1_layout(ID3D11DeviceContext* context, W1Saved& s);
+    void w1_pixel(ID3D11DeviceContext* context, W1Saved& s);
+    bool w1_buffers();
+    // An eye's scene part ended (its post's first draw): the GPU stamp, the compares (and ac_save) on their frames.
+    void w1_scene_end(ID3D11DeviceContext* context);
+    void w1_eye_start(ID3D11DeviceContext* context);
+    void w1_stamp(ID3D11DeviceContext* context, int slot);
+    void w1_read_timings(ID3D11DeviceContext* context);
+    bool w1_compare(ID3D11DeviceContext* context, int eye);
+    void w1_collect(ID3D11DeviceContext* context);
+    void w1_summary(const W1Counts& s, uint64_t frames);
+    W1Tally w1_tally() const;
+    void w1_release();
+
+    W1Settings w1Settings_;
+    bool w1Nvidia_ = false, w1FellBack_ = false, w1NoBackendSaid_ = false;
+    bool w1InstancedTwins_ = false;  // the service attaches instanced twins (asked at the session's start)
+    bool w1Bindable_ = false;     // the targets bound now take the second view
+    bool w1Widened_ = false;      // the targets bound now are all widened (in a scene part or not)
+    uint32_t w1AskedW_ = 0, w1RealW_ = 0, w1H_ = 0;
+    bool w1OffFrame_ = false, w1Timed_ = false, w1CompareFrame_ = false, w1SaveFrame_ = false;
+    bool w1Draw_ = false;         // the draw in flight is doubled (state saved in w1Saved_)
+    bool w1ViewsOn_ = false;      // NVIDIA's two views are on in the game's context now
+    int w1PostEye_ = -1;          // the eye whose post's start was taken this frame (its scene end)
+    W1Saved w1Saved_;
+    ID3D11Buffer* w1RemapCb_ = nullptr;   // the vertex twins' remap: the identity (the eye's own camera)
+    ID3D11Buffer* w1PixelCb_ = nullptr;   // the pixel-position twins' remap: the room's pixels read as the eye's
+    uint32_t w1PixelFor_[3] = {};         // the asked width, real width, height it was made for
+    ID3D11PixelShader* w1DepthPs_ = nullptr;
+    ID3D11Buffer* w1DepthCb_ = nullptr;
+    ID3D11Texture2D* w1Grey_[2] = {};     // the depth as grey: the eye's part (A) and the room (B)
+    ID3D11RenderTargetView* w1GreyRtv_[2] = {};
+    uint32_t w1GreyW_ = 0, w1GreyH_ = 0;
+    bool w1ToolsTried_ = false;
+    std::vector<W1Timing> w1Timings_;
+    W1Timing* w1Timing_ = nullptr;        // this frame's, while it is stamped
+    std::vector<uint64_t> w1RefusedSaid_; // vertex shaders refused a twin, said once a session (by hash)
+    uint32_t w1ComparesQueued_ = 0;
+    bool w1FirstSaid_ = false;
+    W1Compares w1Colour_, w1Depth_;
+    W1Counts w1c_, w1Since_;
+    bool w1VerdictSaid_ = false;
+    bool w1SettingsSaid_ = false;
 };
 
 }  // namespace acmod

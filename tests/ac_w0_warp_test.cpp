@@ -36,6 +36,13 @@
 // doesn't declare (PS 1e3ccbec's shape) is NOT READ, never measured. Then ac_sample_scale_fail=1 (the twin bound with
 // scale 1): squeezed with the twin, the stretch takes over and is verified; and ac_sample_scale=0: 0.3.6's stretch alone.
 // Every variant: the post's tone-weighted resolve (a candidate reading the widened colour by SV_Position) judged 1:1.
+// ac_w1_warp_test (SQVFR_AC_W1=1, mod 0.4.0): the default variant with ac_w1=1 (stage W1: every scene draw also draws a
+// second view into the room, the eye's own camera; on WARP by instancing) and a scene draw whose pixel shader reads
+// SV_Position: every W0 check above still holds (the eye's final byte-identical to the plain run's), the scene draws
+// doubled (100%), the room drawn by the pixel-position twin; the room resolved and read back is the eye's left part,
+// byte for byte (colour and the second target); the W1 compares (colour, depth, both eyes) PASS and so does its verdict;
+// then ac_w1_pixel_twins=0 (the game's own pixel shaders in the room): the colour compare FAILS (the check can tell),
+// the depth's PASSes, the verdict says CHECK.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -66,6 +73,9 @@ using Microsoft::WRL::ComPtr;
 #endif
 #ifndef SQVFR_AC_W0_ADOPT
 #define SQVFR_AC_W0_ADOPT 0
+#endif
+#ifndef SQVFR_AC_W1
+#define SQVFR_AC_W1 0
 #endif
 
 namespace {
@@ -164,6 +174,19 @@ SceneDepthOut SceneDepth(V v) {
     o.depth = flat.x > 0.5 ? 0.5 : 0.3 + 0.15 * sin(v.uv.x * 23.0) * cos(v.uv.y * 7.0) + 0.2 * v.uv.x;
     return o;
 }
+// W1's scene draw that reads SV_Position (a screen-space effect): nearer than the scene (it passes the depth test), its
+// colour a ramp over the screen's pixels (the room's pixels must read the eye's positions: the pixel-position twin).
+V VsNear(uint id : SV_VertexID) {
+    V v = VS(id);
+    v.pos.z *= 0.5;
+    return v;
+}
+SceneOut ScenePos(V v) {
+    SceneOut o;
+    o.colour = float4(v.pos.x * 0.004, v.pos.y * 0.005, 0.25 + 0.5 * v.uv.x, 1);
+    o.mask = float4(frac(v.pos.x / 3.0), v.uv.y, 0, 1);
+    return o;
+}
 Texture2D<float4> resolved : register(t2);
 Texture2D<float> copy : register(t3);
 Texture2D<float> postCopy : register(t4);
@@ -188,6 +211,8 @@ struct Game {
     UINT W = 0, H = 0;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> scenePs, copyPs, resolvePs, finalPs, cspPs;
+    ComPtr<ID3D11VertexShader> nearVs;  // W1: the scene draw that reads SV_Position
+    ComPtr<ID3D11PixelShader> posPs;
     ComPtr<ID3D11Buffer> cbData;
     // Variant 3: the side pass's vertex shader (texel coordinates from the depth's size), the clamp's constants, the
     // flat scene's switch and for how many of this game's frames the scene is uniform.
@@ -258,6 +283,11 @@ struct Game {
              SUCCEEDED(d->CreateShaderResourceView(postCopy.Get(), nullptr, &postCopySrv));
         if (!sidePs)
             sidePs = copyPs.Get();
+#if SQVFR_AC_W1
+        const auto nv = compile("VsNear", "vs_5_0"), sp = compile("ScenePos", "ps_5_0");
+        ok = ok && !nv.empty() && !sp.empty() && SUCCEEDED(d->CreateVertexShader(nv.data(), nv.size(), nullptr, &nearVs)) &&
+             SUCCEEDED(d->CreatePixelShader(sp.data(), sp.size(), nullptr, &posPs));
+#endif
 #if SQVFR_AC_W0_CSP == 3
         const auto vt = compile("VsTexel", "vs_5_0"), tc = compile("TexelCopy", "ps_5_0"),
                    cc = compile("ClampCopy", "ps_5_0"), sdp = compile("SceneDepth", "ps_5_0");
@@ -388,6 +418,11 @@ struct Game {
             c->OMSetRenderTargets(2, mrt, dsv.Get());
             viewport();
             draw(scenePs.Get());
+            if (posPs) {  // W1: a scene draw whose pixel shader reads SV_Position
+                c->VSSetShader(nearVs.Get(), nullptr, 0);
+                draw(posPs.Get());
+                c->VSSetShader(vs.Get(), nullptr, 0);
+            }
             // The post.
             r = resolveRtv.Get();
             c->OMSetRenderTargets(1, &r, nullptr);
@@ -484,6 +519,9 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a frame described, eye 0 saved there
     WritePrivateProfileStringW(L"mod_ac", L"ac_save", L"1", ini.c_str());
+#if SQVFR_AC_W1
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w1", L"1", ini.c_str());  // stage W1 on
+#endif
 #if SQVFR_AC_W0_CSP == 3
     WritePrivateProfileStringW(L"mod_ac", L"ac_dump_shaders", L"1", ini.c_str());  // the shaders' bytecode written
     const std::wstring shadersDir = simqvfr::captures_directory() + L"\\shaders";  // this test's own (its log folder's)
@@ -634,6 +672,48 @@ int SIM_QVFR_TEST_MAIN() {
     const std::vector<uint8_t> wide = g.read(g.finalTex[0].Get());
     a->session_destroyed();
     check(g.viewBack, "after each side pass's draw the game's own depth view is bound where it bound it");
+#if SQVFR_AC_W1
+    const size_t afterMain = log_text().size();
+    // The room read back (the hooks out): each widened multisampled target resolved at its real size, the room's columns
+    // (x 200..359) against the eye's own (x 0..159), byte for byte.
+    {
+        const auto room_vs_eye = [&](ID3D11Texture2D* t, DXGI_FORMAT f, UINT bpp, size_t& differ, size_t& nonzero) {
+            D3D11_TEXTURE2D_DESC rd = {};
+            simqvfr::widen::real_texture_desc(t, rd);
+            rd.SampleDesc.Count = 1;
+            rd.SampleDesc.Quality = 0;
+            rd.Format = f;
+            rd.Usage = D3D11_USAGE_DEFAULT;
+            rd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            rd.CPUAccessFlags = rd.MiscFlags = 0;
+            ComPtr<ID3D11Texture2D> flat;
+            if (rd.Width != W + 160 || FAILED(device->CreateTexture2D(&rd, nullptr, &flat)))
+                return false;
+            context->ResolveSubresource(flat.Get(), 0, t, 0, f);
+            const std::vector<uint8_t> px = g.read(flat.Get(), bpp);
+            if (px.size() != static_cast<size_t>(rd.Width) * rd.Height * bpp)
+                return false;
+            differ = nonzero = 0;
+            for (UINT y = 0; y < rd.Height; ++y)
+                for (UINT x = 0; x < 160; ++x)
+                    for (UINT b = 0; b < bpp; ++b) {
+                        const uint8_t eye = px[(static_cast<size_t>(y) * rd.Width + x) * bpp + b];
+                        const uint8_t room = px[(static_cast<size_t>(y) * rd.Width + W + x) * bpp + b];
+                        differ += eye != room;
+                        nonzero += room != 0;
+                    }
+            return true;
+        };
+        size_t cd = 0, cn = 0, md = 0, mn = 0;
+        const bool cr = room_vs_eye(g.scene.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 8, cd, cn),
+                   mr = room_vs_eye(g.mask.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, 4, md, mn);
+        char roomWhat[320];
+        std::snprintf(roomWhat, sizeof(roomWhat), "W1: the room is the eye's left part byte for byte (colour: %zu bytes "
+                                                  "differ, %zu non-zero; second target: %zu differ, %zu non-zero)",
+                      cd, cn, md, mn);
+        check(cr && mr && cd == 0 && md == 0 && cn > 160 * H && mn > 160 * H, roomWhat);
+    }
+#endif
 
     // The same frames with ac_widen=0: every target as asked, the game's own shaders throughout.
     WritePrivateProfileStringW(L"mod_ac", L"ac_widen", L"0", ini.c_str());
@@ -955,6 +1035,64 @@ int SIM_QVFR_TEST_MAIN() {
               offLog.find("-> FAIL (the copy isn't the eye's depth at its scale)") != std::string::npos &&
               offLog.find("self-check result (post depth copy): ") != std::string::npos,
           "ac_unseen_copy=0: the mid-scene check FAILS (it tests the copy the soft particles read), the post's passes");
+#endif
+#if SQVFR_AC_W1
+    // The main session's W1 lines.
+    {
+        const std::string l = log_text().substr(logStart, afterMain - logStart);
+        const auto lHas = [&](const char* t) { return l.find(t) != std::string::npos; };
+        check(lHas("ac: W1: ac_w1 1, ac_w1_instancing 0, ac_w1_ab 1, ac_w1_views_per_draw 0, ac_w1_pixel_twins 1") &&
+                  lHas("W1 on (ac_w1 1, session ") && lHas("backend instancing (the service's: instancing"),
+              "W1 on: its settings said, the backend on WARP instancing");
+        check(lHas("the first doubled draw: eye 0, entry 3, instancing (twice its instances, drawn by W1); viewport 0,0 "
+                   "200x160 -> and 200,0 200x160 (the room: x 200..360 of the real 360); scissors 0"),
+              "W1's first doubled draw: the game's viewport and the same moved right by the asked width");
+        check(lHas("W1 compare result (eye 0, scene colour): B (the room) / A (the eye's part): brightness 1.00000, cell "
+                   "median 1.00000") &&
+                  lHas("W1 compare result (eye 1, scene colour): ") && lHas("W1 compare result (eye 0, depth): ") &&
+                  lHas("W1 compare result (eye 1, depth): ") && lHas("-> PASS (the room is the eye's own picture)") &&
+                  !lHas("-> FAIL (the room isn't the eye's picture"),
+              "W1's compares (both eyes, colour and depth): the room is the eye's own picture");
+        check(lHas("ac mvr: W1: instancing, doubled 100.0% of scene draws (") &&
+                  lHas("; eye alone: an A/B frame without it ") && lHas("SV_Position without a twin 0, pixel shaders never seen 0") &&
+                  lHas("-> PASS (the room is the eye's own picture; the eye's part stock)") &&
+                  lHas(" ms a frame with it, ") && lHas("A/B frames)"),
+              "W1's verdict after 600 scene frames: every scene draw doubled, the A/B frames apart, the GPU timed both "
+              "ways, PASS");
+        check(lHas("pixel-position twins on ") && !lHas("pixel-position twins on 0 doubled") &&
+                  lHas(": W1 (instancing): scene draws into the widened targets "),
+              "W1: the SV_Position reader drawn by its pixel-position twin; the summary's W1 line");
+        check(lHas("ac_save (scene frame 20): eye 0's scene colour, whole (360x160: the eye's part 0..200, then the room") &&
+                  lHas("save ac-W1-eye0-scene-and-room-scene-frame20"),
+              "ac_save: eye 0's scene colour saved whole (the eye's part and the room side by side)");
+    }
+    // ac_w1_pixel_twins=0: the room drawn with the game's own pixel shaders: the colour compare must FAIL.
+    {
+        const size_t before = log_text().size();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w1_pixel_twins", L"0", ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game n;
+        n.d = device.Get();
+        n.c = context.Get();
+        n.W = W;
+        n.H = H;
+        check(n.make() && widened(host, n.scene.Get(), wc), "ac_w1_pixel_twins=0: a fresh game, widened targets");
+        for (int f = 0; f < 90; ++f) {
+            n.frame();
+            a->frame_end();
+        }
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w1_pixel_twins", nullptr, ini.c_str());
+        const std::string l = log_text().substr(before);
+        const auto lHas = [&](const char* t) { return l.find(t) != std::string::npos; };
+        check(lHas("W1 compare result (eye 0, scene colour): ") &&
+                  lHas("-> FAIL (the room isn't the eye's picture: see the eye-alone reasons in the summary)") &&
+                  lHas("W1 compare result (eye 0, depth): ") && lHas("-> PASS (the room is the eye's own picture)") &&
+                  lHas("doubled draws whose pixel shader reads SV_Position without a twin") &&
+                  lHas("[at the session's end]"),
+              "ac_w1_pixel_twins=0: the colour compare FAILS (the check tells), the depth's PASSes, the verdict CHECK");
+    }
 #endif
     size_t differ = 0;
     for (size_t i = 0; i < wide.size() && i < stock.size(); ++i)

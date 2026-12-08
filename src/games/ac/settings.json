@@ -83,6 +83,28 @@
     },
     {
       "type": "section",
+      "id": "w1",
+      "label": "QVFR test (stage W1)",
+      "help": "Each scene draw also draws a second view into the room beside the eye, with the eye's own camera, and the log checks the room matches the eye. The headset still shows the eyes as the game drew them. Read at each session's start."
+    },
+    {
+      "key": "ac_w1",
+      "type": "toggle",
+      "label": "Draw the second view into the room",
+      "help": "On: NVIDIA's multi-view rendering (or instancing where that isn't there) draws each scene draw a second time into the room, checked against the eye in the log. Off: stage W0 alone.",
+      "default": false,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
+      "key": "ac_w1_instancing",
+      "type": "toggle",
+      "label": "Use instancing for the second view",
+      "help": "Draw the second view by instancing even where NVIDIA's multi-view rendering is there (its comparison). Takes effect at the next session.",
+      "default": false,
+      "enable_if": { "key": "ac_w1", "equals": true }
+    },
+    {
+      "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",
       "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."

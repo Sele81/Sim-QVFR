@@ -3,6 +3,9 @@
 // a focus view wider than ac_room_percent, a taller one, no layout), and the verdict line (PASS with both depth-copy
 // checks, and each CHECK reason: a check failed or not run, unseen readers left as they are or not copied).
 // Also Assetto Corsa's identity for this path: no features.multiView (the layer's room beside the eye must not apply).
+// W1's pure parts (src/games/ac/mod_w1_logic.h, 0.4.0): its settings, the second view's viewport and scissors, the compared
+// width, the compare's PASS rule, the verdict (PASS, and each CHECK reason); the mid-scene grid judged at low contrast
+// when 1:1 and squeezed are told apart (a cockpit's raw depth).
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -10,6 +13,7 @@
 
 #include "games/ac/game.h"
 #include "games/ac/mod_w0_logic.h"
+#include "games/ac/mod_w1_logic.h"
 #include "test_util.h"
 
 using namespace acmod;
@@ -225,6 +229,31 @@ int SIM_QVFR_TEST_MAIN() {
             edges[i].b += 0.05f;
         check(grid_verdict(edges.data(), edges.size(), realW, eyeW).kind == GridKind::Same,
               "a few edge points apart (2.5%): still the eye's own (the closest 95% judged)");
+        // A cockpit's raw depth (0.4.0): a contrast of ~0.005 near 1, the copy the eye's own: judged 1:1 (the squeezed
+        // picture 6% of the contrast away); squeezed alike; told apart by less than 3% of the contrast: not judged.
+        {
+            std::vector<GridPoint> low, lowSq, lowFlat;
+            for (const GridPoint& q : same) {
+                GridPoint p = q;
+                p.a = 0.995f + (q.a - 0.2f) * 0.01f;
+                p.s = 0.995f + (q.s - 0.2f) * 0.01f;
+                p.b = p.a;
+                low.push_back(p);
+                p.b = p.valid > 0.5f ? p.s : 1.0f;
+                lowSq.push_back(p);
+                p.b = p.a;
+                p.s = p.a + 1e-6f;  // the two pictures alike (a uniform patch): no judgement
+                lowFlat.push_back(p);
+            }
+            const GridVerdict l1 = grid_verdict(low.data(), low.size(), realW, eyeW),
+                              l2 = grid_verdict(lowSq.data(), lowSq.size(), realW, eyeW),
+                              l3 = grid_verdict(lowFlat.data(), lowFlat.size(), realW, eyeW);
+            std::snprintf(what, sizeof(what), "the grid at low contrast: the eye's own %s; squeezed %s; alike %s",
+                          grid_text(l1).c_str(), grid_text(l2).c_str(), grid_text(l3).c_str());
+            check(l1.contrast < kGridMinContrast && l1.kind == GridKind::Same && l2.kind == GridKind::Squeezed &&
+                      l3.kind == GridKind::TooUniform,
+                  what);
+        }
         check(mid_outcome(1, GridKind::TooUniform) == 0 && mid_outcome(1, GridKind::Squeezed) == 2 &&
                   mid_outcome(1, GridKind::Same) == 1 && mid_outcome(2, GridKind::Same) == 2 &&
                   mid_outcome(1, GridKind::Unknown) == 1,
@@ -404,5 +433,83 @@ int SIM_QVFR_TEST_MAIN() {
               ac::kGame.qvfrImage == simqvfr::games::QvfrImage::SeparateViews,
           "Assetto Corsa: separate views, no features.multiView (the layer's room beside the eye doesn't apply: the mod "
           "offers the periphery's size, qvfr_focus_own_targets), no multi-view badge yet");
+    // ---- W1 (0.4.0) ----
+    {
+        const W1Settings d = w1_settings(-1);
+        check(!d.on && !d.instancing && d.ab && !d.viewsPerDraw && d.pixelTwins && d.compareEvery == 150,
+              "W1 unset: off (W0 alone), the service's backend, A/B frames, NVIDIA's two views kept on across a run, pixel "
+              "twins, compares every 150 scene frames");
+        const W1Settings o = w1_settings(1, 1, 0, 1, 0);
+        check(o.on && o.instancing && !o.ab && o.viewsPerDraw && !o.pixelTwins, "W1 set: as given");
+        check(w1_instancing_doubles(2) && w1_instancing_doubles(3) && w1_instancing_doubles(4) &&
+                  w1_instancing_doubles(5) && !w1_instancing_doubles(6) && !w1_instancing_doubles(7) &&
+                  !w1_instancing_doubles(19),
+              "instancing doubles Draw, DrawIndexed and their instanced forms; not the indirect ones nor DrawAuto");
+        const float vp[4] = {0, 0, 2595, 2084};
+        float moved[4];
+        w1_shift(vp, 2595, moved);
+        const long r[4] = {10, 20, 2000, 2084};
+        long rm[4];
+        w1_shift_rect(r, 2595, rm);
+        check(moved[0] == 2595 && moved[1] == 0 && moved[2] == 2595 && moved[3] == 2084 && rm[0] == 2605 && rm[1] == 20 &&
+                  rm[2] == 4595 && rm[3] == 2084,
+              "the second view's viewport and scissor: the game's moved right by the asked width");
+        check(w1_compare_width(2595, 4435) == 1840 && w1_compare_width(200, 360) == 160 && w1_compare_width(100, 400) == 100 &&
+                  w1_compare_width(200, 200) == 0,
+              "the compared width: the room's, at most the eye's");
+        check(w1_compare_pass(1.0, 1.0, 0.0, 0, 0) && w1_compare_pass(1.009, 0.991, 1.9, 0, 0) &&
+                  !w1_compare_pass(1.02, 1.0, 0.0, 0, 0) && !w1_compare_pass(1.0, 0.98, 0.0, 0, 0) &&
+                  !w1_compare_pass(1.0, 1.0, 2.5, 0, 0) && !w1_compare_pass(1.0, 1.0, 0.0, 1, 0),
+              "the compare's PASS: brightness and cell median within 0.01, differing cells at most 2%, alignment 0,0");
+        W1Tally t;
+        t.nvidia = true;
+        t.sceneFrames = 600;
+        t.sceneDraws = 600000;
+        t.doubled = 600000;
+        t.skips[static_cast<uint32_t>(W1Skip::OffFrame)] = 30000;
+        t.positionTwins = 500000;
+        t.colour.add(1.0, 1.0, 0.0, true);
+        t.colour.add(1.002, 0.999, 0.1, true);
+        t.depth.add(1.0, 1.0, 0.0, true);
+        t.depth.add(1.0, 1.0, 0.0, true);
+        t.cpuMs = 0.8;
+        t.gpuOn = 4.1;
+        t.gpuOff = 3.0;
+        t.gpuOnFrames = t.gpuOffFrames = 30;
+        t.toggles = 4;
+        bool pass = false;
+        const std::string ok = w1_verdict(t, pass);
+        std::snprintf(what, sizeof(what), "W1 verdict: %s", ok.c_str());
+        check(pass && ok.find("W1: NVIDIA's multi-view rendering, doubled 100.0% of scene draws (600000 of 600000; eye "
+                              "alone: an A/B frame without it 30000)") != std::string::npos &&
+                  ok.find("compares colour 2/2 PASS (worst: brightness 1.0020, cell median 0.9990, differing 0.10%), "
+                          "depth 2/2 PASS") != std::string::npos &&
+                  ok.find("GPU (the eyes' scene parts) 4.100 ms a frame with it, 3.000 without (+1.100 ms, 30/30 A/B "
+                          "frames)") != std::string::npos &&
+                  ok.find("-> PASS (the room is the eye's own picture; the eye's part stock)") != std::string::npos,
+              what);
+        W1Tally c = t;
+        c.doubled = 590000;
+        c.skips[static_cast<uint32_t>(W1Skip::VsRefused)] = 10000;
+        c.positionNoTwin = 3;
+        c.depth.add(1.05, 1.0, 0.0, false);
+        const std::string bad = w1_verdict(c, pass);
+        std::snprintf(what, sizeof(what), "W1 verdict CHECK: %s", bad.c_str());
+        check(!pass && bad.find("a vertex shader the service refused a twin 10000") != std::string::npos &&
+                  bad.find("-> CHECK (98.3% of scene draws doubled (under 99%") != std::string::npos &&
+                  bad.find("3 doubled draws whose pixel shader reads SV_Position without a twin") != std::string::npos &&
+                  bad.find("room vs eye compares failed: colour 0, depth 1") != std::string::npos,
+              what);
+        W1Tally e;
+        const std::string none = w1_verdict(e, pass);
+        check(!pass && none.find("W1: instancing,") != std::string::npos &&
+                  none.find("no scene draw into widened targets seen") != std::string::npos &&
+                  none.find("too few compares yet (colour 0, depth 0 PASS; 2 of each wanted)") != std::string::npos &&
+                  none.find("GPU not timed yet") != std::string::npos,
+              "W1 verdict with nothing seen: CHECK, no draws, no compares");
+        check(std::string(w1_skip_name(W1Skip::Indirect)) == "indirect or DrawAuto with instancing" &&
+                  std::string(w1_skip_name(W1Skip::None)) == "doubled",
+              "the eye-alone reasons' names");
+    }
     return test_result();
 }
