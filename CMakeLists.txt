@@ -568,7 +568,8 @@ endif()
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
-  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
+  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_hooks.cpp
+  src/games/ac/mod_asked_copy.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1187,6 +1188,12 @@ sim_qvfr_test(ac_w0_test tests/ac_w0_test.cpp)
 target_include_directories(ac_w0_test PRIVATE src src/mod_api)
 target_compile_options(ac_w0_test PRIVATE /W4 /permissive- /utf-8)
 
+# Offline check of Assetto Corsa's W2, its pure parts (tests/ac_w2_test.cpp): settings, the focus view's geometry and the
+# twins' remap, the atlas, the colour transfer's reference fit, the compare rule and the verdict.
+sim_qvfr_test(ac_w2_test tests/ac_w2_test.cpp)
+target_include_directories(ac_w2_test PRIVATE src src/mod_api)
+target_compile_options(ac_w2_test PRIVATE /W4 /permissive- /utf-8)
+
 # Assetto Corsa's asked-size copies of widened multisampled textures (tests/ac_asked_copy_test.cpp, the mod's own
 # src/games/ac/mod_asked_copy.cpp) on WARP: per-sample exact (RGBA16F, R8, D32), the game's PS_361 reader from a widened
 # depth byte-identical to the asked-size run with the copy, the state restored, freshness, release.
@@ -1216,6 +1223,17 @@ add_dependencies(ac_w1_warp_test sim_qvfr_ac)
 target_include_directories(ac_w1_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w1_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w1_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W2 (mod 0.5.0): Assetto Corsa's mod with ac_w2=1 on WARP (tests/ac_w2_warp_test.cpp): an off-axis camera,
+# the eyes drawn right eye first, OpenComposite's copies into swapchain images, the core's compose played (the record and
+# the atlas): the eye order learned, the focus view's geometry against a render with its own projection, the colour
+# transfer against the scene through the game's post, the compares and the verdict PASS.
+sim_qvfr_test(ac_w2_warp_test tests/ac_w2_warp_test.cpp)
+target_compile_definitions(ac_w2_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w2_warp_test sim_qvfr_ac)
+target_include_directories(ac_w2_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w2_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w2_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # The same with the game's device made before the layer loads (as Assetto Corsa's is): adopted at its first call
 # (SQVFR_MVS_ADOPT_EXISTING_DEVICE), the eye targets widened, the verdict PASS.
 sim_qvfr_test(ac_w0_adopt_warp_test tests/ac_w0_warp_test.cpp)

@@ -220,6 +220,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     midRetries_ = 0;
     midEye_ = -1;
     w1_session_start();
+    w2_session_start();
 }
 
 void W0::clear_ps_cache() {
@@ -250,6 +251,7 @@ void W0::detach() {
     if (counts_.sceneFrames)
         summary();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
+    w2_session_end();
     release_caches();
     release(prevPs_);
     for (uint32_t i = 0; i < prevInstanceCount_ && i < 16; ++i)
@@ -387,6 +389,7 @@ W0::Widened W0::widened_of(void* resource) {
 void W0::sync(void* context) { tick(static_cast<ID3D11DeviceContext*>(context)); }
 
 void W0::tick(ID3D11DeviceContext* context) {
+    renderThread_.store(GetCurrentThreadId(), std::memory_order_relaxed);
     const uint64_t frame = frame_.load(std::memory_order_acquire);
     if (frame == current_)
         return;
@@ -405,6 +408,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     sqvfr::compare_regions_poll(host_, context);
     collect_results(context);
     w1_frame_begin(context);
+    w2_frame_begin(context);
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).
@@ -475,11 +479,12 @@ void W0::finish_frame() {
         bool pass = false;
         const std::string line = w0_verdict(tally(), pass);
         log(line);
-        if (w1Settings_.on && !w1VerdictSaid_) {
+        if (w1Settings_.on && !w1VerdictSaid_ && !w2Settings_.on) {  // (with W2 on, its verdict says W1's part)
             w1VerdictSaid_ = true;
             bool w1Pass = false;
             log(w1_verdict(w1_tally(), w1Pass));
         }
+        w2_verdict_now();
     }
 }
 
@@ -708,6 +713,7 @@ void W0::summary() {
                           u(s.measures)));
     }
     w1_summary(w1Since_, frames);
+    w2_summary(frames);
     w1Since_ = W1Counts();
     sinceSummary_ = Counts();
     summaryTime_ = now;
@@ -787,6 +793,9 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     }
     // Eye 0's final: the eye-size 8-bit target its post's LAST 8-bit pass drew into (taken at that pass's first draw).
     finalPending_ = tracker_.phase() == Phase::Post && tracker_.eye() == 0 && kind == BindKind::Final8;
+    // W2: each eye's final (the last eye-size 8-bit target its post binds), to know it in OpenComposite's copies.
+    if (tracker_.phase() == Phase::Post && kind == BindKind::Final8)
+        w2_note_final(boundResource_);
 }
 
 void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
@@ -807,6 +816,7 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     if (before == 0 && tracker_.eye() == 1)
         eye0_final_done(context);
     w1_eye_start(context);
+    w2_eye_start(context);
     if (tracker_.eye() == 0) {
         // The self-check's frames (the process's scene frames, counted at the frame's end: this frame is the next), and
         // the mid-scene check tried again where its grid couldn't judge.
@@ -882,12 +892,13 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             finalResource_ = boundResource_;
         }
         tracker_.pass_drawn();
-        // An eye's post starts: its scene part is over (W1's GPU stamp, room compares, ac_save).
+        // An eye's post starts: its scene part is over (W1's GPU stamp, room compares, ac_save; W2's snapshots).
         if (tracker_.phase() == Phase::Post && tracker_.eye() >= 0 && tracker_.eye() != w1PostEye_) {
             w1PostEye_ = tracker_.eye();
             w1_views_off(context);
             w1_scene_end(context);
         }
+        w2_pass_start();
         // The eyes' scene passes keep the game's own viewport: the whole eye at 0,0.
         if (boundKind_ == BindKind::Scene && tracker_.phase() == Phase::Scene) {
             ++counts_.sceneViewports;
@@ -903,6 +914,7 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             }
         }
     }
+    w2_census_draw();
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
         cameraWanted_ = false;
         camera_copy(context);
@@ -1708,6 +1720,7 @@ bool W0::on_copy(void* c, const SqvfrCopyCall* call) {
     w1_views_off(context);
     if (!call || !call->dst || !call->src)
         return false;
+    w2_note_copy(call->src, call->dst);  // (W2: an eye's final copied into OpenComposite's swapchain image)
     copies_.written(call->dst);  // an asked-size copy of the destination is stale
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
@@ -2493,6 +2506,8 @@ void W0::eye0_final_done(ID3D11DeviceContext* context) {
     const uint64_t n = sceneFramesTotal_ + 1;
     if (std::find(saveAt_.begin(), saveAt_.end(), n) == saveAt_.end() && !is_dust_frame(n))
         return;
+    if (w2Settings_.on && !is_dust_frame(n))
+        return;  // (W2 saves the eye's final with its focus picture at these frames)
     const int32_t rect[4] = {0, 0, static_cast<int32_t>(tracker_.width()), static_cast<int32_t>(tracker_.height())};
     const std::string tag = printf_string("ac-W0-final-eye0-scene-frame%llu", static_cast<unsigned long long>(n));
     const bool ok = sqvfr::save_region(host_, context, finalResource_, rect, tag.c_str());
@@ -2540,6 +2555,8 @@ void W0::read_cameras(ID3D11DeviceContext* context) {
             std::memcpy(&cameraNearFar_[0], b + kNearOffset, 4);
             std::memcpy(&cameraNearFar_[1], b + kFarOffset, 4);
             std::memcpy(cameraAlt_, b + kAltOffset, sizeof(cameraAlt_));
+            std::memcpy(cameraProj_, b + 64, sizeof(cameraProj_));  // ksProjection_base's first eight floats
+            cameraProjRead_ = true;
             context->Unmap(it->staging, 0);
             cameraRead_ = true;
             if (first)

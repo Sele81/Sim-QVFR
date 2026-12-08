@@ -179,7 +179,7 @@ void W0::w1_session_end() {
     uint64_t skipped = 0;
     for (uint64_t k : w1c_.skips)
         skipped += k;
-    if (w1Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
+    if (w1Settings_.on && !w2Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
         bool pass = false;
         log(w1_verdict(w1_tally(), pass) + " [at the session's end]");
     } else if (w1Settings_.on && w1c_.frames) {
@@ -210,7 +210,12 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     w1CompareFrame_ = sceneFrame % every == every / 2;
     w1SaveFrame_ = settings_.save && std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
     w1Timed_ = current_ % kTimeEvery == 0;
-    w1OffFrame_ = w1Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 2 == 1 && !w1CompareFrame_ && !w1SaveFrame_;
+    // W2 (the headset shows the focus view): a frame in 600 without the second view, its focus picture the frame
+    // before's (ac_w2_ab); W1 alone: every 20th frame (ac_w1_ab).
+    w1OffFrame_ = w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
+                                       !w1SaveFrame_
+                                 : w1Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 2 == 1 && !w1CompareFrame_ &&
+                                       !w1SaveFrame_;
     ++w1c_.frames;
     ++w1Since_.frames;
     if (!w1Timed_ || !device_)
@@ -249,7 +254,7 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
 }
 
 void W0::w1_stamp(ID3D11DeviceContext* context, int slot) {
-    if (!w1Timing_ || slot < 0 || slot > 3 || w1Timing_->stamped[slot])
+    if (!w1Timing_ || slot < 0 || slot > 9 || w1Timing_->stamped[slot])
         return;
     context->End(w1Timing_->ts[slot]);
     w1Timing_->stamped[slot] = true;
@@ -276,6 +281,25 @@ void W0::w1_read_timings(ID3D11DeviceContext* context) {
         for (int i = 0; i < 4 && all; ++i)
             all = t.stamped[i] &&
                   context->GetData(t.ts[i], &ts[i], sizeof(ts[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        // W2: the snapshots (stamps 4-7) and the atlas's work (8-9), where stamped.
+        if (hr == S_OK && !dj.Disjoint && dj.Frequency && t.stamped[8] && t.stamped[9]) {
+            uint64_t w[10] = {};
+            bool got = true;
+            for (int i = 4; i < 10 && got; ++i)
+                got = !t.stamped[i] ||
+                      context->GetData(t.ts[i], &w[i], sizeof(w[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+            if (got) {
+                uint64_t sum = w[9] >= w[8] ? w[9] - w[8] : 0;
+                for (int i = 4; i < 8; i += 2)
+                    if (t.stamped[i] && t.stamped[i + 1] && w[i + 1] >= w[i])
+                        sum += w[i + 1] - w[i];
+                const double ms = static_cast<double>(sum) * 1000.0 / static_cast<double>(dj.Frequency);
+                w2c_.gpuTransfer += ms;
+                ++w2c_.gpuTransferFrames;
+                w2Since_.gpuTransfer += ms;
+                ++w2Since_.gpuTransferFrames;
+            }
+        }
         if (all && ts[1] >= ts[0] && ts[3] >= ts[2]) {
             const double ms = static_cast<double>((ts[1] - ts[0]) + (ts[3] - ts[2])) * 1000.0 /
                               static_cast<double>(dj.Frequency);
@@ -457,6 +481,20 @@ void W0::w1_pixel(ID3D11DeviceContext* context, W1Saved& s) {
         let_go();
         return;
     }
+    // W2: the focus viewport's pixels read as the eye pixels they show (the eye's remap, written at its start).
+    if (w2Settings_.on) {
+        s.ps = true;
+        s.psShader = ps;
+        std::memcpy(s.psInstances, instances, sizeof(instances));
+        s.psInstanceCount = n;
+        s.psCb = nullptr;
+        context->PSGetConstantBuffers(kPixelSlot, 1, &s.psCb);
+        context->PSSetConstantBuffers(kPixelSlot, 1, &w2PixelCb_);
+        context->PSSetShader(info.posTwin, instances, n);
+        ++w1c_.positionTwins;
+        ++w1Since_.positionTwins;
+        return;
+    }
     // The room's pixels read as the eye's (p.x - askedW) where the pixel lies in the room; the eye's as they are.
     if (w1PixelFor_[0] != w1AskedW_ || w1PixelFor_[1] != w1RealW_ || w1PixelFor_[2] != w1H_) {
         sqvfr::MultiViewPixelRemap r;
@@ -517,6 +555,8 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         return skipped(W1Skip::Indirect);
     if (swapped_ || scaleDraw_ || stretchDraw_ || !unseenSwaps_.empty())
         return skipped(W1Skip::PixelSwapped);
+    if (w2Settings_.on && (tracker_.eye() > 1 || !w2Frame_[tracker_.eye()].valid))
+        return skipped(W1Skip::NoFocus);
     {
         ID3D11GeometryShader* gs = nullptr;
         ID3D11HullShader* hs = nullptr;
@@ -602,15 +642,27 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
     w1_shift(in, w1AskedW_, moved);
     D3D11_VIEWPORT two[2] = {vps[0], vps[0]};
     two[1].TopLeftX = moved[0];
+    const long r0[4] = {rects[0].left, rects[0].top, rects[0].right, rects[0].bottom};
+    long r1[4] = {};
+    if (w2Settings_.on) {
+        // W2: the focus view: viewport 1 the focus viewport, the remap (the eye's whole viewport: the eye's, set at its
+        // start; another: its own) bound at the vertex slot, the scissor mapped onto the focus viewport.
+        if (!w2_draw(context, s.vp, two, nr, r0, r1)) {
+            context->VSSetConstantBuffers(kVertexSlot, 1, &s.vsCb);
+            drop(s.vsCb);
+            let_go();
+            return skipped(W1Skip::NoFocus);
+        }
+    } else {
+        context->VSSetConstantBuffers(kVertexSlot, 1, &w1RemapCb_);
+        if (nr >= 1)
+            w1_shift_rect(r0, w1AskedW_, r1);
+    }
     context->RSSetViewports(2, two);
     if (nr >= 1) {
-        const long r0[4] = {rects[0].left, rects[0].top, rects[0].right, rects[0].bottom};
-        long r1[4];
-        w1_shift_rect(r0, w1AskedW_, r1);
         D3D11_RECT pair[2] = {rects[0], {r1[0], r1[1], r1[2], r1[3]}};
         context->RSSetScissorRects(2, pair);
     }
-    context->VSSetConstantBuffers(kVertexSlot, 1, &w1RemapCb_);
     context->VSSetShader(twin, s.vsInstances, s.vsInstanceCount);
     w1_pixel(context, s);
     s.instanced = instanced;
@@ -710,7 +762,9 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
         w1_stamp(context, e * 2 + 1);
     if (!sceneWide_.widened || !sceneResource_ || w1OffFrame_)
         return;
-    if (w1CompareFrame_ && (e == 0 || e == 1))
+    if (w2Settings_.on)
+        w2_snapshot(context, e);  // (W2: the room holds the focus view: W1's same-camera compare doesn't apply)
+    else if (w1CompareFrame_ && (e == 0 || e == 1))
         w1_compare(context, e);
     if (w1SaveFrame_ && e == 0) {
         const int32_t rect[4] = {0, 0, static_cast<int32_t>(sceneWide_.w), static_cast<int32_t>(sceneWide_.h)};

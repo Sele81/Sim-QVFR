@@ -58,6 +58,10 @@
 // grid judges a low-contrast depth (a cockpit's raw depth near 1) when 1:1 and squeezed are told apart. Stage W1 (the
 // second view into the room, ac_w1) lives in this class too, its code in mod_w1.cpp (mod_w1_logic.h says what it does).
 //
+// 0.5.0: stage W2 (ac_w2; mod_w2.cpp, mod_w2_logic.h): W1's second view drawn with the focus view's camera into a viewport
+// of the focus view's size in the room, its final picture a colour transfer of the eye's own post, and the four views
+// handed to the core's compositor (qvfr_views_atlas_rects, the record by qvfr_take_frame).
+//
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
 // thread-safe entries.
@@ -66,15 +70,20 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include <d3d11.h>
+
+#include "mod.hpp"
 #include "mod_api.h"
 #include "mod_asked_copy.h"
 #include "mod_tracker.h"
 #include "mod_w0_logic.h"
 #include "mod_w1_logic.h"
+#include "mod_w2_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -89,6 +98,9 @@ struct ID3D11ClassInstance;
 struct ID3D11InputLayout;
 struct ID3D11Query;
 struct ID3D11DepthStencilView;
+struct ID3D11ComputeShader;
+struct ID3D11UnorderedAccessView;
+struct ID3D11SamplerState;
 
 namespace acmod {
 
@@ -145,6 +157,22 @@ public:
     bool on_draw_replace(void* context, int32_t entry, const SqvfrDrawCall* call);
     // ExecuteCommandList (only observed with ac_w1): NVIDIA's two views off before the game's list runs.
     void on_execute(void* context);
+
+    // ---- W2 (mod_w2.cpp): the focus view in the room, its picture by a colour transfer, the four views composed ----
+    void configure_w2(const W2Settings& settings) { w2Settings_ = settings; }
+    const W2Settings& w2_settings() const { return w2Settings_; }
+    // qvfr_start's focus box shares (of each eye's tangent width and height).
+    void w2_start(double focusFraction, double focusFractionY);
+    // The core's threads (xrLocateViews): the views as the game gets them, the box centre, the convergence's aim.
+    void w2_note_views(const SqvfrView* views, uint32_t count);
+    void w2_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample);
+    void w2_set_aim(const float (&tan)[2], bool valid);
+    // xrEndFrame (the core's compose; on the thread the game draws on): the record (`take` false: the latest, not taken)
+    // and the atlas of the four views (null: nothing composed this frame).
+    bool w2_take_frame(SqvfrViews4Frame& frame, bool take);
+    void* w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]);
+    double w2_fixation_m();
+    int32_t w2_multi_view() const;
 
 private:
     struct PsInfo {
@@ -520,8 +548,9 @@ private:
     // first draw), read back frames later.
     struct W1Timing {
         ID3D11Query* disjoint = nullptr;
-        ID3D11Query* ts[4] = {};  // eye 0 start, end, eye 1 start, end
-        bool stamped[4] = {};
+        // eye 0 start, end, eye 1 start, end; W2: eye 0's snapshot start, end, eye 1's, the atlas's start, end
+        ID3D11Query* ts[10] = {};
+        bool stamped[10] = {};
         uint64_t frame = 0;
         bool on = true;  // the second view drawn in that frame
         bool ended = false;
@@ -602,6 +631,154 @@ private:
     W1Counts w1c_, w1Since_;
     bool w1VerdictSaid_ = false;
     bool w1SettingsSaid_ = false;
+    // ---- W2 (mod_w2.cpp) ----
+    // One tracker eye's geometry this frame: the view it is, its edges and the focus box's (tangents), the focus picture's
+    // rectangle on the eye, the focus viewport in the room, the twins' remap and the pixel remap, the fit's rectangle.
+    struct W2Eye {
+        bool valid = false;
+        int view = -1;
+        float eyeTan[4] = {}, focusTan[4] = {};
+        W2Rect f, fv;
+        float remap[4] = {1, 0, 1, 0};
+        float pixel[16] = {};  // sqvfr::MultiViewPixelRemap
+        uint32_t fit[4] = {};
+        bool fitOk = false;
+        bool compare = false, save = false;  // the frame's self-check and ac_save
+    };
+    // An eye's snapshot (its scene end): the room and the eye's "before" resolved, with the geometry drawn with.
+    struct W2Snap {
+        uint64_t frame = UINT64_MAX;
+        bool done = false;
+        W2Eye g;
+    };
+    struct W2Tex {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        uint32_t w = 0, h = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    // A texture known to hold an eye's final (the game's, or a copy of it: OpenComposite's swapchain images).
+    struct W2Known {
+        void* texture = nullptr;
+        int eye = -1;
+        uint64_t frame = 0;
+    };
+    struct W2Counts {
+        uint64_t frames = 0, composed = 0, notComposed = 0, reused = 0, otherViewportDraws = 0;
+        double cpuMs = 0;
+        double gpuTransfer = 0;
+        uint64_t gpuTransferFrames = 0;
+    };
+    // The census of a frame's passes outside the doubled scene parts.
+    struct W2Census {
+        uint64_t sceneDraws = 0, sideDraws = 0, sidePasses = 0, postDraws = 0, postPasses = 0, postMultiDraws = 0,
+                 final8Passes = 0, outsideDraws = 0, outsidePasses = 0;
+    };
+    struct W2Pass {
+        bool open = false;
+        uint64_t frame = 0, draws = 0;
+        int eye = -1;
+        Phase phase = Phase::None;
+        BindKind kind = BindKind::None;
+        uint32_t format = 0, w = 0, h = 0;
+    };
+    void w2_session_start();
+    void w2_session_end();
+    void w2_release();
+    void w2_frame_begin(ID3D11DeviceContext* context);
+    void w2_projection_check();
+    bool w2_buffers();
+    void w2_eye_start(ID3D11DeviceContext* context);
+    // W1's doubled draw: viewport 1 the focus viewport, the remap for the draw's viewport bound at the vertex slot, the
+    // game's first scissor mapped. False: no focus geometry for this eye (drawn into the eye alone).
+    bool w2_draw(ID3D11DeviceContext* context, const float (&vp)[6], D3D11_VIEWPORT (&two)[2], uint32_t scissors,
+                 const long (&scissor0)[4], long (&scissor1)[4]);
+    bool w2_texture(W2Tex& t, uint32_t w, uint32_t h, DXGI_FORMAT format, bool rtv);
+    bool w2_tools();
+    ID3D11ShaderResourceView* w2_scene_view();
+    void w2_snapshot(ID3D11DeviceContext* context, int eye);
+    void w2_note_final(void* resource);
+    void w2_note_copy(void* src, void* dst);
+    int w2_eye_of(void* image) const;
+    bool w2_on_render_thread();
+    void w2_refuse(const char* why);
+    void w2_save(ID3D11DeviceContext* context, const int (&eyeOf)[2], const W2Atlas& layout);
+    void w2_collect(ID3D11DeviceContext* context);
+    void w2_census_draw();
+    void w2_pass_start();
+    void w2_pass_done();
+    std::string w2_census_text(const W2Census& c, uint64_t frames, const char* over) const;
+    W2Tally w2_tally() const;
+    void w2_summary(uint64_t frames);
+    void w2_verdict_now();
+
+    W2Settings w2Settings_;
+    std::atomic<unsigned long> renderThread_{0};  // the thread the observers run on (the game's render thread)
+    // The core's threads' (under w2Mutex_): the views' edges, the box centre, the aim, the box's shares.
+    std::mutex w2Mutex_;
+    float w2ViewTan_[2][4] = {};
+    bool w2ViewsKnown_ = false;
+    float w2Gaze_[2][2] = {};
+    bool w2GazeValid_[2] = {};
+    bool w2GazeSample_ = false;
+    float w2Aim_[2] = {};
+    bool w2AimValid_ = false;
+    double w2Fx_ = 0, w2Fy_ = 0;
+    // The render thread's.
+    bool w2Capable_ = false, w2Fits_ = false;
+    W2Eye w2Frame_[2];
+    W2Snap w2Snap_[2];
+    int w2ViewOfEye_[2] = {0, 1};
+    bool w2OrderSeen_ = false;
+    void* w2FinalOf_[2] = {};
+    std::vector<W2Known> w2Known_;
+    bool w2Pending_ = false, w2Reuse_ = false, w2HaveRecord_ = false;
+    SqvfrViews4Frame w2Record_ = {};
+    uint64_t w2ComposedFrame_ = UINT64_MAX;
+    std::vector<std::string> w2Refused_;
+    std::vector<std::string> w2PassesSaid_;
+    bool w2VerdictSaid_ = false, w2ThreadSaid_ = false, w2OrderSaid_ = false, w2FormatSaid_ = false, w2FitSaid_ = false;
+    bool w2GeometrySaid_ = false, w2ProjectionSaid_ = false;
+    int w2ProjectionMatch_ = 0;
+    W2Counts w2c_, w2Since_;
+    W2Census w2Census_, w2CensusSince_;
+    W2Pass w2Pass_;
+    W2Compares w2Focus_, w2Scene_;
+    sqvfr::Fixation w2Fixation_;
+    // GPU objects.
+    ID3D11Buffer* w2RemapCb_ = nullptr;      // the twins' remap for the eye's whole viewport (per eye)
+    ID3D11Buffer* w2RemapDrawCb_ = nullptr;  // ... for a draw with another viewport
+    ID3D11Buffer* w2PixelCb_ = nullptr;      // the pixel-position remap (per eye)
+    bool w2ToolsTried_ = false, w2ToolsOk_ = false;
+    ID3D11VertexShader* w2Vs_ = nullptr;
+    ID3D11PixelShader* w2ResolvePs_ = nullptr;
+    ID3D11PixelShader* w2ApplyPs_ = nullptr;
+    ID3D11PixelShader* w2UpscalePs_ = nullptr;
+    ID3D11ComputeShader* w2FitCs_ = nullptr;
+    ID3D11ComputeShader* w2CurveCs_ = nullptr;
+    ID3D11ComputeShader* w2ResidualCs_ = nullptr;
+    ID3D11Buffer* w2K_ = nullptr;
+    ID3D11SamplerState* w2Sampler_ = nullptr;
+    ID3D11Buffer* w2Acc_ = nullptr;
+    ID3D11UnorderedAccessView* w2AccUav_ = nullptr;
+    ID3D11ShaderResourceView* w2AccSrv_ = nullptr;
+    ID3D11Buffer* w2Curve_ = nullptr;
+    ID3D11UnorderedAccessView* w2CurveUav_ = nullptr;
+    ID3D11ShaderResourceView* w2CurveSrv_ = nullptr;
+    ID3D11Buffer* w2Resid_ = nullptr;
+    ID3D11UnorderedAccessView* w2ResidUav_ = nullptr;
+    ID3D11ShaderResourceView* w2ResidSrv_ = nullptr;
+    ID3D11ShaderResourceView* w2SceneSrv_ = nullptr;
+    void* w2SceneSrvOf_ = nullptr;
+    W2Tex w2FocusPre_[2], w2EyePre_[2], w2FocusFinal_[2], w2EyeCrop_[2], w2Composite_, w2EyeFull_;
+    ID3D11Texture2D* w2Atlas_ = nullptr;
+    ID3D11ShaderResourceView* w2AtlasPostSrv_ = nullptr;
+    W2Atlas w2AtlasDesc_;
+    uint32_t w2AtlasFormat_ = 0;
+    // cbCamera's projection (+64.., the first eight floats), read with the camera.
+    float cameraProj_[8] = {};
+    bool cameraProjRead_ = false;
 };
 
 }  // namespace acmod

@@ -61,6 +61,7 @@ enum class W1Skip : uint32_t {
     Layout,       // instancing: an input layout of per-instance data without its twin, or one never seen made
     PixelSwapped, // W0 already drew this draw with a pixel shader of its own (a twin or a copy)
     NvapiFailed,  // NVIDIA's two views refused at this draw, and no instanced twin to fall back on
+    NoFocus,      // W2: no focus view geometry for this eye this frame (the views' edges not known yet, or it doesn't fit)
     Count
 };
 
@@ -77,6 +78,7 @@ inline const char* w1_skip_name(W1Skip s) {
         case W1Skip::Layout: return "an input layout instancing can't double";
         case W1Skip::PixelSwapped: return "W0 drew it with a pixel shader of its own";
         case W1Skip::NvapiFailed: return "NVIDIA's two views refused";
+        case W1Skip::NoFocus: return "W2: no focus view geometry";
         default: return "doubled";
     }
 }

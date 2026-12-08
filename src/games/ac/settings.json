@@ -104,6 +104,34 @@
       "enable_if": { "key": "ac_w1", "equals": true }
     },
     {
+      "key": "ac_w2",
+      "type": "toggle",
+      "label": "Compose the focus view (stage W2)",
+      "help": "On: the second view is the focus view (sharper, over the focus box), its look matched to the eye's own post-processing by a colour transfer, and the headset shows it composed into the eye. Turns the second view on with it. Off: as before.",
+      "default": false,
+      "enable_if": { "key": "ac_widen", "equals": true }
+    },
+    {
+      "key": "ac_w2_follow",
+      "type": "toggle",
+      "label": "Focus box where Sim-QVFR puts it",
+      "help": "On: the focus box converges on what you look at (and follows your eyes when eye tracking is on). Off: fixed, centred straight ahead in each eye.",
+      "default": false,
+      "enable_if": { "key": "ac_w2", "equals": true }
+    },
+    {
+      "key": "ac_w2_residual",
+      "type": "number",
+      "label": "Glare and vignette carried over",
+      "help": "How much of the eye's large-scale glow, glare and vignette the focus view takes over, on top of its colours (0: the colours alone).",
+      "min": 0,
+      "max": 200,
+      "integer": true,
+      "default": 100,
+      "unit": " %",
+      "enable_if": { "key": "ac_w2", "equals": true }
+    },
+    {
       "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",

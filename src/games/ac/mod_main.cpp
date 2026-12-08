@@ -14,6 +14,11 @@
 // Stage W1 (0.4.0, ac_w1, default 0; mod_w1_logic.h): every scene draw into the widened targets also draws a second view
 // into the room beside the eye (NVIDIA's multi-view rendering through the twins at vertex slot 8, or instancing), with
 // the eye's own camera, checked against the eye's part; the eye's part, and the headset, stay as W0's (stock).
+//
+// Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
+// narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
+// of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
+// record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
 #include <cmath>
 #include <cstring>
 
@@ -27,7 +32,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.4.0";
+constexpr const char* kVersion = "0.5.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -58,13 +63,46 @@ public:
     // QVFR (W0): on with a core that has the entries it needs, else the game as stock.
     int32_t has_qvfr() override { return core_has_w0(host_) ? 1 : 0; }
     // Composed by the D3D11 compositor, as separate views (one image per eye, submitted full-rect by OpenComposite), the
-    // focus views the mod's own images: the layer offers the periphery's size alone. W0 hands no atlas (null each
-    // frame): the headset shows the two eyes as the game drew them.
+    // focus views the mod's own images: the layer offers the periphery's size alone. W0/W1 hand no atlas (null each
+    // frame): the headset shows the two eyes as the game drew them. W2 (ac_w2) hands the four views and their record.
     int32_t qvfr_composable() override { return 0; }
     int32_t qvfr_compose_d3d11() override { return 1; }
     int32_t qvfr_separate_views() override { return 1; }
     int32_t qvfr_focus_own_targets() override { return 1; }
-    void* qvfr_views_atlas_rects(void* const (&)[2], const int32_t (&)[2][4], float (&)[4][4]) override { return nullptr; }
+    void* qvfr_views_atlas_rects(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) override {
+        void* atlas = nullptr;
+        safely(host_, "qvfr_views_atlas_rects", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                atlas = w0_.w2_atlas(eyes, rects, uv);
+        });
+        return atlas;
+    }
+    bool qvfr_take_frame(SqvfrViews4Frame& frame) override {
+        bool ok = false;
+        safely(host_, "qvfr_take_frame", [&] { ok = w0Attached_ && w0_.w2_settings().on && w0_.w2_take_frame(frame, true); });
+        return ok;
+    }
+    bool qvfr_latest_frame(SqvfrViews4Frame& frame) override {
+        bool ok = false;
+        safely(host_, "qvfr_latest_frame",
+               [&] { ok = w0Attached_ && w0_.w2_settings().on && w0_.w2_take_frame(frame, false); });
+        return ok;
+    }
+    void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
+        safely(host_, "qvfr_note_views", [&] { w0_.w2_note_views(views, count); });
+    }
+    void qvfr_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample) override {
+        safely(host_, "qvfr_set_gaze", [&] { w0_.w2_set_gaze(tan, valid, sample); });
+    }
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override {
+        safely(host_, "qvfr_set_fixation_aim", [&] { w0_.w2_set_aim(tan, valid); });
+    }
+    double qvfr_fixation_m() override {
+        double m = 0;
+        safely(host_, "qvfr_fixation_m", [&] { m = w0_.w2_fixation_m(); });
+        return m;
+    }
+    int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
     // The room follows the launch's layout: live resolution waits for a later stage.
     int32_t qvfr_live_resolution() override { return 0; }
     // OpenComposite games destroy swapchains off the frame thread in some runtimes (ACC); AC's measured runs did it on
@@ -80,13 +118,15 @@ public:
             for (uint64_t n : probe_.at_pending())
                 at += acmod::printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
             log(acmod::printf_string("ac: mod %s (SDK, ABI %u): W0, the eye-size multisampled textures widened (%s); W1 %s; "
+                                     "W2 %s; "
                                      "the core's mode %ls; probe %s, scene frames described (ac_probe_at) %s",
                                      kVersion, SQVFR_ABI_VERSION,
                                      core_has_w0(host_) ? "the game renders each eye at the periphery's size, as stock"
                                                         : "off: this core lacks entries it needs",
-                                     w0_.w1_settings().on ? "on (ac_w1 1: a second view into the room, the eye's own "
-                                                            "camera; the headset still shows the eyes as stock)"
-                                                          : "off (ac_w1 0)",
+                                     w0_.w1_settings().on ? "on (a second view into the room)" : "off (ac_w1 0)",
+                                     w0_.w2_settings().on ? "on (ac_w2 1: the second view is the focus view, its picture "
+                                                            "a colour transfer of the eye's post, composed by the core)"
+                                                          : "off (ac_w2 0: the headset shows the eyes as stock)",
                                      mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off",
                                      at.empty() ? "none" : at.c_str()));
         });
@@ -107,6 +147,7 @@ public:
                      lay.cropHeight > 0 ? lay.cropHeight : 1.0};
             }
             w0_.started(l);
+            w0_.w2_start(start.focusFraction, start.focusFractionY);
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
@@ -123,6 +164,12 @@ public:
                                      "ac_w1_pixel_twins %d",
                                      w1.on ? 1 : 0, w1.instancing ? 1 : 0, w1.ab ? 1 : 0, w1.viewsPerDraw ? 1 : 0,
                                      w1.pixelTwins ? 1 : 0));
+            const acmod::W2Settings& w2 = w0_.w2_settings();
+            log(acmod::printf_string("ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
+                                     "of each eye's tangents)%s",
+                                     w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0,
+                                     start.focusFraction, start.focusFractionY,
+                                     w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
         });
         return ok;
     }
@@ -206,7 +253,11 @@ private:
                                          toggle("ac_dump_shaders"), toggle("ac_sample_scale"),
                                          toggle("ac_sample_scale_fail")));
         w0_.save_at(p.at);
-        w0_.configure_w1(acmod::w1_settings(toggle("ac_w1"), toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
+        w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
+                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
+        // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
+        const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");
+        w0_.configure_w1(acmod::w1_settings(w1On, toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
                                             toggle("ac_w1_views_per_draw"), toggle("ac_w1_pixel_twins")));
     }
     int toggle(const char* key) const {
