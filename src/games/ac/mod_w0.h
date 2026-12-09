@@ -185,6 +185,12 @@ public:
     // and the atlas of the four views (null: nothing composed this frame).
     bool w2_take_frame(SqvfrViews4Frame& frame, bool take);
     void* w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]);
+    // The atlas's cell (0.9.1, the core's qvfr_target_sizes: each view's region fits one; 0 x 0 before the first atlas):
+    // the core's focus_layer takes an atlas two cells wide and high as a scene frame and sizes its swapchain from it.
+    void w2_atlas_cell(int32_t (&cell)[2]) const {
+        cell[0] = w2AtlasCell_[0].load();
+        cell[1] = w2AtlasCell_[1].load();
+    }
     double w2_fixation_m();
     int32_t w2_multi_view() const;
 
@@ -864,6 +870,7 @@ private:
     ID3D11Texture2D* w2Atlas_ = nullptr;
     ID3D11ShaderResourceView* w2AtlasPostSrv_ = nullptr;
     W2Atlas w2AtlasDesc_;
+    std::atomic<int32_t> w2AtlasCell_[2] = {0, 0};  // w2AtlasDesc_'s cw / ch, for w2_atlas_cell
     uint32_t w2AtlasFormat_ = 0;
     // ---- W3 ----
     W3Settings w3Settings_;

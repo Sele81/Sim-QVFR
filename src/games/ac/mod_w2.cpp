@@ -534,6 +534,7 @@ void W0::w2_release() {
     drop(w2AtlasPostSrv_);
     drop(w2Atlas_);
     w2AtlasDesc_ = W2Atlas();
+    w2AtlasCell_[0] = w2AtlasCell_[1] = 0;
     w2AtlasFormat_ = 0;
     w2ToolsTried_ = w2ToolsOk_ = false;
     w2Pending_ = w2Reuse_ = false;
@@ -1330,7 +1331,11 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     // The focus pictures' size: the frame's (both eyes drew at one size; a reused A/B frame keeps the atlas it had).
     const uint32_t fw = reuse && w2AtlasDesc_.w ? w2FocusFinal_[0].w : w2Snap_[0].g.fw,
                    fh = reuse && w2AtlasDesc_.w ? w2FocusFinal_[0].h : w2Snap_[0].g.fh;
-    const W2Atlas layout = w2_atlas_layout(eyeW, eyeH, fw, fh);
+    // The cell held at the largest focus view the launch can draw (0.9.1): one atlas size for the session, whatever the
+    // live focus size (the core's focus_layer sizes its swapchain from it, qvfr_target_sizes). Within 8192 a cell.
+    const uint32_t cellW = std::min<uint32_t>(w3Settings_.on ? w3Room_.maxFocusW : room_.focusW, 8192),
+                   cellH = std::min<uint32_t>(w3Settings_.on ? w3Room_.maxFocusH : room_.focusH, 8192);
+    const W2Atlas layout = w2_atlas_layout(eyeW, eyeH, fw, fh, cellW, cellH);
     if (!w2Atlas_ || w2AtlasDesc_.w != layout.w || w2AtlasDesc_.h != layout.h || w2AtlasFormat_ != static_cast<uint32_t>(typeless)) {
         drop(w2AtlasPostSrv_);
         drop(w2Atlas_);
@@ -1348,6 +1353,8 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             return nullptr;
         }
         w2AtlasDesc_ = layout;
+        w2AtlasCell_[0] = static_cast<int32_t>(layout.cw);
+        w2AtlasCell_[1] = static_cast<int32_t>(layout.ch);
         w2AtlasFormat_ = static_cast<uint32_t>(typeless);
         log(printf_string("W2: the core composes from an atlas of W2's %ux%u (format %u): the eyes %ux%u / %ux%u on its "
                           "top row, their focus pictures %ux%u under them",

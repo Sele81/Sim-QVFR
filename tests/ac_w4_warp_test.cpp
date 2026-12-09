@@ -782,9 +782,11 @@ int SIM_QVFR_TEST_MAIN() {
     double w4Mean = 99, w4P99 = 99;
     int w4Worst = 255;
     acmod::W3Measure w4Seam;
-    if (aw == 2 * W && ah == 2 * H && ref.size() == static_cast<size_t>(rw) * rh * 4) {
-        diff(atlasPx, aw, 0, H, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, w4Mean, w4P99, w4Worst);
-        w4Seam = seam(atlasPx, aw, H, FW, FH, Fx, Fy, Fw, Fh, W, H);
+    // (0.9.1: the atlas's cell held at the room's largest focus view, at least the eye: the focus pictures at (0, ah / 2))
+    if (aw >= 2 * W && ah >= 2 * H && ref.size() == static_cast<size_t>(rw) * rh * 4) {
+        diff(atlasPx, aw, 0, ah / 2, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, w4Mean, w4P99,
+             w4Worst);
+        w4Seam = seam(atlasPx, aw, ah / 2, FW, FH, Fx, Fy, Fw, Fh, W, H);
     }
     // (the dither alone: each focus pixel takes the eye's dither cell where the reference has its own; measured with the
     // dither off: mean 0.39, p99 2, worst 4; the rest the glare from the eye's content and the scene's MSAA edges)
@@ -877,9 +879,10 @@ int SIM_QVFR_TEST_MAIN() {
     double tMean = 0, tP99 = 0;
     int tWorst = 0;
     acmod::W3Measure tSeam;
-    if (atlas3.size() == static_cast<size_t>(2 * W) * 2 * H * 4) {
-        diff(atlas3, 2 * W, 0, H, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, tMean, tP99, tWorst);
-        tSeam = seam(atlas3, 2 * W, H, FW, FH, Fx, Fy, Fw, Fh, W, H);
+    if (aw >= 2 * W && ah >= 2 * H && atlas3.size() == static_cast<size_t>(aw) * ah * 4) {
+        diff(atlas3, aw, 0, ah / 2, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, tMean, tP99,
+             tWorst);
+        tSeam = seam(atlas3, aw, ah / 2, FW, FH, Fx, Fy, Fw, Fh, W, H);
     }
     std::snprintf(what, sizeof(what), "ac_w4=0 (W3's transfer): against the same reference mean %.3f, p99 %.1f, worst %d; "
                                       "W3's measure %s (W4's: mean %.3f, p99 %.1f, rim %.2f)",
@@ -995,8 +998,8 @@ int SIM_QVFR_TEST_MAIN() {
     const std::string log8 = log_text().substr(log8Start);
     double cMean = 99, cP99 = 99;
     int cWorst = 255;
-    if (atlas8.size() == static_cast<size_t>(2 * W) * 2 * H * 4)
-        diff(atlas8, 2 * W, 0, H, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, cMean, cP99,
+    if (aw >= 2 * W && ah >= 2 * H && atlas8.size() == static_cast<size_t>(aw) * ah * 4)
+        diff(atlas8, aw, 0, ah / 2, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, cMean, cP99,
              cWorst);
     std::snprintf(what, sizeof(what), "a clean ini: %d of 200 frames composed; the focus picture against the reference mean "
                                       "%.3f, p99 %.1f, worst %d (session 1's bounds)",

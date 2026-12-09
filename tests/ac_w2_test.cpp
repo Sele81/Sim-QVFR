@@ -130,6 +130,15 @@ int SIM_QVFR_TEST_MAIN() {
               "each view's region: the eyes on top, each focus picture under its eye, at its own size");
         const W2Atlas b = w2_atlas_layout(ew, eh, 3000, 2500);
         check(b.cw == 3000 && b.ch == 2500, "a focus view larger than the eye: the cells its size");
+        // 0.9.1: the cell held at the room's largest focus view (2976 x 2084): one atlas size whatever the live focus
+        // size, the focus pictures still at their own size in it.
+        const W2Atlas c = w2_atlas_layout(ew, eh, 1817, 1459, 2976, 2084);
+        const W2Atlas d = w2_atlas_layout(ew, eh, 2520, 2024, 2976, 2084);
+        check(c.cw == 2976 && c.ch == 2084 && c.w == 5952 && c.h == 4168 && d.w == c.w && d.h == c.h &&
+                  close_to(c.uv[1][0], 0.5, 1e-6) && close_to(c.uv[0][2], 2595.0 / 5952, 1e-6) &&
+                  close_to(c.uv[3][0], 0.5, 1e-6) && close_to(c.uv[3][1], 0.5, 1e-6) &&
+                  close_to(c.uv[3][2], 1817.0 / 5952, 1e-6) && close_to(d.uv[2][2], 2520.0 / 5952, 1e-6),
+              "the cell held at the room's largest focus view: one atlas size, each region at its own size");
     }
     // ---- The transfer's reference ----
     {

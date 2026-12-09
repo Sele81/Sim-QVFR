@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.0";
+constexpr const char* kVersion = "0.9.1";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -166,6 +166,16 @@ public:
                 atlas = w0_.w2_atlas(eyes, rects, uv);
         });
         return atlas;
+    }
+    // The atlas's cell (0.9.1): W2's atlas is two cells wide and high, each view's region inside one, held at the
+    // largest focus view the room takes. The core's [experiment] focus_layer reads it to know a scene atlas and to size
+    // the focus views' own swapchain once; nothing else in the core reads it for this game (output 0: no VRAM census).
+    void qvfr_target_sizes(int32_t (&render)[2], int32_t (&output)[2]) override {
+        render[0] = render[1] = output[0] = output[1] = 0;
+        safely(host_, "qvfr_target_sizes", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                w0_.w2_atlas_cell(render);
+        });
     }
     bool qvfr_take_frame(SqvfrViews4Frame& frame) override {
         bool ok = false;

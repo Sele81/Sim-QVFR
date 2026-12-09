@@ -519,7 +519,17 @@ int SIM_QVFR_TEST_MAIN() {
     a->qvfr_set_live_layout(simqvfr::views4_layout(0.5, 0.5, 0.5));
     for (int f = 0; f < 30; ++f)
         one(true);
-    check(atlas && close_to(uv[2][2] * 2 * 400, 400, 1e-3) && close_to(uv[2][3] * 2 * 320, 320, 1e-3),
+    // (0.9.1: the atlas's cell held at the room's largest focus view: each region's pixels from the atlas's own size)
+    const auto atlasSize = [&](UINT& w, UINT& h) {
+        D3D11_TEXTURE2D_DESC d = {};
+        if (atlas)
+            atlas->GetDesc(&d);
+        w = d.Width;
+        h = d.Height;
+    };
+    UINT aw = 0, ah = 0;
+    atlasSize(aw, ah);
+    check(atlas && close_to(uv[2][2] * aw, 400, 1e-2) && close_to(uv[2][3] * ah, 320, 1e-2),
           "a live size change: the atlas's focus pictures 400x320");
     geometry(400, 320, "after the live size change");
     // 4. A live box change (the headset menu's focus size down to 30%).
@@ -534,7 +544,8 @@ int SIM_QVFR_TEST_MAIN() {
     recordWrong = recordChecked = 0;
     for (int f = 0; f < 30; ++f)
         one(true);
-    check(recordWrong == 0 && close_to(uv[2][2] * 2 * 400, 400, 1e-3), "the clamp: drawn 400x320, the box as given");
+    atlasSize(aw, ah);
+    check(recordWrong == 0 && close_to(uv[2][2] * aw, 400, 1e-2), "the clamp: drawn 400x320, the box as given");
     geometry(400, 320, "clamped");
     // 6. On to the verdict (600 scene frames), the launch's sizes back.
     a->qvfr_set_live_layout(simqvfr::views4_layout(0.5, 0.35, 0.35));

@@ -188,10 +188,14 @@ struct W2Atlas {
     float uv[4][4] = {};
 };
 
-inline W2Atlas w2_atlas_layout(const uint32_t (&eyeW)[2], const uint32_t (&eyeH)[2], uint32_t focusW, uint32_t focusH) {
+// `cellW` x `cellH` (0.9.1): the cell at least that size, the largest focus view the launch can draw (the room's), so
+// the atlas keeps one size while the focus size changes live: never made again then, and the core's compositor sees
+// the same cell every frame (qvfr_target_sizes; its focus_layer swapchain made once, at that size).
+inline W2Atlas w2_atlas_layout(const uint32_t (&eyeW)[2], const uint32_t (&eyeH)[2], uint32_t focusW, uint32_t focusH,
+                               uint32_t cellW = 0, uint32_t cellH = 0) {
     W2Atlas a;
-    a.cw = std::max({eyeW[0], eyeW[1], focusW});
-    a.ch = std::max({eyeH[0], eyeH[1], focusH});
+    a.cw = std::max({eyeW[0], eyeW[1], focusW, cellW});
+    a.ch = std::max({eyeH[0], eyeH[1], focusH, cellH});
     a.w = 2 * a.cw;
     a.h = 2 * a.ch;
     const float aw = static_cast<float>(a.w), ah = static_cast<float>(a.h);
