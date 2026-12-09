@@ -183,6 +183,14 @@ static_assert(sizeof(W3Cell) == 32, "two RGBA32F texels");
 // difference of those two understates a seam; the rim against the eye at the same place doesn't).
 inline constexpr double kW3FocusMean = 4.0, kW3FocusP95 = 14.0;
 inline constexpr double kW3Seam = 4.0, kW3RimOffset = 3.0;
+// 0.8.0, the focus compare's 95th percentile told detail from look: each interior cell's difference less a fifth of the
+// EYE picture's own local contrast there (the range of its 3 x 3 cells round it, largest channel), never below 0. Fine
+// detail at twice the density (a fence mesh, a carbon weave, alpha-tested wires a mip level finer) changes a cell's
+// coverage, so its difference scales with the contrast of the detail; a wrong look (a seam, an offset, a block drawn in
+// the wrong place) doesn't, and smooth areas (sky, road, panels) keep their tolerance near 0. The mean, the rim, the
+// seam and the scene compare are unchanged. Measured on the W4 run's failing frame 2325 (fence mesh, carbon weave): the
+// raw 95th percentile 20.4 / 24.0 (saved pair re-scored), this one 2.7 / 3.4.
+inline constexpr double kW3DetailShare = 0.2;
 // The room's scene colour against the eye's, before any post (both tone mapped simply, x / (1 + x), sRGB-encoded): the
 // same camera at another density, so tighter.
 inline constexpr double kW3SceneMean = 3.0, kW3SceneP95 = 12.0;
@@ -195,7 +203,32 @@ struct W3Measure {
     size_t rimPairs = 0;
     double seam = 0, eyeStep = 0, seamExcess = 0, rimOffset = 0;
     double rimDiff = 0;  // the seam judged: the rim against the eye at the same place, mean of the largest channel
+    // 0.8.0: the 95th percentile of each interior cell's difference less kW3DetailShare x the eye's local contrast (the
+    // focus compare's p95 rule), and the median of that contrast (8-bit steps).
+    double p95Detail = 0, contrastP50 = 0;
 };
+
+// The eye picture's local contrast at cell (x, y): the range of A over its valid 3 x 3 cells, largest channel, 8-bit steps.
+inline double w3_local_contrast(const W3Cell* g, uint32_t gw, uint32_t gh, int x, int y) {
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    bool any = false;
+    for (int j = y - 1; j <= y + 1; ++j)
+        for (int i = x - 1; i <= x + 1; ++i) {
+            if (i < 0 || j < 0 || i >= static_cast<int>(gw) || j >= static_cast<int>(gh))
+                continue;
+            const W3Cell& c = g[static_cast<size_t>(j) * gw + i];
+            if (!(c.av > 0.5f))
+                continue;
+            any = true;
+            for (int k = 0; k < 3; ++k) {
+                lo[k] = std::min(lo[k], c.a[k]);
+                hi[k] = std::max(hi[k], c.a[k]);
+            }
+        }
+    if (!any)
+        return 0;
+    return 255.0 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+}
 
 inline double w3_max_diff(const float (&x)[3], const float (&y)[3]) {
     return 255.0 * std::max({std::fabs(x[0] - y[0]), std::fabs(x[1] - y[1]), std::fabs(x[2] - y[2])});
@@ -210,8 +243,10 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                                                                                          : &g[static_cast<size_t>(y) * gw + x];
     };
     const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-    std::vector<double> d;
+    std::vector<double> d, detail, contrast;
     d.reserve(static_cast<size_t>(gw) * gh);
+    detail.reserve(static_cast<size_t>(gw) * gh);
+    contrast.reserve(static_cast<size_t>(gw) * gh);
     double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0;
     for (int y = 0; y < static_cast<int>(gh); ++y)
         for (int x = 0; x < static_cast<int>(gw); ++x) {
@@ -232,8 +267,13 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                     }
                 }
             }
-            if (!rim)
-                d.push_back(w3_max_diff(c.a, c.b));
+            if (!rim) {
+                const double diff = w3_max_diff(c.a, c.b);
+                const double local = w3_local_contrast(g, gw, gh, x, y);
+                d.push_back(diff);
+                contrast.push_back(local);
+                detail.push_back(std::max(0.0, diff - kW3DetailShare * local));
+            }
         }
     m.cells = d.size();
     if (!d.empty()) {
@@ -244,6 +284,10 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
         std::sort(d.begin(), d.end());
         m.p95 = d[std::min(d.size() - 1, d.size() * 95 / 100)];
         m.worst = d.back();
+        std::sort(detail.begin(), detail.end());
+        m.p95Detail = detail[std::min(detail.size() - 1, detail.size() * 95 / 100)];
+        std::sort(contrast.begin(), contrast.end());
+        m.contrastP50 = contrast[contrast.size() / 2];
     }
     if (seam && m.rimPairs) {
         m.seamMeasured = true;
@@ -265,8 +309,12 @@ inline bool w3_measure_pass(bool focus, const W3Measure& m, std::string* why = n
     const double meanMax = focus ? kW3FocusMean : kW3SceneMean, p95Max = focus ? kW3FocusP95 : kW3SceneP95;
     if (!(m.mean <= meanMax))
         fail(printf_string("mean %.2f over %.1f", m.mean, meanMax));
-    if (!(m.p95 <= p95Max))
-        fail(printf_string("95th percentile %.2f over %.1f", m.p95, p95Max));
+    // The focus picture's p95: detail-aware (kW3DetailShare); the scene compare's: raw, as before.
+    if (focus ? !(m.p95Detail <= p95Max) : !(m.p95 <= p95Max))
+        fail(focus ? printf_string("95th percentile beyond detail %.2f over %.1f (raw %.2f; less %.1f x the eye's local "
+                                   "contrast, median %.1f)",
+                                   m.p95Detail, p95Max, m.p95, kW3DetailShare, m.contrastP50)
+                   : printf_string("95th percentile %.2f over %.1f", m.p95, p95Max));
     if (focus) {
         if (!m.seamMeasured || m.rimPairs < kW3MinRimPairs)
             fail(printf_string("the box's edge not measured (%zu pairs, %zu wanted)", m.rimPairs, kW3MinRimPairs));
@@ -288,6 +336,9 @@ inline std::string w3_measure_text(bool focus, const W3Measure& m) {
     std::string s = printf_string("%zu cells of %ux%u eye pixels: mean %.2f, 95th percentile %.2f, worst %.1f 8-bit steps",
                                   m.cells, kW3Cell, kW3Cell, m.mean, m.p95, m.worst);
     if (focus)
+        s += printf_string("; beyond detail (less %.1f x the eye's local contrast, median %.1f): 95th percentile %.2f",
+                           kW3DetailShare, m.contrastP50, m.p95Detail);
+    if (focus)
         s += m.seamMeasured ? printf_string("; the box's edge (%zu pairs): the rim against the periphery there %.2f, rim offset "
                                             "%+.2f; the step to the periphery outside %.2f, the eye's own there %.2f (excess "
                                             "%+.2f)",
@@ -298,11 +349,12 @@ inline std::string w3_measure_text(bool focus, const W3Measure& m) {
 
 struct W3Compares {
     uint64_t pass = 0, fail = 0;
-    double worstMean = 0, worstP95 = 0, worstSeam = 0, worstOffset = 0;
+    double worstMean = 0, worstP95 = 0, worstSeam = 0, worstOffset = 0, worstP95Detail = 0;
     void add(const W3Measure& m, bool ok) {
         (ok ? pass : fail) += 1;
         worstMean = std::max(worstMean, m.mean);
         worstP95 = std::max(worstP95, m.p95);
+        worstP95Detail = std::max(worstP95Detail, m.p95Detail);
         if (m.seamMeasured) {
             worstSeam = std::max(worstSeam, m.rimDiff);
             if (std::fabs(m.rimOffset) > std::fabs(worstOffset))
@@ -316,7 +368,7 @@ struct W3Compares {
                                       static_cast<unsigned long long>(pass), static_cast<unsigned long long>(pass + fail),
                                       worstMean, worstP95);
         if (focus)
-            s += printf_string(", seam %.2f, rim offset %+.2f", worstSeam, worstOffset);
+            s += printf_string(" (beyond detail %.2f), seam %.2f, rim offset %+.2f", worstP95Detail, worstSeam, worstOffset);
         return s + " 8-bit steps)";
     }
 };

@@ -2,7 +2,8 @@
 // menu's largest focus view, the VRAM cap, Direct3D 11's limit, never under the launch's need; the owner's headset and the
 // extremes); the live focus size and its clamp; the box's move in degrees; W3's compare rule on synthetic pictures (a
 // clean match, detail noise, a natural edge along the box's edge, a REAL seam that must FAIL, a uniform offset, too few
-// cells); the verdict (PASS, and its CHECK reasons).
+// cells); 0.8.0: the 95th percentile beyond detail (a fine pattern off in coverage PASSES, a block on a textured part
+// still FAILS); the verdict (PASS, and its CHECK reasons).
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -199,6 +200,50 @@ int SIM_QVFR_TEST_MAIN() {
         std::string why;
         check(!w3_measure_pass(true, m, &why) && why.find("95th") != std::string::npos,
               ("a misplaced block FAILS: " + why).c_str());
+    }
+    {
+        // 0.8.0, detail vs look. A fine pattern (a fence mesh, a carbon weave) over a twelfth of the box: the eye shows it
+        // at its density (cells alternating 0.25 / 0.85: the wires' coverage), the focus picture at twice the density with
+        // the wires' coverage 15% different (a finer mip, a thinner wire): 23 steps in every pattern cell, so the raw 95th
+        // percentile is over 14 (the old rule FAILED, as at the W4 run's frame 2325); the difference is under a fifth of
+        // the eye's own local contrast there: PASS, the mean, rim and seam untouched.
+        Pictures p;
+        for (uint32_t y = 0; y < p.gh; ++y)
+            for (uint32_t x = 0; x < p.gw; ++x) {
+                if (!(x >= 18 && x < 28 && y >= 15 && y < 25))
+                    continue;
+                const float v = (x + y) % 2 ? 0.85f : 0.25f;
+                const float vb = (x + y) % 2 ? 0.85f - 0.15f * 0.6f : 0.25f + 0.15f * 0.6f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    p.at(x, y).a[ch] = v;
+                    p.at(x, y).b[ch] = vb;
+                }
+            }
+        const W3Measure m = p.measure();
+        std::string why;
+        const bool ok = w3_measure_pass(true, m, &why);
+        std::snprintf(what, sizeof(what), "a fine pattern 15%% off in coverage: %s -> %s", w3_measure_text(true, m).c_str(),
+                      why.c_str());
+        check(ok && m.p95 > kW3FocusP95 && m.p95Detail <= kW3FocusP95 && m.mean <= kW3FocusMean, what);
+    }
+    {
+        // A wrong look on a textured part of the box is still caught: the same pattern, the focus picture 60 steps brighter
+        // over a block of it (something drawn in the wrong place, an exposure jump): FAILS on the 95th percentile.
+        Pictures p;
+        for (uint32_t y = 0; y < p.gh; ++y)
+            for (uint32_t x = 0; x < p.gw; ++x) {
+                if (!(x >= 14 && x < 34 && y >= 12 && y < 30))
+                    continue;
+                const float v = (x + y) % 2 ? 0.65f : 0.35f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    p.at(x, y).a[ch] = v;
+                    p.at(x, y).b[ch] = v + ((x >= 18 && x < 30 && y >= 14 && y < 26) ? 60.0f / 255.0f : 0.0f);
+                }
+            }
+        const W3Measure m = p.measure();
+        std::string why;
+        check(!w3_measure_pass(true, m, &why) && why.find("95th") != std::string::npos && m.p95Detail > kW3FocusP95,
+              ("a 60-step block on a textured part FAILS: " + why).c_str());
     }
     {
         // The scene compare: no seam rule; a grid too small FAILS.
