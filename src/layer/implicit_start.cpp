@@ -11,6 +11,7 @@
 
 #include "../log.h"
 #include "../log_prefix.h"
+#include "../log_prune.h"
 #include "../module_path.h"
 #include "../profile/profiles.h"
 
@@ -98,6 +99,9 @@ bool start(const games::GameInfo& game) {
     // Only a folder the launcher has set up (its ini there): a stray copy of the DLL makes nothing.
     if (!fs::is_regular_file(p.settings, ec))
         return false;
+    // The game's logs folder kept as a launch from the launcher keeps it, before this start adds its own (so never this
+    // run's): no launch of the launcher's ever prunes it for a game another program starts.
+    const PruneResult pruned = prune_logs(fs::path(p.runFolder).parent_path().wstring());
     fs::create_directories(p.runFolder, ec);
     if (ec)
         return false;
@@ -135,12 +139,22 @@ bool start(const games::GameInfo& game) {
         logf("implicit start: %ls started by %ls (pid %lu), %s; run folder %ls", game.name,
              parent.empty() ? L"an unknown process" : parent.c_str(), parentPid,
              admin == 1 ? "as administrator" : admin == 0 ? "normal rights" : "rights unknown", p.runFolder.c_str());
+        logf("implicit start: logs folder kept to the newest %d sessions (as the launcher's launches keep it): %d "
+             "removed, %.1f MB%s%s",
+             kKeepSessions, pruned.removed, pruned.bytes / (1024.0 * 1024.0),
+             pruned.cut ? "; more at the next start (at most " : "",
+             pruned.cut ? (std::to_string(kImplicitPruneMax) + " a start)").c_str() : "");
+        if (debug)
+            log_line("implicit start: detailed logs ([launcher] debug_logs): every start logs in detail while it is set "
+                     "(no launch of the launcher's counts it down for this game)");
     } catch (...) {
     }
     return true;
 }
 
 }  // namespace
+
+PruneResult prune_logs(const std::wstring& logsFolder) { return prune_logs_folder(logsFolder, kImplicitPruneMax); }
 
 std::wstring package_root(const std::wstring& layerDir) {
     const fs::path here = fs::path(layerDir).lexically_normal();

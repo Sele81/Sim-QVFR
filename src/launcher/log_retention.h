@@ -8,7 +8,8 @@
 //                                                       change) and the newest kKeepRegistryBackups
 //   sim-qvfr-report-<stamp>.zip, sim-qvfr-logs-<stamp>.zip   the newest kKeepReports of each
 //   cpu-profile-<stamp>.txt                            the newest kKeepCpuProfiles
-// It never touches anything it can't be sure is Sim-QVFR's own:
+// The same rules keep a game's logs folder at its implicit start (log_prune.h prune_logs_folder: Assetto Corsa, started by
+// Content Manager, never by a launch of the launcher's). It never touches anything it can't be sure is Sim-QVFR's own:
 //   - only the exact names above (<stamp> = 8 digits, '-', 6 digits; <time> = 6 digits), directly in the logs folder,
 //     and nothing at all when the logs folder is a link or junction;
 //   - only plain files, never a link or junction; a minidump only if it starts "MDMP", a zip only if it starts "PK";
@@ -24,18 +25,17 @@
 #include <string>
 #include <vector>
 
+#include "../log_prune.h"
+
 namespace simqvfr::launcher {
 
-inline constexpr int kKeepSessions = 30;
-inline constexpr int kKeepHangDumps = 5;
-inline constexpr int kKeepRegistryBackups = 10;
-inline constexpr int kKeepReports = 5;
-inline constexpr int kKeepCpuProfiles = 10;
-
-struct PruneResult {
-    int removed = 0;     // files and folders
-    uint64_t bytes = 0;  // their size
-};
+// (log_prune.h's, shared with the layer's implicit start)
+using simqvfr::kKeepCpuProfiles;
+using simqvfr::kKeepHangDumps;
+using simqvfr::kKeepRegistryBackups;
+using simqvfr::kKeepReports;
+using simqvfr::kKeepSessions;
+using simqvfr::PruneResult;
 PruneResult prune_logs(const std::wstring& logsFolder);
 
 // What the diagnostics wrote into `logsFolder` that nothing prunes: the folders captures, captures-*, pix and shaders,

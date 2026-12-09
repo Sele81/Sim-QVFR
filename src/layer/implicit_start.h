@@ -10,6 +10,7 @@
 #include <string>
 
 #include "../games/game.h"
+#include "../log_prune.h"
 
 namespace simqvfr::layer::implicit {
 
@@ -32,6 +33,13 @@ Paths paths_for(const std::wstring& layerDir, const std::wstring& gameId, const 
 // The game the implicit start sets up in a process with the exe `exeName`: a built-in externalStart game, only without
 // the launcher's variables (a launch from the launcher has its own context). Null: nothing to do.
 const games::GameInfo* start_game(const wchar_t* exeName, bool launcherVariables);
+
+// The game's logs folder (games\<id>\logs) kept as the launcher keeps it at a launch (log_prune.h: the newest 30
+// sessions and run folders, 5 hang dumps, ...), at each start before it adds its own run: a game another program starts
+// never has a launch of the launcher's to prune it. Bounded: at most kImplicitPruneMax removals a start (it runs inside
+// the game's process as it loads), the oldest first; the rest at the next start. Never throws.
+inline constexpr int kImplicitPruneMax = 24;
+PruneResult prune_logs(const std::wstring& logsFolder);
 
 // The run copy of the settings, as a launch from the launcher makes it: the launcher's ini whole, with the game's own
 // copy's keys over it when the launcher shows another game (profile/profiles.h game_settings_target); without a copy

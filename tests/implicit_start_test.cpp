@@ -219,6 +219,53 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "implicit: no launcher settings, no copy");
     }
 
+    // The logs folder kept as a launch from the launcher keeps it (log_prune.h), at most kImplicitPruneMax removals a
+    // start, the oldest first; only Sim-QVFR's own names, a run folder only emptied of a launch's own files.
+    {
+        const fs::path logs = dir / L"prune" / L"games" / L"ac" / L"logs";
+        const auto stamp = [](int i) {
+            wchar_t s[32];
+            swprintf_s(s, L"202512%02d-%06d", 1 + i / 10, 100000 + i);
+            return std::wstring(s);
+        };
+        for (int i = 0; i < 50; ++i) {
+            put_file(logs / (L"session-" + stamp(i) + L".log"), "log");
+            put_file(logs / (L"run-" + stamp(i)) / L"launch.txt", "launch");
+            put_file(logs / (L"run-" + stamp(i)) / L"sim-qvfr.ini", "[launcher]\r\n");
+        }
+        put_file(logs / (L"run-" + stamp(0)) / L"mine.txt", "the player's");  // not a launch's: the folder stays
+        put_file(logs / L"captures" / L"frame.png", "png");
+        put_file(logs / L"session-old.log", "not a stamp");
+        put_file(logs / L"hang-000001.dmp", "not a minidump");
+        const PruneResult first = implicit::prune_logs(logs.wstring());
+        const PruneResult second = implicit::prune_logs(logs.wstring());
+        const PruneResult third = implicit::prune_logs(logs.wstring());
+        int sessions = 0, runs = 0;
+        for (fs::directory_iterator it(logs, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::wstring name = it->path().filename().wstring();
+            sessions += name.rfind(L"session-2025", 0) == 0 ? 1 : 0;
+            runs += name.rfind(L"run-2025", 0) == 0 ? 1 : 0;
+        }
+        char what[256];
+        std::snprintf(what, sizeof(what), "implicit: pruned in bounded steps: %d (cut %d), %d (cut %d), %d removed",
+                      first.removed, first.cut ? 1 : 0, second.removed, second.cut ? 1 : 0, third.removed);
+        // 40 to go: the first start takes kImplicitPruneMax of them (one of those the run folder that stays), the next the rest.
+        check(first.cut && first.removed == implicit::kImplicitPruneMax - 1 && !second.cut &&
+                  first.removed + second.removed == 39 && third.removed == 0,
+              what);
+        check(sessions == 30 && runs == 31 && !fs::exists(logs / (L"session-" + stamp(19) + L".log")) &&
+                  fs::exists(logs / (L"session-" + stamp(20) + L".log")) && fs::exists(logs / (L"run-" + stamp(20))) &&
+                  !fs::exists(logs / (L"run-" + stamp(19))),
+              "implicit: the newest 30 sessions and run folders kept, the oldest gone");
+        check(fs::exists(logs / (L"run-" + stamp(0)) / L"mine.txt") &&
+                  !fs::exists(logs / (L"run-" + stamp(0)) / L"launch.txt") && fs::exists(logs / L"captures" / L"frame.png") &&
+                  fs::exists(logs / L"session-old.log") && fs::exists(logs / L"hang-000001.dmp"),
+              "implicit: a run folder with a file of the player's kept (only the launch's files gone), captures and "
+              "other names untouched, a dump without its signature left");
+        check(implicit::prune_logs((dir / L"prune" / L"none").wstring()).removed == 0,
+              "implicit: no logs folder, nothing done");
+    }
+
     // The built layer in a package (layer\ beside the launcher's settings), negotiated by a copy of this program.
     wchar_t self[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -256,16 +303,28 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         return l;
     }(), "inert: nothing written anywhere by those programs (only the test's own copies of itself)");
 
-    check(run_copy(games / L"acs.exe", arguments) == 0, "implicit: acs.exe negotiates the layer");
+    // Earlier races' logs (35 of each, older than any stamp now): the start keeps the newest 30 before adding its own.
     const fs::path logs = pkg / L"games" / L"ac" / L"logs";
+    for (int i = 0; i < 35; ++i) {
+        wchar_t s[32];
+        swprintf_s(s, L"20251101-%06d", 100000 + i);
+        put_file(logs / (std::wstring(L"session-") + s + L".log"), "log");
+        put_file(logs / (std::wstring(L"run-") + s) / L"launch.txt", "launch");
+    }
+    check(run_copy(games / L"acs.exe", arguments) == 0, "implicit: acs.exe negotiates the layer");
     fs::path run, session;
+    int oldSessions = 0, oldRuns = 0;
     for (fs::directory_iterator it(logs, ec), end; !ec && it != end; it.increment(ec)) {
         const std::wstring name = it->path().filename().wstring();
-        if (name.rfind(L"run-", 0) == 0)
+        oldSessions += name.rfind(L"session-2025", 0) == 0 ? 1 : 0;
+        oldRuns += name.rfind(L"run-2025", 0) == 0 ? 1 : 0;
+        if (name.rfind(L"run-", 0) == 0 && name > run.filename().wstring())
             run = it->path();
-        else if (name.rfind(L"session-", 0) == 0)
+        else if (name.rfind(L"session-", 0) == 0 && name > session.filename().wstring())
             session = it->path();
     }
+    check(oldSessions == 30 && oldRuns == 30 && run.filename().wstring().rfind(L"run-2025", 0) != 0,
+          "implicit: the start kept the newest 30 earlier sessions and run folders, then added its own");
     check(!run.empty() && !session.empty() &&
               run.filename().wstring().substr(4) + L".log" == session.filename().wstring().substr(8),
           "implicit: a run folder and its session log, paired by their stamp");
@@ -280,6 +339,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(log.find("debug level") != std::string::npos && log.find("implicit start: Assetto Corsa") != std::string::npos &&
               log.find("Loader negotiated") != std::string::npos,
           "implicit: the session log at debug level ([launcher] debug_logs), the start's line first, then the layer's");
+    check(log.find("implicit start: logs folder kept to the newest 30 sessions") != std::string::npos &&
+              log.find("10 removed") != std::string::npos &&
+              log.find("implicit start: detailed logs ([launcher] debug_logs): every start logs in detail") != std::string::npos,
+          "implicit: the log says what the pruning removed, and that detailed logs aren't counted down here");
     check(!fs::exists(layerDir / L"logs") && !fs::exists(pkg / L"logs"), "implicit: nothing logged beside the layer");
 
     fs::remove_all(dir, ec);

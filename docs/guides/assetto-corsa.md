@@ -62,7 +62,11 @@ Updates and **Go back** keep it working (the folder stays the same).
 - **Settings:** change them in the launcher between races; they apply at the next race start. In the headset menu,
   the focus size and focus density change at once; the **periphery's resolution applies at the next race** (the
   headset menu says so).
-- **The headset menu, overlay and hotkeys** work as in the other games.
+- **The headset menu, overlay and hotkeys** work as in the other games, and so do **Sharpening**, **Color** and the
+  **helmet** (they change while you drive).
+- **Logs:** each race writes its own session log in `games\ac\logs`; the newest 30 are kept, as for the other games.
+  **Detailed logs** (Game tab, Diagnostics) stay on for every race until you switch them off: races started from
+  Content Manager don't count them down.
 
 ## When the headset says "Sim-QVFR is off"
 
