@@ -890,6 +890,9 @@ void capture_poll();
 
 // pane_checks.cpp
 void fix_check(const Check& c);
+// A guide link (preflight.h's kAcGuideUrl, ...): the package's own copy beside the launcher when it has one
+// (local_guide; its default viewer, else Notepad), else the link in the browser.
+void open_guide(const std::wstring& url);
 // A check about a feature that can be turned off (Foveated DLSS, DLSS): what it turns off ("Foveated DLSS"), or empty.
 std::wstring check_feature(const Check& c);
 void turn_off_for(const Check& c);

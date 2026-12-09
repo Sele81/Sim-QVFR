@@ -95,13 +95,27 @@ void turn_off_for(const Check& c) {
     refresh_checks();
 }
 
+void open_guide(const std::wstring& url) {
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::wstring path = n && n < MAX_PATH ? std::wstring(exe, n) : std::wstring();
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring folder = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    const std::wstring local = local_guide(folder, url);
+    // ShellExecute's result above 32: it opened. A .md file with no program for it: Notepad shows it as text.
+    if (!local.empty() &&
+        (reinterpret_cast<INT_PTR>(ShellExecuteW(app.hwnd, L"open", local.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ||
+         reinterpret_cast<INT_PTR>(ShellExecuteW(app.hwnd, L"open", L"notepad.exe", (L"\"" + local + L"\"").c_str(),
+                                                 nullptr, SW_SHOWNORMAL)) > 32))
+        return;
+    ShellExecuteW(app.hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 // A launch check's button (preflight.h's CheckFix).
 void fix_check(const Check& c) {
     switch (c.fix) {
     case CheckFix::OpenReleases: ShellExecuteW(app.hwnd, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
-    case CheckFix::OpenGuide:
-        ShellExecuteW(app.hwnd, L"open", c.fixTarget.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        return;
+    case CheckFix::OpenGuide: open_guide(c.fixTarget); return;
     case CheckFix::StartSteam: ShellExecuteW(app.hwnd, L"open", L"steam://open/main", nullptr, nullptr, SW_SHOWNORMAL); break;
     case CheckFix::ShowFile: {
         const std::wstring select = L"/select,\"" + c.fixTarget + L"\"";

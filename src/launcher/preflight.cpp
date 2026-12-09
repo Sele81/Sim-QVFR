@@ -58,6 +58,28 @@ std::wstring toolkit_app_key(const std::wstring& exe) {
 
 }  // namespace
 
+std::wstring local_guide(const std::wstring& launcherFolder, const std::wstring& url) {
+    static constexpr wchar_t kRepoMain[] = L"https://github.com/Williem3/Sim-QVFR/blob/main/";
+    const size_t prefix = std::wcslen(kRepoMain);
+    if (launcherFolder.empty() || url.size() <= prefix || url.compare(0, prefix, kRepoMain) != 0)
+        return {};
+    const size_t anchor = url.find(L'#');
+    std::wstring relative = url.substr(prefix, anchor == std::wstring::npos ? std::wstring::npos : anchor - prefix);
+    // docs\... only, a .md file, no way out of the folder.
+    if (relative.size() < 9 || relative.compare(0, 5, L"docs/") != 0 || relative.find(L"..") != std::wstring::npos ||
+        relative.find_first_of(L"\\:?*\"<>|%") != std::wstring::npos ||
+        _wcsicmp(relative.c_str() + relative.size() - 3, L".md") != 0)
+        return {};
+    for (wchar_t& c : relative)
+        if (c == L'/')
+            c = L'\\';
+    const fs::path file = fs::path(launcherFolder) / relative;
+    const DWORD a = GetFileAttributesW(file.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+        return {};
+    return file.wstring();
+}
+
 bool launcher_elevated() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))

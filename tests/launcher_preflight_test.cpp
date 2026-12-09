@@ -474,6 +474,27 @@ int SIM_QVFR_TEST_MAIN() {
               "sha256_file: a known digest; empty for a missing file");
     }
 
+    // The guides: the package's own copy beside the launcher (package.ps1 docs\guides\*.md), else GitHub's.
+    {
+        const fs::path pkg = folder / "guide-pkg";
+        check(local_guide(pkg.wstring(), kAcGuideUrl).empty() && local_guide(pkg.wstring(), kAcOpenCompositeGuideUrl).empty(),
+              "guides: none in the folder, the links on GitHub");
+        fs::create_directories(pkg / "docs" / "guides", ec);
+        write_file((pkg / "docs" / "guides" / "assetto-corsa.md").wstring(), "# Assetto Corsa");
+        const std::wstring local = (pkg / "docs" / "guides" / "assetto-corsa.md").wstring();
+        check(local_guide(pkg.wstring(), kAcGuideUrl) == local && local_guide(pkg.wstring(), kAcOpenCompositeGuideUrl) == local,
+              "guides: the package's Assetto Corsa guide, for the card's guide and its OpenComposite steps (anchor dropped)");
+        check(local_guide(pkg.wstring(), kOpenCompositeGuideUrl).empty(),
+              "guides: a doc the package doesn't ship (ACC's OpenComposite page) stays GitHub's");
+        write_file((pkg / "docs" / "x.txt").wstring(), "x");
+        check(local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/x.txt").empty() &&
+                  local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/../README.md").empty() &&
+                  local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/src/x.md").empty() &&
+                  local_guide(pkg.wstring(), L"https://example.com/docs/guides/assetto-corsa.md").empty() &&
+                  local_guide(L"", kAcGuideUrl).empty(),
+              "guides: only a .md under docs of this repository's main branch, never out of the folder");
+    }
+
     fs::remove_all(folder, ec);
     return test_result();
 }

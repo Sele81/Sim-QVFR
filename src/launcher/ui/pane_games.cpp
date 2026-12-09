@@ -786,10 +786,8 @@ void implicit_action(int action) {
         open_sheet(std::move(s));
         return;
     }
-    case kImplicitGuide: ShellExecuteW(app.hwnd, L"open", kAcGuideUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
-    case kImplicitOpenComposite:
-        ShellExecuteW(app.hwnd, L"open", kAcOpenCompositeGuideUrl, nullptr, nullptr, SW_SHOWNORMAL);
-        return;
+    case kImplicitGuide: open_guide(kAcGuideUrl); return;  // the package's copy when it has one
+    case kImplicitOpenComposite: open_guide(kAcOpenCompositeGuideUrl); return;
     default: return;
     }
 }
