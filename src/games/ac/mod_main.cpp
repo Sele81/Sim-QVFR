@@ -115,6 +115,9 @@ public:
     // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
     // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
     int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }
+    // ... and the periphery (its resolution, the eye scale) at the next race start: the game makes its eye targets once,
+    // at its start (the headset menu's note on its resolution rows; a core before 2026-12-08 shows none).
+    int32_t qvfr_periphery_next_start() override { return liveSizes_.load() ? 1 : 0; }
     void qvfr_set_live_layout(const SqvfrLayout& live) override {
         safely(host_, "qvfr_set_live_layout", [&] {
             if (!liveSizes_.load())
