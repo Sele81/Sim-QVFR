@@ -4,9 +4,9 @@
 // this program named acs.exe (set up: run folder, settings, launch.txt, session log) and AssettoCorsaEVO.exe (nothing
 // made anywhere).
 #include <windows.h>
-#include <tlhelp32.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -56,9 +56,15 @@ int run_copy(const fs::path& exe, const std::wstring& arguments) {
     for (const wchar_t* v : kVariables)  // a start without the launcher: none of its variables
         SetEnvironmentVariableW(v, nullptr);
     STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;  // the child's diagnostics in this program's output
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    for (HANDLE h : {si.hStdOutput, si.hStdError})
+        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     PROCESS_INFORMATION pi{};
     std::wstring command = L"\"" + exe.wstring() + L"\" " + arguments;
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
         return -1;
     WaitForSingleObject(pi.hProcess, 60000);
     DWORD code = 0;
@@ -69,17 +75,74 @@ int run_copy(const fs::path& exe, const std::wstring& arguments) {
 }
 
 
-// This process's threads now.
-int thread_count() {
-    int n = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return -1;
-    THREADENTRY32 e{sizeof(e)};
-    for (BOOL more = Thread32First(snap, &e); more; more = Thread32Next(snap, &e))
-        n += e.th32OwnerProcessID == GetCurrentProcessId() ? 1 : 0;
-    CloseHandle(snap);
-    return n;
+// A thread of this process: its id and where it started (NtQueryInformationThread's Win32 start address).
+struct ThreadInfo {
+    DWORD id;
+    uintptr_t start;
+};
+
+// This process's threads now, by ntdll's NtGetNextThread: this process's own list, in microseconds (a toolhelp
+// snapshot walks every thread of the machine, ~60 ms).
+std::vector<ThreadInfo> threads_now() {
+    using Next = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+    using Query = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    static const auto next = reinterpret_cast<Next>(GetProcAddress(ntdll, "NtGetNextThread"));
+    static const auto query = reinterpret_cast<Query>(GetProcAddress(ntdll, "NtQueryInformationThread"));
+    std::vector<ThreadInfo> out;
+    HANDLE thread = nullptr, following = nullptr;
+    while (next && next(GetCurrentProcess(), thread, THREAD_QUERY_INFORMATION, 0, 0, &following) == 0) {
+        if (thread)
+            CloseHandle(thread);
+        thread = following;
+        uintptr_t start = 0;
+        if (query)
+            query(thread, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof(start), nullptr);
+        out.push_back({GetThreadId(thread), start});
+    }
+    if (thread)
+        CloseHandle(thread);
+    return out;
+}
+
+bool has_thread(const std::vector<ThreadInfo>& threads, DWORD id) {
+    return std::any_of(threads.begin(), threads.end(), [&](const ThreadInfo& t) { return t.id == id; });
+}
+
+// This process's threads once no thread has come for 300 ms (at most 5 s). Before the layer: the process's own start
+// is over by then (the loader's parallel-load workers, a system DLL's asynchronous start), also on a loaded machine: a
+// count taken at once missed those still coming and blamed the layer for them. After it: a thread the layer started
+// late is still seen. A thread that ends meanwhile doesn't count: only one that comes resets the wait.
+std::vector<ThreadInfo> threads_settled() {
+    std::vector<ThreadInfo> now = threads_now();
+    for (DWORD quiet = 0, waited = 0; quiet < 300 && waited < 5000; waited += 25) {
+        Sleep(25);
+        std::vector<ThreadInfo> next = threads_now();
+        const bool came = std::any_of(next.begin(), next.end(), [&](const ThreadInfo& t) { return !has_thread(now, t.id); });
+        quiet = came ? 0 : quiet + 25;
+        now = std::move(next);
+    }
+    return now;
+}
+
+// The module a code address lies in (null: none).
+HMODULE module_of(uintptr_t address) {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(address), &module);
+    return module;
+}
+
+// "module+0xRVA" for a code address (a thread's start), "?" outside every module.
+std::string where(uintptr_t address) {
+    const HMODULE module = module_of(address);
+    char path[MAX_PATH] = "?";
+    if (module)
+        GetModuleFileNameA(module, path, MAX_PATH);
+    char out[MAX_PATH + 32];
+    std::snprintf(out, sizeof(out), "%s+0x%llx", fs::path(path).filename().string().c_str(),
+                  static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(module)));
+    return out;
 }
 
 // The runtime below the layer, faked: every function it hands out is this one, an instance is made.
@@ -93,20 +156,33 @@ XrResult XRAPI_CALL fake_create(const XrInstanceCreateInfo*, const XrApiLayerCre
     return XR_SUCCESS;
 }
 
+// The child's exit code for a run in which the only new threads were thread pool workers (kPoolWorkerOnly): the parent
+// runs it once more (see the loop below).
+constexpr int kPoolWorkerOnly = 64;
+
 // The child for another OpenXR program (no game, no launcher): the layer negotiated and an instance made through it
 // over a fake runtime. Exit code: 0 inert; bits set for what wasn't: 1 not loaded, 2 no instance, 4 a frame function
-// not passed straight to the runtime, 8 a thread started, 16 d3d11's code changed (a hook).
+// not passed straight to the runtime, 8 a thread started, 16 d3d11's code changed (a hook), 32 dinput8.dll loaded (it
+// starts two threads of its own at load, inputhost.dll's and a thread pool worker: the layer delay-loads it), 64 a
+// thread pool worker came (ntdll's worker routine) and nothing else.
+// A thread is one there after the layer's calls and not before, both lists taken once the process has settled
+// (threads_settled). Each is named on stderr by where it started: a thread of the layer's own code starts in
+// sim-qvfr.dll, one a system DLL starts in that DLL. A thread pool worker starts in ntdll whoever queued the work, and
+// this program gets one now and then with no layer loaded at all (2026-12-09: about 1 in 500 runs of the child, with
+// the layer and without it alike), hence bit 64 and its one rerun.
 int other_program(const char* folder) {
     HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
     const BYTE* entry = d3d11 ? reinterpret_cast<const BYTE*>(GetProcAddress(d3d11, "D3D11CreateDevice")) : nullptr;
     BYTE before[16] = {};
     if (entry)
         std::memcpy(before, entry, sizeof(before));
-    const int threads = thread_count();
+    const std::vector<ThreadInfo> threads = threads_settled();
     chain::Layer layer;
     std::string why;
-    if (!chain::load(fs::path(folder).wstring(), "XR_APILAYER_SIM_qvfr", layer, why))
+    if (!chain::load(fs::path(folder).wstring(), "XR_APILAYER_SIM_qvfr", layer, why)) {
+        std::fprintf(stderr, "  not loaded: %s\n", why.c_str());
         return 1;
+    }
     int result = 0;
     XrApiLayerNextInfo next{};
     next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
@@ -131,11 +207,22 @@ int other_program(const char* folder) {
             result |= 4;
     }
     Sleep(200);  // a thread it might start would show by now
-    if (thread_count() != threads)
-        result |= 8;
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    bool poolWorker = false;
+    for (const ThreadInfo& t : threads_settled())
+        if (!has_thread(threads, t.id)) {
+            const bool pool = module_of(t.start) == ntdll;
+            poolWorker |= pool;
+            std::fprintf(stderr, "  a thread came: %lu, started at %s%s\n", t.id, where(t.start).c_str(),
+                         pool ? " (a thread pool worker)" : "");
+            if (!pool)
+                result |= 8;
+        }
     if (entry && std::memcmp(before, entry, sizeof(before)) != 0)
         result |= 16;
-    return result;
+    if (GetModuleHandleW(L"dinput8.dll"))
+        result |= 32;
+    return result == 0 && poolWorker ? kPoolWorkerOnly : result;
 }
 
 }  // namespace
@@ -290,9 +377,13 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // layer, every frame function handed straight to the runtime, no thread, no hook, nothing written anywhere.
     for (const wchar_t* program : {L"SomeOpenXrApp.exe", L"AssettoCorsaEVO.exe", L"acs_x86.exe", L"Content Manager.exe"}) {
         fs::copy_file(self, games / program, fs::copy_options::overwrite_existing, ec);
-        const int code = run_copy(games / program, L"--other-program \"" + layerDir.wstring() + L"\"");
+        const std::wstring otherArguments = L"--other-program \"" + layerDir.wstring() + L"\"";
+        // Only a thread pool worker came (64): once more, in a new process. The layer's own would come every time.
+        const int first = run_copy(games / program, otherArguments);
+        const int code = first == kPoolWorkerOnly ? run_copy(games / program, otherArguments) : first;
         const std::string what = "inert: " + fs::path(program).string() + " (not the game) passes straight through: code " +
-                                 std::to_string(code) + " (0: loaded, instance made, frame functions the runtime's, no thread, no hook)";
+                                 std::to_string(code) + (first != code ? " (run twice: a thread pool worker came the first time)" : "") +
+                                 " (0: loaded, instance made, frame functions the runtime's, no thread, no hook, no dinput8)";
         check(code == 0, what.c_str());
     }
     check(listing(dir) == [&] {

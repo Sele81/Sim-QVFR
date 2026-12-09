@@ -351,6 +351,11 @@ sim_qvfr_version_info(sim_qvfr sim-qvfr.dll VFT_DLL "Sim-QVFR OpenXR layer")
 sim_qvfr_public_pdb(sim_qvfr)
 # A linker map next to the DLL, to name the layer's frames in a game's crash call stack (no effect on the code).
 target_link_options(sim_qvfr PRIVATE /MAP)
+# dinput8.dll delay-loaded: loaded, it starts two threads of its own at once (inputhost.dll's and a thread pool worker),
+# and the layer, registered implicitly, loads into every OpenXR program. Only the pad watch of a game calls it
+# (input/pad_input.cpp), so every other program keeps no thread of ours (implicit_start_test).
+target_link_options(sim_qvfr PRIVATE /DELAYLOAD:DINPUT8.dll)
+target_link_libraries(sim_qvfr PRIVATE delayimp)
 if(SIM_QVFR_NGX_DLL)
   add_custom_command(TARGET sim_qvfr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SIM_QVFR_NGX_DLL}" $<TARGET_FILE_DIR:sim_qvfr>/nvngx_dlss.dll)
@@ -1861,6 +1866,10 @@ add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher)
 # A deterministic link (no time stamp in the exe): a build that changed nothing the tests use relinks to the same
 # bytes, which Windows Defender has already checked.
 target_link_options(sim_qvfr_tests PRIVATE /Brepro)
+# dinput8.dll delay-loaded as in the layer (above): implicit_start_test's copies of this program are the "other
+# OpenXR program" the layer must leave alone, so they start without it, as such a program does.
+target_link_options(sim_qvfr_tests PRIVATE /DELAYLOAD:DINPUT8.dll)
+target_link_libraries(sim_qvfr_tests PRIVATE delayimp)
 
 # The test program and the test helper: version info like the shipped binaries, and no manifest. Windows Defender
 # quarantined small unsigned test exes (Program:Win32/Wacapew.A!ml, Trojan:Win32/Cloxer). Scans of variants of the
