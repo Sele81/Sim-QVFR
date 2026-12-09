@@ -41,6 +41,10 @@ enum class CheckFix { None, OpenReleases, StartSteam, ShowFile, OpenLayers, Turb
                       InstallOpenVr };
 inline constexpr wchar_t kOpenCompositeGuideUrl[] =
     L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/acc-opencomposite.md";
+// Assetto Corsa's guide (a game another program starts): its OpenComposite steps (system\x64) and its setup.
+inline constexpr wchar_t kAcGuideUrl[] = L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/assetto-corsa.md";
+inline constexpr wchar_t kAcOpenCompositeGuideUrl[] =
+    L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/assetto-corsa.md#1-opencomposite-for-assetto-corsa";
 
 struct Check {
     std::string id;  // stable: the tests' and the log's name for it

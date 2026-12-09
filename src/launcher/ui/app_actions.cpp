@@ -512,7 +512,7 @@ std::vector<FocusStop> drawn_order(bool panel = false, const std::vector<Hit>& h
         // (a panel's ✕ and its Done: one control, two stops, Done its option 1)
         const bool several = h.id == kCardMenu || h.id == kMore || h.id == kHotkeyKey || h.id == kHotkeyPad ||
                              h.id == kPanelClose || h.id == kModDetailClose ||
-                             h.id == kCheckFix || h.id == kCheckOff || h.id == kGameShown ||
+                             h.id == kCheckFix || h.id == kCheckOff || h.id == kImplicitAction || h.id == kGameShown ||
                              h.id == kColorGame || h.id == kColorPreset ||
                              h.id == kOverviewCard || (h.id >= kProfileUse && h.id <= kProfileRevert);
         // A layer's switch and moves: one stop, the list (the arrows pick a row, Space and Ctrl+arrows act on it).
@@ -565,10 +565,11 @@ void launch() {
         open_game_picker();
         return;
     }
-    // A game another program starts (Content Manager): nothing to launch from here (implicit_layer.h).
-    if (const std::wstring refusal = external_start_refusal(games::launcher_game()); !refusal.empty()) {
-        app.status = Status::Error;
-        app.error = refusal;
+    // A game another program starts (Content Manager): nothing to launch from here (implicit_layer.h); the button is
+    // Set up, and opens the card that enables it.
+    if (games::launcher_game().externalStart) {
+        jump_to({tr(L"Sim-QVFR for Assetto Corsa"),
+                 trf(L"Start {game} from Content Manager", {{L"game", games::launcher_game().shortName}}), Pane::Game});
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
     }

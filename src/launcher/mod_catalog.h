@@ -123,6 +123,9 @@ struct ModEntry {
     // mod.json "patchesGameCode": true: it changes the game's own code or memory, not only what the game asks of the
     // API. It never runs while a game's anti-cheat runs (no Allow online), and is never curated (mod_trust.h).
     bool patchesGameCode = false;
+    // mod.json "experimental": true (appended 2026-12-08, optional; older launchers ignore it): the mod and the games it
+    // adds are marked Experimental (its row in Settings > Mods, its game's card on the Game tab). Anything but true: false.
+    bool experimental = false;
     std::vector<std::wstring> games;  // the games it covers (their ids)
     std::vector<ModSetting> settings;
     // Its game's tabs (layout.json; only used for a game the mod adds), what was left out of them and why, and why the

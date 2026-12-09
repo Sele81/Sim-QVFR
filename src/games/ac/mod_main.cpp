@@ -109,36 +109,8 @@ bool is_game_process(std::wstring* folder) {
     return _wcsicmp(name.c_str(), L"acs.exe") == 0;
 }
 
-int ini_flag(const std::wstring& file, const wchar_t* section, const wchar_t* key) {
-    if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES)
-        return -1;
-    wchar_t v[64] = {};
-    GetPrivateProfileStringW(section, key, L"", v, 64, file.c_str());
-    std::string s;
-    for (const wchar_t* c = v; *c; ++c)
-        s += *c < 0x80 ? static_cast<char>(*c) : '?';
-    return acmod::csp_flag(s);
-}
-
-// CSP in the game's folder (dwrite.dll and its extension folder) and its VR tweaks: its defaults
-// (<game>\extension\config\vr_tweaks.ini) and the player's (Documents\Assetto Corsa\cfg\extension\vr_tweaks.ini).
-acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) {
-    acmod::CspSetup c;
-    const DWORD dll = GetFileAttributesW((game + L"\\dwrite.dll").c_str());
-    const DWORD ext = GetFileAttributesW((game + L"\\extension").c_str());
-    c.installed = dll != INVALID_FILE_ATTRIBUTES && !(dll & FILE_ATTRIBUTE_DIRECTORY) && ext != INVALID_FILE_ATTRIBUTES &&
-                  (ext & FILE_ATTRIBUTE_DIRECTORY);
-    const std::wstring defaults = game + L"\\extension\\config\\vr_tweaks.ini";
-    PWSTR docs = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs)
-        userFile = std::wstring(docs) + L"\\Assetto Corsa\\cfg\\extension\\vr_tweaks.ini";
-    CoTaskMemFree(docs);
-    c.basicDefaults = ini_flag(defaults, L"BASIC", L"ENABLED");
-    c.spsDefaults = ini_flag(defaults, L"SINGLE_PASS_STEREO", L"ENABLED");
-    c.basicUser = ini_flag(userFile, L"BASIC", L"ENABLED");
-    c.spsUser = ini_flag(userFile, L"SINGLE_PASS_STEREO", L"ENABLED");
-    return c;
-}
+// CSP's setup (csp_setup.h, shared with the launcher's card).
+acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) { return acmod::read_csp_setup(game, userFile); }
 
 // The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
 bool core_has_w0(const SqvfrHost* h) {

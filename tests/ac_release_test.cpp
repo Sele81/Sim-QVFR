@@ -6,6 +6,9 @@
 // health line's parts.
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "games/ac/mod_release_logic.h"
@@ -33,6 +36,50 @@ int SIM_QVFR_TEST_MAIN() {
         c.installed = false;
         c.basicUser = 1;
         check(!csp_single_pass(c), "no CSP: no single-pass stereo");
+    }
+    // ---- CSP read from files (csp_setup.h, shared with the launcher's card) ----
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path game = fs::temp_directory_path() / L"simqvfr-ac-csp-test";
+        fs::remove_all(game, ec);
+        std::wstring userFile;
+        fs::create_directories(game, ec);
+        check(!read_csp_setup(game.wstring(), userFile).installed, "csp files: an empty folder has no CSP");
+        fs::create_directories(game / L"extension" / L"config", ec);
+        std::ofstream(game / L"dwrite.dll") << "x";
+        std::ofstream(game / L"extension" / L"config" / L"vr_tweaks.ini")
+            << "[BASIC]\nENABLED=1 ; Active\n[SINGLE_PASS_STEREO]\nENABLED=1 ; Active\n";
+        const CspSetup c = read_csp_setup(game.wstring(), userFile);
+        check(c.installed && c.basicDefaults == 1 && c.spsDefaults == 1 && !userFile.empty() &&
+                  userFile.find(L"Assetto Corsa\\cfg\\extension\\vr_tweaks.ini") != std::wstring::npos,
+              "csp files: dwrite.dll + extension: installed; CSP's defaults read; the player's file named");
+        fs::remove_all(game, ec);
+    }
+    // ---- What ships: the mod's manifest and settings, nothing of the developer's keys ----
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::path(__FILE__).parent_path().parent_path();
+        const auto text = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            std::stringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        };
+        const std::string manifest = text(root / "src" / "games" / "ac" / "mod.json");
+        check(manifest.find("\"experimental\": true") != std::string::npos &&
+                  manifest.find("\"minSimQvfr\"") != std::string::npos && manifest.find("\"description\"") != std::string::npos &&
+                  manifest.find("\"version\": \"dev\"") == std::string::npos,
+              "ships: mod.json experimental, with a floor, a description and a version of its own");
+        const std::string settings = text(root / "src" / "games" / "ac" / "settings.json");
+        size_t keys = 0;
+        for (size_t at = settings.find("\"key\""); at != std::string::npos; at = settings.find("\"key\"", at + 1))
+            ++keys;
+        check(keys == 1 && settings.find("\"ac_w3_follow\"") != std::string::npos,
+              "ships: the settings page holds Focus box follows only (the developer's keys stay ini-only)");
+        const std::string ini = text(root / "manifest" / "sim-qvfr.ini");
+        check(!ini.empty() && ini.find("[mod_ac]") == std::string::npos && ini.find("\nac_") == std::string::npos,
+              "ships: the shipped sim-qvfr.ini has no [mod_ac] section and no ac_ key");
     }
     // ---- Refused before QVFR starts ----
     {

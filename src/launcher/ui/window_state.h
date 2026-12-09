@@ -211,7 +211,10 @@ enum Ctl {
     kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15,
     // A scrollbar (controls.cpp scroll_marks; option: its ScrollTarget): its thumb dragged, its track clicked a page on.
     // The pointer's only: the wheel and the keyboard scroll as ever, and a screen reader isn't shown it.
-    kScrollbar
+    kScrollbar,
+    // The Game tab's card of a game another program starts (Assetto Corsa; pane_games.cpp external_start_card): an action
+    // (option: ImplicitAction).
+    kImplicitAction
 };
 
 // What a scrollbar scrolls: the page, the open panel, a mod's Details over the Settings panel.
@@ -930,6 +933,10 @@ bool mod_game_card(Card& card);
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
+// A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
+bool shown_game_experimental();
+// The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.
+void implicit_action(int action);
 // A game with a tab unless hidden: installed, or mod_game_approved (pane_games.cpp).
 bool shown_by_default(const games::GameInfo& game);
 // The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.

@@ -90,6 +90,15 @@ int SIM_QVFR_TEST_MAIN() {
                   "preflight: LMU on a build Sim-QVFR wasn't made for: a warning, the launch not held back");
             simqvfr::games::set_launcher_game(ace::kGame);
         }
+        {  // Assetto Corsa: no build pinned at all (nothing of its code used): any build is fine, said as OK.
+            simqvfr::games::set_launcher_game(ac::kGame);
+            checks = preflight_checks(in);
+            build = find(checks, "build");
+            check(ac::kGame.anyBuild && ac::kGame.buildCount == 0 && build && build->tone == CheckTone::Ok &&
+                      build->title.find(L"Any game build") != std::wstring::npos,
+                  "preflight: Assetto Corsa (no build pinned): any build, OK");
+            simqvfr::games::set_launcher_game(ace::kGame);
+        }
         in.build = BuildState::Hashing;
         checks = preflight_checks(in);
         check(find(checks, "build")->tone == CheckTone::Pending && worst_tone(checks) == CheckTone::Ok,

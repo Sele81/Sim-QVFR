@@ -582,12 +582,16 @@ set_target_properties(sim_qvfr_ac PROPERTIES OUTPUT_NAME sim-qvfr-ac
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ac)
 sim_qvfr_version_info(sim_qvfr_ac sim-qvfr-ac.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa (experimental)")
 sim_qvfr_public_pdb(sim_qvfr_ac)
-add_custom_command(TARGET sim_qvfr_ac POST_BUILD
+# Its mod.json and settings.json beside it at every build (a change to either alone, with no DLL to relink, still
+# reaches the build folder: a POST_BUILD step would miss it).
+add_custom_target(sim_qvfr_ac_files ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sim_qvfr_ac>
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/mod.json
           $<TARGET_FILE_DIR:sim_qvfr_ac>/mod.json
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/settings.json
-          $<TARGET_FILE_DIR:sim_qvfr_ac>/settings.json)
-add_dependencies(sim_qvfr sim_qvfr_ac)
+          $<TARGET_FILE_DIR:sim_qvfr_ac>/settings.json
+  VERBATIM)
+add_dependencies(sim_qvfr sim_qvfr_ac sim_qvfr_ac_files)
 
 # Offline check of the layer chain (tests/layer_chain_test.cpp): it negotiates the built sim-qvfr.dll.
 sim_qvfr_test(layer_chain_test tests/layer_chain_test.cpp)

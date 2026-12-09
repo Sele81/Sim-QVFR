@@ -349,8 +349,11 @@ float game_panel(float x, float y, float w, bool draw) {
     }
     by += 18 + 10;
     if (sessions.empty()) {
-        const std::wstring empty = trf(L"No sessions yet. Launch {game} from here and this fills in while you drive.",
-                                       {{L"game", game_name()}});
+        const std::wstring empty =
+            games::launcher_game().externalStart
+                ? trf(L"No sessions yet. Start {game} from Content Manager and this fills in while you drive.",
+                      {{L"game", game_name()}})
+                : trf(L"No sessions yet. Launch {game} from here and this fills in while you drive.", {{L"game", game_name()}});
         const float eh = cv.measure_height(empty, t::kCallout, inner);
         if (draw) {
             reader_text({x + kPad, by, inner, eh}, empty);

@@ -24,42 +24,10 @@
 #include <cstdlib>
 #include <string>
 
+#include "csp_setup.h"
 #include "mod_w0_logic.h"
 
 namespace acmod {
-
-// ---- Custom Shaders Patch ----
-
-// A vr_tweaks.ini value as GetPrivateProfileString gives it ("1 ; Active ..."): its leading integer, -1 when unset/none.
-inline int csp_flag(const std::string& value) {
-    size_t i = 0;
-    while (i < value.size() && (value[i] == ' ' || value[i] == '\t'))
-        ++i;
-    if (i >= value.size() || value[i] < '0' || value[i] > '9')
-        return -1;
-    return std::atoi(value.c_str() + i);
-}
-
-// CSP's effective switch: the player's file (Documents\Assetto Corsa\cfg\extension) over CSP's defaults
-// (<game>\extension\config), else CSP's own default.
-inline bool csp_effective(int user, int defaults, bool cspDefault) {
-    if (user >= 0)
-        return user != 0;
-    if (defaults >= 0)
-        return defaults != 0;
-    return cspDefault;
-}
-
-struct CspSetup {
-    bool installed = false;     // dwrite.dll and the extension folder in the game's folder
-    int basicUser = -1, basicDefaults = -1;  // [BASIC] ENABLED (VR tweaks on at all; CSP's default 1)
-    int spsUser = -1, spsDefaults = -1;      // [SINGLE_PASS_STEREO] ENABLED (CSP's default 0)
-};
-
-inline bool csp_single_pass(const CspSetup& c) {
-    return c.installed && csp_effective(c.basicUser, c.basicDefaults, true) &&
-           csp_effective(c.spsUser, c.spsDefaults, false);
-}
 
 // Why QVFR can't start on this setup (empty: it can). `isGame`: the process is acs.exe (the checks read the game's
 // folder; a test program isn't the game). `withoutCsp`: ac_without_csp 1. `multiView`: the service installed.

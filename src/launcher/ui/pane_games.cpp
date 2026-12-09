@@ -7,9 +7,15 @@
 #include <vector>
 
 #include <windows.h>
+#include <shellapi.h>
+
+#include <filesystem>
 
 #include "../launcher.h"
 #include "../game_tabs.h"
+#include "../implicit_layer.h"
+#include "../openvr_dll.h"
+#include "../../games/ac/csp_setup.h"
 #include "../../games/game.h"
 #include "window_state.h"
 #include "card.h"
@@ -503,6 +509,219 @@ Card own_fg_card() {
         s.ownFgHeadroom = Settings{}.ownFgHeadroom;
     };
     return c;
+}
+
+// ---- A game another program starts (Assetto Corsa from Content Manager) --------------------------------------------
+
+namespace {
+
+// What the card shows, read again at most every few seconds (the registry, two ledgers, CSP's files, the running
+// processes) and at once after a change.
+struct ExternalState {
+    ULONGLONG at = 0;
+    ImplicitStatus user, machine;
+    ImplicitState state = ImplicitState::NotEnabled;
+    std::wstring otherFolder;
+    ElevationHints elevation;
+    bool gameFound = false;
+    acmod::CspSetup csp;
+    OpenVrDll openvr = OpenVrDll::Missing;
+};
+ExternalState externalState;
+
+const ExternalState& external_state() {
+    ExternalState& e = externalState;
+    const ULONGLONG now = GetTickCount64();
+    if (e.at != 0 && now - e.at < 3000)
+        return e;
+    e = {};
+    e.at = now;
+    const std::wstring folder = std::filesystem::path(settings_path()).parent_path().wstring();
+    e.user = implicit_status(implicit_target(folder, layer_folder()));
+    e.machine = implicit_status(implicit_machine_target(folder, layer_folder()));
+    e.state = implicit_state(e.user);
+    if (const ImplicitStatus::Other* o = implicit_other_folder(e.user))
+        e.otherFolder = install_of_manifest(o->manifest);
+    e.elevation = elevation_hints(HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE);
+    const std::wstring exe = launcher_game_exe();
+    e.gameFound = !exe.empty();
+    if (e.gameFound) {
+        const std::wstring game = std::filesystem::path(exe).parent_path().wstring();
+        std::wstring userFile;
+        e.csp = acmod::read_csp_setup(game, userFile);
+        if (const wchar_t* openvr = games::launcher_game().openComposite)
+            e.openvr = classify_openvr_dll((std::filesystem::path(game) / openvr).wstring());
+    }
+    return e;
+}
+
+}  // namespace
+
+bool external_start_card(Card& out) {
+    const games::GameInfo& g = games::launcher_game();
+    if (!g.externalStart)
+        return false;
+    out = Card{Tab::Game, trf(L"Start {game} from Content Manager", {{L"game", g.shortName}})};
+    if (shown_game_experimental()) {
+        out.chip = tr(L"Experimental");
+        out.chipTone = 1;
+    }
+    out.body = [](Body& b) {
+        const ExternalState& e = external_state();
+        const games::GameInfo& g = games::launcher_game();
+        // The registration: what it is, and the one button that changes it.
+        switch (e.state) {
+        case ImplicitState::Enabled:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     tr(L"Registered for your Windows user: Assetto Corsa started from Content Manager runs with "
+                        L"Sim-QVFR. Every other program is left alone."),
+                     0, tr(L"Enabled"));
+            b.actions({{kImplicitAction, tr(L"Disable"), Btn::Secondary, nullptr, kImplicitDisable}});
+            break;
+        case ImplicitState::EnabledNotOurs:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     tr(L"Registered for this folder, but not by this launcher (its list doesn’t have it), so it can’t "
+                        L"switch it off: use the OpenXR layers card."),
+                     0, tr(L"Enabled"));
+            break;
+        case ImplicitState::SwitchedOff:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     tr(L"Registered, but switched off in Windows’ list of OpenXR add-ons (the OpenXR layers card, or "
+                        L"another tool): switch it on there."),
+                     1, tr(L"Switched off"));
+            break;
+        case ImplicitState::OtherFolder:
+        case ImplicitState::OtherFolderForeign:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     trf(L"Enabled for another Sim-QVFR folder: {folder}. Assetto Corsa runs with that one’s settings "
+                         L"and version.",
+                         {{L"folder", e.otherFolder}}),
+                     1, tr(L"Other folder"));
+            if (e.state == ImplicitState::OtherFolder)
+                b.actions({{kImplicitAction, tr(L"Use This Folder Instead"), Btn::Primary, nullptr, kImplicitMoveHere}});
+            else
+                b.note(tr(L"Its own launcher didn’t list it, so this one leaves it alone: disable it from that folder’s "
+                          L"launcher first."));
+            break;
+        case ImplicitState::ManifestMissing:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     tr(L"This folder’s layer file (layer\\XR_APILAYER_SIM_qvfr.json) is missing: install Sim-QVFR again."),
+                     2, tr(L"Can’t enable"));
+            break;
+        case ImplicitState::NotEnabled:
+            b.status(tr(L"Sim-QVFR for Assetto Corsa"),
+                     tr(L"Not enabled. Enable it once: Assetto Corsa then runs with Sim-QVFR whenever Content Manager "
+                        L"starts it."),
+                     3, tr(L"Not enabled"));
+            b.actions({{kImplicitAction, tr(L"Enable for Assetto Corsa"), Btn::Primary, nullptr, kImplicitEnable}});
+            break;
+        }
+        b.note(tr(L"Start your races from Content Manager as usual: this launcher doesn’t start Assetto Corsa. Its "
+                  L"settings here apply at the next race start; in the headset, focus size and density change at once, "
+                  L"the periphery’s resolution at the next race."));
+
+        // What the game needs.
+        b.group(tr(L"What it needs"));
+        if (!e.gameFound) {
+            b.status(tr(L"Assetto Corsa"), tr(L"Not found: choose its folder in Launch checks."), 1, tr(L"Check"));
+        } else {
+            b.status(tr(L"Custom Shaders Patch"),
+                     e.csp.installed ? tr(L"Installed (Content Manager installs it).")
+                                     : tr(L"Not found in the game’s folder. Install it from Content Manager: without it "
+                                          L"Sim-QVFR stays off."),
+                     e.csp.installed ? 0 : 2, e.csp.installed ? tr(L"OK") : tr(L"Problem"));
+            if (e.csp.installed) {
+                const bool sps = acmod::csp_single_pass(e.csp);
+                b.status(tr(L"Single-pass stereo off"),
+                         sps ? tr(L"It’s on: turn it off in Content Manager (Settings, Custom Shaders Patch, VR tweaks). "
+                                  L"With it on, Sim-QVFR stays off.")
+                             : tr(L"Off, as Sim-QVFR needs (Custom Shaders Patch’s VR tweaks)."),
+                         sps ? 2 : 0, sps ? tr(L"Problem") : tr(L"OK"));
+            }
+            const bool oc = e.openvr == OpenVrDll::OpenComposite;
+            if (oc)
+                b.status(L"OpenComposite",
+                         tr(L"Installed in the game’s system\\x64 folder: Assetto Corsa reaches your headset through "
+                            L"OpenXR."),
+                         0, tr(L"OK"));
+            else
+                b.action(L"OpenComposite",
+                         tr(L"Not installed. Assetto Corsa uses SteamVR’s OpenVR; Sim-QVFR needs it on OpenXR, through "
+                            L"OpenComposite, which you download and put in place yourself (one file, as for "
+                            L"Assetto Corsa Competizione). The guide shows how."),
+                         kImplicitAction, tr(L"Open the guide"), kImplicitOpenComposite);
+        }
+
+        // An elevated Content Manager: its games don't see this user's registration.
+        const bool machineOn = e.machine.registered;
+        const auto admin_rows = [&e, machineOn](Body& m) {
+            if (machineOn)
+                m.action(tr(L"Programs run as administrator"),
+                         tr(L"Also enabled for them (Windows’ machine-wide list), for a Content Manager run as "
+                            L"administrator."),
+                         kImplicitAction, tr(L"Disable…"), kImplicitMachineOff);
+            else
+                m.action(tr(L"Programs run as administrator"),
+                         tr(L"A Content Manager run as administrator starts Assetto Corsa as administrator too, and then "
+                            L"Windows’ OpenXR ignores your own registration. Better: don’t run Content Manager as "
+                            L"administrator. Or enable it machine-wide (asks for administrator rights)."),
+                         kImplicitAction, tr(L"Enable…"), kImplicitMachineOn);
+        };
+        if (e.elevation.any()) {
+            std::wstring why;
+            for (const std::wstring& line : e.elevation.lines)
+                why += (why.empty() ? L"" : L"; ") + line;
+            b.status(tr(L"Run as administrator"),
+                     trf(L"Found: {why}. Without the machine-wide registration Sim-QVFR doesn’t load there.",
+                         {{L"why", why}}),
+                     machineOn ? 0 : 1, machineOn ? tr(L"Covered") : tr(L"Check"));
+            admin_rows(b);
+        } else {
+            b.more(tr(L"for Content Manager run as administrator"), {tr(L"Programs run as administrator")}, admin_rows);
+        }
+        b.note(tr(L"Other OpenXR programs load it too, as Windows does with any registered add-on, and it does nothing "
+                  L"in them: no files, no logs, no changes. To keep it out of one, set the variable "
+                  L"DISABLE_XR_APILAYER_SIM_qvfr=1 for it."));
+        b.actions({{kImplicitAction, trf(L"{game} Guide", {{L"game", g.shortName}}), Btn::Secondary, nullptr, kImplicitGuide}});
+    };
+    return true;
+}
+
+void implicit_action(int action) {
+    const auto done = [](const std::wstring& error, const std::wstring& title) {
+        externalState.at = 0;  // read again
+        if (!error.empty())
+            notify(title, error);
+        InvalidateRect(app.hwnd, nullptr, FALSE);
+    };
+    switch (action) {
+    case kImplicitEnable: done(change_implicit(app.hwnd, ImplicitChange::Enable), tr(L"Not enabled")); return;
+    case kImplicitDisable: done(change_implicit(app.hwnd, ImplicitChange::Disable), tr(L"Not disabled")); return;
+    case kImplicitMoveHere: done(change_implicit(app.hwnd, ImplicitChange::MoveHere), tr(L"Not moved")); return;
+    case kImplicitMachineOff: done(change_implicit(app.hwnd, ImplicitChange::DisableMachine), tr(L"Not disabled")); return;
+    case kImplicitMachineOn: {
+        Sheet s;
+        s.title = tr(L"Enable for programs run as administrator?");
+        s.text = tr(L"Windows asks for administrator rights once, and Sim-QVFR is then registered machine-wide too, so "
+                    L"Assetto Corsa started by a Content Manager run as administrator loads it.\n\nAny OpenXR program run "
+                    L"as administrator then loads Sim-QVFR’s layer from this folder, which your Windows user can change "
+                    L"without administrator rights. Running Content Manager normally avoids that and needs nothing "
+                    L"here. Disable it here when you no longer need it.");
+        s.buttons = {tr(L"Cancel"), tr(L"Enable")};
+        s.focus = 0;
+        s.done = [done](int button, const std::wstring&) {
+            if (button == 1)
+                done(change_implicit(app.hwnd, ImplicitChange::EnableMachine), tr(L"Not enabled"));
+        };
+        open_sheet(std::move(s));
+        return;
+    }
+    case kImplicitGuide: ShellExecuteW(app.hwnd, L"open", kAcGuideUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
+    case kImplicitOpenComposite:
+        ShellExecuteW(app.hwnd, L"open", kAcOpenCompositeGuideUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    default: return;
+    }
 }
 
 // The Game tab's cards by their ids (core_cards.h): what everyone needs first (the checks, racing online, getting help),

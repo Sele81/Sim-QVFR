@@ -164,6 +164,12 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                 trf(L"{exe} could not be read: {path}", {{L"exe", exe}, {L"path", in.gameExe}}));
             break;
         case BuildState::Unsupported: {
+            if (game.anyBuild && game.buildCount == 0) {  // none pinned: nothing of the game's code is used (Assetto Corsa)
+                add("build", CheckTone::Ok, tr(L"Any game build"),
+                    trf(L"Sim-QVFR doesn’t depend on {exe}’s build: it works from what OpenXR and Direct3D show.",
+                        {{L"exe", exe}}));
+                break;
+            }
             if (game.anyBuild && game.fingerprinted) {  // QVFR runs on it if its fingerprints match (ACE)
                 Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
                                trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. Sim-QVFR "
@@ -359,7 +365,8 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                                {{L"game", shortName}}));
             c.fix = CheckFix::OpenGuide;
             c.fixLabel = tr(L"Open the guide");
-            c.fixTarget = kOpenCompositeGuideUrl;
+            // Assetto Corsa's file is in system\x64: its own guide's steps, not ACC's.
+            c.fixTarget = game.externalStart ? kAcOpenCompositeGuideUrl : kOpenCompositeGuideUrl;
             c.confirm = method;
         }
     }
