@@ -71,6 +71,9 @@ bool fits_launch(const Settings& s, const LaunchSizes& launch, bool peripheryLiv
     if (!peripheryLive && (std::abs(s.outer * s.crop_width() - launchWidth) > 0.5 ||
                            std::abs(s.outer * s.crop_height() - launchHeight) > 0.5))
         return false;
+    // ... and its FOV crop, side by side: the layer holds the launch's crop until the next start (layer/live_ini.cpp).
+    if (!peripheryLive && !launch.crop.empty() && crop_key(s) != launch.crop)
+        return false;
     return s.outer * s.crop_width() <= launchWidth + 0.5 && s.outer * s.crop_height() <= launchHeight + 0.5 &&
            focusWidth <= launch.focusWidth + 0.5 && focusHeight <= launch.focusHeight + 0.5;
 }

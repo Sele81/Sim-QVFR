@@ -12,6 +12,8 @@
 #include <string>
 
 #include "games/ac/mod_release_logic.h"
+#include "games/ac/mod_w0_logic.h"
+#include "games/ac/mod_w2_logic.h"
 #include "test_util.h"
 
 using namespace acmod;
@@ -146,6 +148,29 @@ int SIM_QVFR_TEST_MAIN() {
         h.depthWidened = false;
         check(ac_health_text(h).find("QVFR GIVEN UP: x; widened PARTLY") != std::string::npos, "a give-up and a partial "
                                                                                                 "widening said first");
+    }
+    // ---- 0.9.2, the FOV crop: an empty [mod_ac] with no crop runs as 0.9.1 ----
+    {
+        // No [crop] (the defaults: every side 0, or the crop off): the layout's kept shares 1 x 1, or no layout from the
+        // core: the crop's code doesn't run (no box kept inside, no crop session line); the sizes are 0.9.1's (room_for
+        // and w3_room unchanged, their crop factors 1).
+        LayoutScales l;
+        l.outer = 0.5;
+        l.focus = 0.25;
+        l.focusHeight = 0.25;
+        check(!ac_crop_on(l, true) && !ac_crop_on(l, false) && !ac_crop_on(LayoutScales{}, false),
+              "no crop (kept 1 x 1) or no layout: the crop's code off, as 0.9.1");
+        LayoutScales c = l;
+        c.cropWidth = 0.9;
+        check(ac_crop_on(c, true) && !ac_crop_on(c, false), "a crop at the launch: on (with the core's layout)");
+        const Room r = room_for(2595, 2084, l, 70);
+        check(r.focusW == 1298 && r.focusH == 1042 && r.width == 1824,
+              "no crop: the W5 run's room as 0.9.1 made it (the focus view 1298x1042 of the native 5190x4168)");
+        // The keep, were it asked with the box inside (it isn't without a crop): nothing moves.
+        const float eye[2][4] = {{-1.4322f, 1.0190f, 0.9843f, -0.9843f}, {-1.0190f, 1.4322f, 0.9843f, -0.9843f}};
+        float centre[2][2] = {{0.0003f, 0}, {-0.0003f, 0}};
+        const W2BoxKeep k = w2_keep_boxes_inside(eye, 0.25, 0.25, centre);
+        check(!k.moved && centre[0][0] == 0.0003f && centre[1][0] == -0.0003f, "a box inside: nothing moves");
     }
     return test_result();
 }

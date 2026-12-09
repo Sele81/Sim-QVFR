@@ -414,4 +414,95 @@ inline std::string w2_verdict(const W2Tally& t, bool& pass) {
              : ("CHECK (" + failed + ")").c_str());
 }
 
+// ---- The FOV crop (0.9.2) ----
+//
+// With the core's FOV crop ([crop], GameFeatures::fovCrop) the layer locates each eye cropped (layer/views.cpp
+// crop_fov): OpenComposite hands the game that narrower frustum and the layer offers the periphery's size over the kept
+// share (the record's eye edges are the cropped eye). The box keeps its angular size (the core's box share is of the
+// cropped view: fov_crop.h cropped_share) and, with the crop on, stays inside the cropped view: a box past an edge would
+// draw focus pixels where the headset shows black.
+
+// Moves the two eyes' box centres (tangents x right, y up; `centre[v]` for view v over `eye[v]`: left, right, up, down)
+// so that each box (`fx` x `fy` of its eye's tangent width and height, as w2_focus_tan draws it) lies inside its eye's
+// view: one shift per axis for both eyes, as small as can be (their disparity, the depth convergence, kept), or where no
+// one shift fits both, each eye on its own (centred on an axis where the box is larger than its view). Nothing moves
+// for a box already inside. Returns whether anything moved; `together` false when the eyes were moved apart.
+struct W2BoxKeep {
+    bool moved = false, together = true;
+    float dx[2] = {0, 0}, dy[2] = {0, 0};  // each view's shift (tangents)
+};
+
+inline W2BoxKeep w2_keep_boxes_inside(const float (&eye)[2][4], double fx, double fy, float (&centre)[2][2]) {
+    W2BoxKeep k;
+    for (int axis = 0; axis < 2; ++axis) {
+        double lo[2], hi[2];
+        for (int v = 0; v < 2; ++v) {
+            const double low = axis == 0 ? eye[v][0] : eye[v][3], high = axis == 0 ? eye[v][1] : eye[v][2];
+            const double half = (high - low) * (axis == 0 ? fx : fy) / 2;
+            lo[v] = low + half - centre[v][axis];
+            hi[v] = high - half - centre[v][axis];
+        }
+        const double l = std::max(lo[0], lo[1]), h = std::min(hi[0], hi[1]);
+        double s[2];
+        if (l <= h + 1e-9) {
+            s[0] = s[1] = std::clamp(0.0, l, std::max(l, h));
+        } else {
+            k.together = false;
+            for (int v = 0; v < 2; ++v)
+                s[v] = lo[v] <= hi[v] ? std::clamp(0.0, lo[v], hi[v]) : (lo[v] + hi[v]) / 2;
+        }
+        for (int v = 0; v < 2; ++v) {
+            if (std::fabs(s[v]) < 1e-6)  // (inside within rounding: a box as wide as its view)
+                continue;
+            k.moved = true;
+            centre[v][axis] = static_cast<float>(centre[v][axis] + s[v]);
+            (axis == 0 ? k.dx : k.dy)[v] = static_cast<float>(s[v]);
+        }
+    }
+    if (!k.moved)
+        k.together = true;
+    return k;
+}
+
+// The self-check's crop line (ac_checks): the frustum the game drew with (its cbCamera projection's first row and column:
+// P00 = 2 / (R - L), P02 = (R + L) / (R - L), P11 = 2 / (U - D), P12 = (U + D) / (U - D), sizes and signs aside as
+// W2's projection check takes them) against the cropped eye the layer located (`eye`: left, right, up, down) and, from
+// the launch's kept shares (`keptW` x `keptH`, 1 x 1 without a crop), the uncropped eye it was cut from. PASS: the
+// game's frustum is the located one within 2% (the crop reached the game: it drew the narrower view the layer composes).
+struct W2CropCheck {
+    bool pass = false;
+    double gameW = 0, gameH = 0, gameOx = 0, gameOy = 0;  // tangent width and height, centre offsets (signs aside)
+    double eyeW = 0, eyeH = 0, eyeOx = 0, eyeOy = 0;
+    double fullW = 0, fullH = 0;  // the uncropped eye's tangent width and height (eyeW / keptW ...)
+};
+
+inline W2CropCheck w2_crop_check(const float (&proj)[8], const float (&eye)[4], double keptW, double keptH) {
+    W2CropCheck c;
+    const double p00 = std::fabs(proj[0]), p11 = std::fabs(proj[5]);
+    c.gameW = p00 > 0 ? 2.0 / p00 : 0;
+    c.gameH = p11 > 0 ? 2.0 / p11 : 0;
+    c.gameOx = std::fabs(proj[2]);
+    c.gameOy = std::fabs(proj[6]);
+    c.eyeW = static_cast<double>(eye[1]) - eye[0];
+    c.eyeH = static_cast<double>(eye[2]) - eye[3];
+    c.eyeOx = c.eyeW > 0 ? std::fabs((static_cast<double>(eye[1]) + eye[0]) / c.eyeW) : 0;
+    c.eyeOy = c.eyeH > 0 ? std::fabs((static_cast<double>(eye[2]) + eye[3]) / c.eyeH) : 0;
+    c.fullW = keptW > 0 ? c.eyeW / keptW : 0;
+    c.fullH = keptH > 0 ? c.eyeH / keptH : 0;
+    const auto near_ = [](double a, double b) { return std::fabs(a - b) <= 0.02 * std::fabs(b) + 1e-3; };
+    c.pass = c.gameW > 0 && c.gameH > 0 && c.eyeW > 0 && c.eyeH > 0 && near_(c.gameW, c.eyeW) && near_(c.gameH, c.eyeH) &&
+             near_(c.gameOx, c.eyeOx) && near_(c.gameOy, c.eyeOy);
+    return c;
+}
+
+inline std::string w2_crop_check_text(const W2CropCheck& c, double keptW, double keptH) {
+    return printf_string("the game drew tangents %.4f x %.4f (centre offsets %.4f, %.4f; cbCamera), the layer located the "
+                         "eye %.4f x %.4f (%.4f, %.4f), the launch's crop keeping %.3f x %.3f of the uncropped eye "
+                         "%.4f x %.4f -> %s",
+                         c.gameW, c.gameH, c.gameOx, c.gameOy, c.eyeW, c.eyeH, c.eyeOx, c.eyeOy, keptW, keptH, c.fullW,
+                         c.fullH,
+                         c.pass ? "PASS (the game drew the cropped view the layer composes)"
+                                : "FAIL (the game's frustum isn't the located one: the picture would be placed off)");
+}
+
 }  // namespace acmod

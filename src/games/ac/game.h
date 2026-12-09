@@ -15,11 +15,16 @@
 //  - liveResolution with peripheryNextStart: the mod answers qvfr_live_resolution 1 (the focus view's size live inside
 //    its room) and qvfr_periphery_next_start 1 (the game makes its eye targets once, at each race's start);
 //  - multiViewSwitch: the focus view by multi-view in the game's own passes, always on, no player switch (the
-//    launcher's Rendering card says the way, the overlay's badge what each frame drew: qvfr_multi_view).
-// Not multiView (the layer's room beside each eye, LMU's layout: the mod's own room replaces it); no fovCrop (the game
-// would have to render the narrower FOV OpenComposite reports), nativeQuadViews (the runtime's composition, untried with
-// this mod), eyeOff, focusMask, showcase or gpuRegulator (each needs the mod's passes to change), nor the features tied
-// to another game's code.
+//    launcher's Rendering card says the way, the overlay's badge what each frame drew: qvfr_multi_view);
+//  - fovCrop (mod 0.9.2), at the next race start: the layer locates each eye cropped (layer/views.cpp), which
+//    OpenComposite passes on to the game (its GetProjectionRaw locates anew at each call; the game takes it at the
+//    race's start) and into the submitted layer, and offers the periphery's size over the kept share; the mod's room,
+//    box and atlas follow from the cropped eye and the launch's layout, its boxes kept inside the cropped view. The
+//    game takes its projection once per start, so with peripheryNextStart the layer holds the launch's crop until the
+//    next race (live_ini.cpp crop_held), the headset menu and the launcher say so.
+// Not multiView (the layer's room beside each eye, LMU's layout: the mod's own room replaces it), nativeQuadViews (the
+// runtime's composition, untried with this mod), eyeOff, focusMask, showcase or gpuRegulator (each needs the mod's
+// passes to change), nor the features tied to another game's code.
 #pragma once
 
 #include "../game.h"
@@ -36,9 +41,9 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     L"244210",
     L"",
     L"system\\x64\\openvr_api.dll",
-    // features (above): the helmet, live resolution (the focus; the periphery at the next race), sharpening (with colour
-    // correction), the Rendering card's multi-view.
-    {.helmet = true, .liveResolution = true, .fovCrop = false, .objectDetail = false, .sharpening = true,
+    // features (above): the helmet, live resolution (the focus; the periphery at the next race), the FOV crop (at the
+    // next race), sharpening (with colour correction), the Rendering card's multi-view.
+    {.helmet = true, .liveResolution = true, .fovCrop = true, .objectDetail = false, .sharpening = true,
      .multiViewSwitch = true, .peripheryNextStart = true},
     nullptr,  // builds: none pinned (anyBuild)
     0,

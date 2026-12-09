@@ -675,16 +675,17 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         {
             // Assetto Corsa (2026-12-09), its menu from its GameFeatures as the layer takes them (menu_features.h), its
             // mod answering qvfr_live_resolution 1 and qvfr_periphery_next_start 1: Sharpening after Focus density, the
-            // Color page, the View page with the helmet and no crop, no eye off or showcase, and the periphery's note.
+            // Color page, the View page with the helmet and (mod 0.9.2) the crop, held to the next start, no eye off or
+            // showcase, and the periphery's note.
             SettingsMenu g = c;
             layer::menu_game_features(g.launch, ac::kGame.features, true);
             const games::GameFeatures& f = ac::kGame.features;
-            check(f.sharpening && f.helmet && f.liveResolution && f.peripheryNextStart && f.multiViewSwitch && !f.fovCrop &&
+            check(f.sharpening && f.helmet && f.liveResolution && f.peripheryNextStart && f.multiViewSwitch && f.fovCrop &&
                       !f.multiView && !f.nativeQuadViews && !f.eyeOff && !f.focusMask && !f.showcase && !f.gpuRegulator &&
                       !f.objectDetail && !f.sideLoadedDlss && !f.layerMultiView && !f.carLighting && !f.focusCorridor &&
                       !f.peripheryTextureMatch,
-                  "Assetto Corsa's features: sharpening, the helmet, live resolution with the periphery at the next "
-                  "start, the multi-view Rendering card; nothing else");
+                  "Assetto Corsa's features: sharpening, the helmet, the FOV crop, live resolution with the periphery at "
+                  "the next start, the multi-view Rendering card; nothing else");
             check(has(g, MenuItem::Sharpening) && at(g, MenuItem::Sharpening) == at(g, MenuItem::Density) + 1 &&
                       has_page(g, MenuPage::Color) && has_page(g, MenuPage::View),
                   "Assetto Corsa: Sharpening after Focus density, a Color page and a View page");
@@ -694,8 +695,24 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                                 L"apply now") != std::wstring::npos;
             check(noted, "Assetto Corsa: the Resolution section's note (the periphery at the next race, the focus now)");
             SettingsMenu v = g;
-            check(go(v, MenuPage::View) && has(v, MenuItem::Helmet) && !has(v, MenuItem::Crop) && !has(g, MenuItem::EyeOff),
-                  "Assetto Corsa: the View page holds the helmet, no crop; no eye off");
+            check(go(v, MenuPage::View) && has(v, MenuItem::Helmet) && has(v, MenuItem::Crop) && !has(g, MenuItem::EyeOff),
+                  "Assetto Corsa: the View page holds the helmet and the crop; no eye off");
+            {  // the crop at the next start: its note on the View page, in place of the live crop's
+                bool next = false, live = false;
+                for (const std::wstring& n : menu_notes(v)) {
+                    next |= n.find(L"The crop applies at the next launch in this game") != std::wstring::npos;
+                    live |= n.find(L"Less crop than at launch") != std::wstring::npos;
+                }
+                SettingsMenu w = v;
+                w.launch.cropWidth = 50;  // a launch with more crop than now: the live crop's note, not here
+                for (const std::wstring& n : menu_notes(w))
+                    live |= n.find(L"Less crop than at launch") != std::wstring::npos;
+                check(g.launch.cropNextStart && next && !live,
+                      "Assetto Corsa: the View page says the crop applies at the next launch (no live crop note)");
+                SettingsMenu other = c;  // every other game: no such flag, no such note
+                layer::menu_game_features(other.launch, lmu::kGame.features, false);
+                check(!other.launch.cropNextStart, "another game with the crop (LMU): the crop live, as before");
+            }
             SettingsMenu h = g;
             check(go(h, MenuPage::Headset) && !has(h, MenuItem::ShowcaseStock), "Assetto Corsa: no showcase on the Headset page");
             // An older mod (no qvfr_periphery_next_start, 0): live as the other games, no periphery note.

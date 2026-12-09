@@ -97,6 +97,12 @@ struct LayoutScales {
     double outer = 0, focus = 0, focusHeight = 0, cropWidth = 1, cropHeight = 1;
 };
 
+// The FOV crop on at the launch (0.9.2): the periphery keeps less than the whole eye on an axis. Off (no [crop], or a
+// core that gives no layout): nothing of the crop's runs (the boxes, the crop's session line), as before 0.9.2.
+inline bool ac_crop_on(const LayoutScales& l, bool known) {
+    return known && (l.cropWidth < 1 - 1e-6 || l.cropHeight < 1 - 1e-6);
+}
+
 struct Room {
     uint32_t width = 0, height = 0;        // pixels added
     uint32_t focusW = 0, focusH = 0;       // the focus view's pixel size at the launch's layout (0: not known)

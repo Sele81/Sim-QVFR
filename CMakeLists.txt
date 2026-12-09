@@ -1320,6 +1320,12 @@ target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
 # as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
 # the session's give-up (targets not widened, partly widened, nothing composed), the health line.
 sim_qvfr_test(ac_release_test tests/ac_release_test.cpp)
+# Mod 0.9.2, the FOV crop (tests/ac_crop_test.cpp): the cropped eye at several crops and headset shapes, the offered size
+# and the mod's sizes from it, the box's angular size and its keeping inside the cropped view (the convergence kept), the
+# atlas, the self-check's crop line, the crop held at the launch's.
+sim_qvfr_test(ac_crop_test tests/ac_crop_test.cpp)
+target_include_directories(ac_crop_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_crop_test PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(ac_release_test PRIVATE src src/mod_api)
 target_compile_options(ac_release_test PRIVATE /W4 /permissive- /utf-8)
 # Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a

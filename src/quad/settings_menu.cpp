@@ -1263,7 +1263,13 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         }
     }
     if (section == MenuItem::HeadView) {
-        // The FOV follows at once; the views' pixels only without DLSS (and up to the launch size).
+        // The FOV follows at once; the views' pixels only without DLSS (and up to the launch size). A game that takes its
+        // projection once per start: the whole crop at its next start.
+        if (menu.launch.cropNextStart) {
+            if (menu.launch.cropPage)
+                notes.push_back(lang::tr(L"The crop applies at the next launch in this game"));
+            return notes;
+        }
         if (menu.launch.dlssHeld)
             notes.push_back(lang::tr(L"DLSS is on: the view crops now, its pixel savings apply at the next launch"));
         if (menu.values.crop_width() > menu.launch.cropWidth + 0.5 || menu.values.crop_height() > menu.launch.cropHeight + 0.5)

@@ -68,6 +68,9 @@ struct GameFeatures {
     // (a game that makes its eye images once per start: Assetto Corsa, a new acs.exe per race; its mod answers
     // qvfr_periphery_next_start 1). The launcher then says so for the periphery, as the headset menu's note does,
     // instead of "live up to the launch's". Appended 2026-12-09: false for every other game.
+    // With fovCrop too, the FOV crop waits for the next start as well (the game takes its projection once, at its start):
+    // the layer holds the launch's crop (layer/live_ini.cpp crop_held), the headset menu's View page and the launcher
+    // say so.
     bool peripheryNextStart = false;
 };
 

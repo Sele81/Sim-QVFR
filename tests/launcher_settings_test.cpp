@@ -645,6 +645,19 @@ int SIM_QVFR_TEST_MAIN() {
                   fits_launch(lowerPeriphery, qvfrLaunch) && !fits_launch(sharper, qvfrLaunch, false) &&
                   !fits_launch(higher, qvfrLaunch, false),
               "live fit, periphery at the next start: a smaller focus fits, a lower periphery waits (live elsewhere)");
+        {  // ... and its FOV crop (held at the launch's by the layer): even sides swapped with the same kept shares wait
+            LaunchSizes heldLaunch = qvfrLaunch;
+            heldLaunch.crop = L"0,10,0,0";
+            Settings swapped = Settings{};
+            swapped.crop = true;
+            swapped.cropTop = 10;
+            swapped.cropBottom = swapped.cropOuter = swapped.cropInner = 0;
+            Settings sameSides = swapped;
+            sameSides.cropTop = 0;
+            sameSides.cropBottom = 10;
+            check(fits_launch(swapped, heldLaunch) && !fits_launch(swapped, heldLaunch, false) && fits_launch(sameSides, heldLaunch, false),
+                  "live fit, periphery at the next start: a crop other than the launch's waits (live elsewhere)");
+        }
         write_file(runtimeIni, "[runtime]\r\nlive_ini=" + narrow(liveIni) + "\r\nlive_pid=" +
                                    std::to_string(GetCurrentProcessId()) + "\r\n");
         check(running_live_ini(runtimeIni).empty(), "live: a live_pid that is not ACE is ignored");

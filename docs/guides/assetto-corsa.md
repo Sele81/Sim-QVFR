@@ -60,8 +60,8 @@ Updates and **Go back** keep it working (the folder stays the same).
 
 - **Start races from Content Manager.** The launcher doesn't need to be open.
 - **Settings:** change them in the launcher between races; they apply at the next race start. In the headset menu,
-  the focus size and focus density change at once; the **periphery's resolution applies at the next race** (the
-  headset menu says so).
+  the focus size and focus density change at once; the **periphery's resolution and the view crop apply at the next
+  race** (the headset menu says so).
 - **The headset menu, overlay and hotkeys** work as in the other games, and so do **Sharpening**, **Color** and the
   **helmet** (they change while you drive).
 - **Logs:** each race writes its own session log in `games\ac\logs`; the newest 30 are kept, as for the other games.
@@ -82,7 +82,8 @@ The game then runs as it would without Sim-QVFR, and the notice says why. For As
 
 ## Known limits
 
-- **The periphery's resolution applies at the next race,** not while you drive.
+- **The periphery's resolution and the view crop apply at the next race,** not while you drive: Sim-QVFR sets
+  them when the race starts.
 - **Post-processing:** Sim-QVFR gives the sharp area the game's own look by running the game's post-processing on it.
   With post-processing off, YEBIS depth of field, or some CSP filters it doesn't know yet, it uses an approximate
   colour match instead: the sharp area may then look slightly different from around it.

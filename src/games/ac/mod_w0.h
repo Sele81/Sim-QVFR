@@ -836,6 +836,15 @@ private:
     bool w2VerdictSaid_ = false, w2ThreadSaid_ = false, w2OrderSaid_ = false, w2FormatSaid_ = false, w2FitSaid_ = false;
     bool w2GeometrySaid_ = false, w2ProjectionSaid_ = false;
     int w2ProjectionMatch_ = 0;
+    // 0.9.2, the FOV crop: boxes kept inside the cropped view (w2_keep_boxes_inside: frames, frames with the eyes moved
+    // apart, said once), and the self-check's crop line (ac_checks: the last verdict said, 0 none, 1 PASS, 2 FAIL; the
+    // located width it was said for).
+    uint64_t w2CropKept_ = 0, w2CropApart_ = 0;
+    bool w2CropKeepSaid_ = false;
+    int w2CropCheck_ = 0;
+    double w2CropCheckW_ = 0, w2CropCheckH_ = 0;
+    void w2_crop_check();
+    bool w2_crop_on() const;
     W2Counts w2c_, w2Since_;
     W2Census w2Census_, w2CensusSince_;
     W2Pass w2Pass_;

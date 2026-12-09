@@ -55,6 +55,13 @@ inline void uncrop_tangents(const float (&tan)[4], const FovCrop& c, int eye, fl
     full[3] = static_cast<float>(full[2] - h);
 }
 
+// The crop in effect for a live change: `asked` (the ini's now), or the launch's `launch` for a game that takes its field
+// of view once per start (`heldAtLaunch`: GameFeatures fovCrop with peripheryNextStart, Assetto Corsa), until its next
+// start.
+inline FovCrop held_crop(const FovCrop& asked, const FovCrop& launch, bool heldAtLaunch) {
+    return heldAtLaunch ? launch : asked;
+}
+
 // A focus box given as a share of the uncropped view, as a share of the cropped view ACE renders (at
 // most all of it): the focus box keeps its size, and its density, whatever the crop.
 inline double cropped_share(double fraction, double kept) { return std::min(1.0, fraction / kept); }

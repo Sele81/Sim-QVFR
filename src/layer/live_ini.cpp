@@ -34,13 +34,24 @@ namespace simqvfr::layer {
 
 namespace {
 
+// A game that takes its field of view once per start (GameFeatures fovCrop with peripheryNextStart: Assetto Corsa,
+// whose projection is taken when the race starts, a new acs.exe per race): the FOV crop it launched with stays until
+// its next start (fov_crop.h held_crop). A live change would move the FOV the layer locates and composes while the game
+// kept drawing the launch's frustum.
+bool crop_held() {
+    const games::GameFeatures f = game_features();
+    return experiment.views4 && f.fovCrop && f.peripheryNextStart;
+}
+
 // Live resolution (views4): periphery_scale and focus_density resize the views inside ACE's target,
 // up to their launch size (views4_live). A larger focus box at the same density needs more pixels;
 // beyond the launch size the density gives.
 void live_resolution(const LiveSettings& l) {
     const Views4Layout& launch = experiment.views4Layout;
     const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
-    const double cw = l.crop.kept_width(), ch = l.crop.kept_height();  // the outer views take the live crop
+    // The outer views take the live crop (the launch's where it is held).
+    const FovCrop crop = held_crop(l.crop, experiment.crop(), crop_held());
+    const double cw = crop.kept_width(), ch = crop.kept_height();
     // One view size (X-Plane) or separate views (LMU): periphery and focus each sized on its own inside the launch
     // layers. Eye columns (ACC): each pair its own width within the launch column, the outer and focus rows sharing
     // the height.
@@ -113,7 +124,21 @@ void live_apply(const LiveSettings& l) {
                  kVisorPositionNames[static_cast<int>(l.helmet.visor)], l.helmet.debugLight ? ", showing its light" : "");
         helmetSettings = l.helmet;
     }
-    if (experiment.views4 || experiment.replayCompose) {
+    if (crop_held()) {
+        // Held at the launch's until the game's next start (the change is in the ini for it); said once per change.
+        static FovCrop said;
+        const FovCrop now = experiment.crop();
+        const bool asked = l.crop.top != now.top || l.crop.bottom != now.bottom || l.crop.outer != now.outer ||
+                           l.crop.inner != now.inner;
+        if (asked && (l.crop.top != said.top || l.crop.bottom != said.bottom || l.crop.outer != said.outer ||
+                      l.crop.inner != said.inner))
+            logf("live: FOV crop top %.0f%%, bottom %.0f%%, outer %.0f%%, inner %.0f%% asked: held at the launch's (top "
+                 "%.0f%%, bottom %.0f%%, outer %.0f%%, inner %.0f%%) until %ls's next start (it takes its view once, at "
+                 "its start)",
+                 l.crop.top * 100, l.crop.bottom * 100, l.crop.outer * 100, l.crop.inner * 100, now.top * 100,
+                 now.bottom * 100, now.outer * 100, now.inner * 100, game->info()->shortName);
+        said = asked ? l.crop : now;
+    } else if (experiment.views4 || experiment.replayCompose) {
         const FovCrop before = experiment.crop();
         experiment.set_crop(l.crop);
         if (before.top != l.crop.top || before.bottom != l.crop.bottom || before.outer != l.crop.outer ||

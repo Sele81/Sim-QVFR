@@ -21,6 +21,9 @@ inline void menu_game_features(MenuLaunch& m, const games::GameFeatures& feature
     m.liveResolution = features.liveResolution;
     // A game whose periphery waits for its next start while its focus sizes are live (its adapter or mod says so).
     m.peripheryNextStart = m.liveResolution && peripheryNextStart;
+    // The crop held at the launch's until the game's next start (GameFeatures::peripheryNextStart with fovCrop; the
+    // layer's crop_held): the View page says so.
+    m.cropNextStart = features.fovCrop && features.peripheryNextStart;
 }
 
 }  // namespace simqvfr::layer

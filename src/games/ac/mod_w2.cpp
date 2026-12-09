@@ -405,6 +405,10 @@ void W0::w2_session_start() {
     w2VerdictSaid_ = w2ThreadSaid_ = w2OrderSaid_ = w2FormatSaid_ = w2FitSaid_ = w2GeometrySaid_ = false;
     w2ProjectionSaid_ = false;
     w2ProjectionMatch_ = 0;
+    w2CropKept_ = w2CropApart_ = 0;
+    w2CropKeepSaid_ = false;
+    w2CropCheck_ = 0;
+    w2CropCheckW_ = w2CropCheckH_ = 0;
     w2ViewOfEye_[0] = 0;
     w2ViewOfEye_[1] = 1;
     w2OrderSeen_ = false;
@@ -561,6 +565,13 @@ void W0::w2_session_end() {
     }
     if (w3Settings_.on && w2c_.frames)
         log("W3: " + w3_latency_text(w3Latency_) + " [at the session's end]");
+    if (w2c_.frames && w2_crop_on())
+        log(printf_string("crop (session %u): the launch's crop keeping %.3f x %.3f of the eye; focus boxes kept inside "
+                          "the cropped view in %llu of %llu frames (%llu with the eyes moved apart); the last crop check "
+                          "%s [at the session's end]",
+                          sessions_, layout_.cropWidth, layout_.cropHeight, static_cast<unsigned long long>(w2CropKept_),
+                          static_cast<unsigned long long>(w2c_.frames), static_cast<unsigned long long>(w2CropApart_),
+                          w2CropCheck_ == 1 ? "PASS" : w2CropCheck_ == 2 ? "FAIL" : "not made (ac_checks 0, or no cbCamera read)"));
     w4_session_end();
     w2_release();
 }
@@ -583,6 +594,7 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         w3_read(context, false);
     w2_take_box(false);
     w2_projection_check();
+    w2_crop_check();
     const double ms = w2_ms_since(t0);
     w2c_.cpuMs += ms;
     w2Since_.cpuMs += ms;
@@ -667,6 +679,23 @@ void W0::w2_take_box(bool again) {
             }
         }
         w3GazeSeqAtFrame_ = seq;
+    }
+    // 0.9.2, the FOV crop on: each box kept inside its cropped eye (nothing moves without a crop: as before).
+    if (known && fx > 0 && w2_crop_on()) {
+        const W2BoxKeep k = w2_keep_boxes_inside(tan, fx, fy, centre);
+        if (k.moved && !again) {
+            ++w2CropKept_;
+            w2CropApart_ += k.together ? 0 : 1;
+            if (!w2CropKeepSaid_) {
+                w2CropKeepSaid_ = true;
+                log(printf_string("crop (session %u, frame %llu): the focus boxes kept inside the cropped view, moved by "
+                                  "%.4f, %.4f (view 0) and %.4f, %.4f (view 1) tangents%s (said once; counted at the "
+                                  "session's end)",
+                                  sessions_, static_cast<unsigned long long>(current_), k.dx[0], k.dy[0], k.dx[1], k.dy[1],
+                                  k.together ? ", both by the same shift (the convergence kept)"
+                                             : ", each on its own (no one shift fits both)"));
+            }
+        }
     }
     const W2Rect fv = w2_focus_viewport(W, fw, fh);
     const uint32_t realW = sceneWide_.widened ? sceneWide_.w : W + room_.width,
@@ -774,6 +803,30 @@ void W0::w2_projection_check() {
                       w2Frame_[0].view, cameraProj_[0], cameraProj_[2], cameraProj_[5], cameraProj_[6], p00, ox, p11, oy,
                       match ? "MATCH (the record's eye edges are the frustum the game drew)"
                             : "MISMATCH (the compositor would place the eye's picture off what the game drew: CHECK)"));
+}
+
+bool W0::w2_crop_on() const {
+    return ac_crop_on(layout_, layoutKnown_);
+}
+
+// 0.9.2, the self-check's crop line (ac_checks: cbCamera is read then): the frustum the game drew with against the cropped
+// eye the layer located, at the first read and again whenever the verdict or the located eye changes (a crop the game
+// didn't take, or one changed under it).
+void W0::w2_crop_check() {
+    if (!settings_.checks || !cameraProjRead_ || !w2Frame_[0].valid || !w2OrderSeen_)
+        return;
+    const double kw = layoutKnown_ ? layout_.cropWidth : 1.0, kh = layoutKnown_ ? layout_.cropHeight : 1.0;
+    const W2CropCheck c = acmod::w2_crop_check(cameraProj_, w2Frame_[0].eyeTan, kw, kh);
+    const int verdict = c.pass ? 1 : 2;
+    const bool changed = std::fabs(c.eyeW - w2CropCheckW_) > 1e-4 || std::fabs(c.eyeH - w2CropCheckH_) > 1e-4;
+    if (verdict == w2CropCheck_ && !changed)
+        return;
+    w2CropCheck_ = verdict;
+    w2CropCheckW_ = c.eyeW;
+    w2CropCheckH_ = c.eyeH;
+    log(printf_string("crop check (session %u, frame %llu, eye 0 = view %d, crop %s): ", sessions_,
+                      static_cast<unsigned long long>(current_), w2Frame_[0].view, w2_crop_on() ? "on" : "off") +
+        w2_crop_check_text(c, kw, kh));
 }
 
 bool W0::w2_buffers() {
