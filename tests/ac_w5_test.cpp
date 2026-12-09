@@ -203,6 +203,14 @@ int SIM_QVFR_TEST_MAIN() {
                   w5_ab_backend(240, 240) == kW5Instancing && w5_ab_backend(480, 240) == kW5Nvidia &&
                   w5_ab_backend(10, 0) == -1,
               "the A/B's blocks, NVIDIA's first");
+        // 0.8.1: the refusal test with the A/B: at the first of NVIDIA's frames past ac_w5_refuse_after.
+        check(w5_refusal_frame(2400, 240) == 2400 && w5_ab_backend(2400, 240) == kW5Nvidia &&
+                  w5_refusal_frame(2700, 240) == 2880 && w5_ab_backend(2880, 240) == kW5Nvidia &&
+                  w5_refusal_frame(7200, 0) == 7200,
+              "the refusal frame: 2400 with blocks of 240 -> 2400 (NVIDIA's block 10, its first frame); 2700 (in an "
+              "instancing block) -> 2880 (the next NVIDIA's block); no A/B -> 7200");
+        const W5Settings p = w5_settings(1, -1, -1, -1, 0);
+        check(!p.layoutProbe && w5_settings(1).layoutProbe, "ac_w5_layout_probe: on with ac_w5 by default, 0 turns it off");
         check(w5_redrawable(W1Skip::Indirect) && w5_redrawable(W1Skip::Stages) && w5_redrawable(W1Skip::VsRefused) &&
                   w5_redrawable(W1Skip::Layout) && !w5_redrawable(W1Skip::Viewports) &&
                   !w5_redrawable(W1Skip::PixelSwapped) && !w5_redrawable(W1Skip::OffFrame),

@@ -569,7 +569,8 @@ endif()
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
-  src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
+  src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
+  src/games/ac/mod_layout_probe.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1203,6 +1204,16 @@ target_compile_definitions(ac_asked_copy_test PRIVATE UNICODE _UNICODE WIN32_LEA
 target_compile_options(ac_asked_copy_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_asked_copy_test PRIVATE d3d11 d3dcompiler)
 
+# Assetto Corsa's mod 0.8.1 (tests/ac_layout_probe_warp_test.cpp, the mod's own src/games/ac/mod_layout_probe.cpp): input
+# layouts made before the service adopted the device, measured with the core's input echoes (SQVFR_MVS_INPUT_ECHO) on
+# WARP: per-vertex, per-instance (step rate 1 and 2), an unread per-instance element, a shader reading nothing, a shader
+# made before the adoption; the game's state put back; a doubled draw through each kind.
+sim_qvfr_test(ac_layout_probe_warp_test tests/ac_layout_probe_warp_test.cpp src/games/ac/mod_layout_probe.cpp)
+target_include_directories(ac_layout_probe_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ac_layout_probe_warp_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_layout_probe_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_layout_probe_warp_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Assetto Corsa's mod on a WARP device through the core's hooks (tests/ac_w0_warp_test.cpp): W0 on a frame of the game's
 # shape: the eye-size multisampled textures widened, the depth copy by its MS-dims twin, the final identical to a plain
 # lower-resolution run, the self-check and the verdict.
@@ -1248,6 +1259,15 @@ add_dependencies(ac_w3_warp_test sim_qvfr_ac)
 target_include_directories(ac_w3_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w3_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w3_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.8.1: the same with ac_w3_box_at_eye=1: a locate after the frame's take and before eye 0's scene takes the box again
+# there (the record that box, both eyes drawn with it; a locate between the eyes still kept for the next frame).
+sim_qvfr_test(ac_w3b_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3b_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W3_BOX_AT_EYE=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3b_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3b_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3b_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3b_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
 # chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
 sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
@@ -1873,7 +1893,8 @@ set(SIM_QVFR_GPU_TESTS
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
-  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test)
+  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
+  ac_layout_probe_warp_test ac_w3b_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

@@ -85,6 +85,7 @@
 #include "mod.hpp"
 #include "mod_api.h"
 #include "mod_asked_copy.h"
+#include "mod_layout_probe.h"
 #include "mod_tracker.h"
 #include "mod_w0_logic.h"
 #include "mod_w1_logic.h"
@@ -706,6 +707,9 @@ private:
     uint64_t w5FrameNo_[1024] = {};
     uint8_t w5FrameBk_[1024] = {};
     std::vector<std::pair<void*, ID3D11RasterizerState*>> w5Raster_;  // the game's state -> ours with the scissor on
+    LayoutProbe layoutProbe_;  // 0.8.1: layouts made before the device was seen, measured (ac_w5_layout_probe)
+    uint32_t w5LayoutSaid_ = 0;
+    void w5_layout_news();
     // ---- W2 (mod_w2.cpp) ----
     // One tracker eye's geometry this frame: the view it is, its edges and the focus box's (tangents), the focus picture's
     // rectangle on the eye, the focus viewport in the room, the twins' remap and the pixel remap, the fit's rectangle.
@@ -866,6 +870,15 @@ private:
     uint64_t w3GazeSeqAtFrame_ = UINT64_MAX;
     bool w3HavePrev_ = false;
     float w3PrevCentre_[2][2] = {};
+    // 0.8.1: the box's latency (w3_eye_latency) and ac_w3_box_at_eye's second take.
+    bool w3HavePrevFrame_ = false;
+    float w3PrevCentreFrame_[2][2] = {};
+    int64_t w3LocateQpc_ = 0;  // the latest stereo locate's time (under w2Mutex_)
+    int64_t w3TakeQpc_ = 0, w3BoxLocateQpc_ = 0;
+    uint64_t w3SeqAtTake_ = 0, w3SeqAtEye0_ = UINT64_MAX, w3SeqAtEye1_ = UINT64_MAX, w3EyeFrame_ = UINT64_MAX;
+    W3Latency w3Latency_;
+    void w2_take_box(bool again);
+    void w3_eye_latency(int e);
     W3Focus w3Size_;
     uint32_t w3LastW_ = 0, w3LastH_ = 0;
     std::vector<std::string> w3ClampSaid_;

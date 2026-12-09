@@ -29,6 +29,12 @@
 // can't double redrawn for the second view, every scene draw counted by kind and way, the ones left to the eye alone
 // named, the backend A/B (ac_w5_ab_frames) and the same-session fallback test (ac_w5_refuse_after).
 //
+// 0.8.1: input layouts the game made before the layer loaded measured (mod_layout_probe.h, the core's input echoes:
+// ac_w5_layout_probe, on with ac_w5): a per-vertex one doubles by instancing instead of being redrawn; the redrawn draws
+// counted by reason; the refusal test's frame with the A/B said; W3's focus compare's mean told detail from look (with
+// the interior's signed offset beside it); the box's latency logged (ac_w3_box_at_eye, default 0: take the box again at
+// the first eye's scene start when a newer locate came).
+//
 // Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
@@ -47,7 +53,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.8.0";
+constexpr const char* kVersion = "0.8.1";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -215,17 +221,24 @@ public:
                                      start.focusFraction, start.focusFractionY,
                                      w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
             const acmod::W3Settings& w3 = w0_.w3_settings();
-            log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s%s", w3.on ? 1 : 0,
-                                     w3.follow ? 1 : 0, w3.roomCapMiB, w3.roomCapMiB ? "" : " (automatic)",
+            log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s, ac_w3_box_at_eye %d%s",
+                                     w3.on ? 1 : 0, w3.follow ? 1 : 0, w3.roomCapMiB,
+                                     w3.roomCapMiB ? "" : " (automatic)", w3.boxAtEye ? 1 : 0,
                                      w3.on && !w2.on ? " (ac_w2 is 0: W3 needs it, so W3 is off)" : ""));
             const acmod::W4Settings& w4 = w0_.w4_settings();
             log(acmod::printf_string("ac: W4: ac_w4 %d, ac_w4_structure %d%s%s", w4.on ? 1 : 0, w4.structure ? 1 : 0,
                                      w4.shaders.empty() ? "" : (", ac_w4_shaders " + w4.shaders).c_str(),
                                      w4.on && !w2.on ? " (ac_w2 is 0: W4 needs it, so W4 is off)" : ""));
             const acmod::W5Settings& w5 = w0_.w5_settings();
-            log(acmod::printf_string("ac: W5: ac_w5 %d, ac_w5_redraw %d, ac_w5_ab_frames %u, ac_w5_refuse_after %llu%s",
+            log(acmod::printf_string("ac: W5: ac_w5 %d, ac_w5_redraw %d, ac_w5_ab_frames %u, ac_w5_refuse_after %llu, "
+                                     "ac_w5_layout_probe %d (input echoes given so far %llu)%s",
                                      w5.on ? 1 : 0, w5.redraw ? 1 : 0, w5.abFrames,
-                                     static_cast<unsigned long long>(w5.refuseAfter),
+                                     static_cast<unsigned long long>(w5.refuseAfter), w5.layoutProbe ? 1 : 0,
+                                     static_cast<unsigned long long>(
+                                         host_->size >= offsetof(SqvfrHost, multi_view_shaders_count) + sizeof(void*) &&
+                                                 host_->multi_view_shaders_count
+                                             ? host_->multi_view_shaders_count(SQVFR_MVS_COUNT_INPUT_ECHOES)
+                                             : 0),
                                      w5.on && !w1.on ? " (ac_w1 is 0: W5 needs it, so W5 is off)" : ""));
         });
         return ok;
@@ -313,14 +326,15 @@ private:
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
                                             sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
         w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
-                                            sqvfr::setting_int(host_, "ac_w3_room_mb", -1)));
+                                            sqvfr::setting_int(host_, "ac_w3_room_mb", -1), toggle("ac_w3_box_at_eye")));
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
         std::string w4Shaders;
         sqvfr::setting(host_, "ac_w4_shaders", w4Shaders);
         w0_.configure_w4(acmod::w4_settings(toggle("ac_w4"), w4Shaders, toggle("ac_w4_structure")));
         w0_.configure_w5(acmod::w5_settings(toggle("ac_w5"), toggle("ac_w5_redraw"),
                                             sqvfr::setting_int(host_, "ac_w5_ab_frames", -1),
-                                            sqvfr::setting_int(host_, "ac_w5_refuse_after", -1)));
+                                            sqvfr::setting_int(host_, "ac_w5_refuse_after", -1),
+                                            toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
@@ -361,6 +375,10 @@ private:
             // folder's shaders folder (an older core ignores the option).
             if (w0_.settings().dumpShaders)
                 host_->multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1);
+            // ac_w5 with ac_w5_layout_probe (0.8.1): each vertex shader's input echo, to measure the input layouts the
+            // game made before the layer loaded (an older core ignores the option: those layouts redrawn, as 0.8.0).
+            if (w0_.w5_settings().on && w0_.w5_settings().layoutProbe)
+                host_->multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1);
         }
         mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
         log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "

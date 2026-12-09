@@ -45,11 +45,16 @@ struct W5Settings {
                                // many frames (needs both: an RTX card, ac_w1_instancing ignored)
     uint64_t refuseAfter = 0;  // ac_w5_refuse_after (ini only): > 0: NVIDIA's two views refused (on purpose) at the first
                                // doubled draw after this many frames of the session: the same-session fallback's test
+    bool layoutProbe = true;   // ac_w5_layout_probe (ini only, 0.8.1): a layout made before the device was seen measured
+                               // (mod_layout_probe.h): per-vertex doubles; 0: redrawn as 0.8.0
     static constexpr uint32_t kMinAbFrames = 30, kMaxAbFrames = 100000;
 };
 
-inline W5Settings w5_settings(int on, int redraw = -1, long long abFrames = -1, long long refuseAfter = -1) {
+inline W5Settings w5_settings(int on, int redraw = -1, long long abFrames = -1, long long refuseAfter = -1,
+                              int layoutProbe = -1) {
     W5Settings s;
+    if (layoutProbe >= 0)
+        s.layoutProbe = layoutProbe != 0;
     if (on >= 0)
         s.on = on != 0;
     if (redraw >= 0)
@@ -69,6 +74,17 @@ inline const char* w5_backend_name(int b) { return b == kW5Nvidia ? "NVIDIA's mu
 // The A/B: the backend of a frame (blocks of `block` frames, NVIDIA's first); -1 without an A/B.
 inline int w5_ab_backend(uint64_t frame, uint32_t block) {
     return block ? static_cast<int>((frame / block) & 1u) : -1;
+}
+
+// The refusal test with the A/B (0.8.1): NVIDIA's two views are refused at the first doubled draw once `refuseAfter`
+// frames of the session are done, in a frame drawn by NVIDIA's (the A/B's blocks alternate, NVIDIA's first): that frame,
+// counted as the A/B counts them (from 0: the frame `refuseAfter` itself when NVIDIA's draws it). From the refusal on,
+// instancing only: the A/B stops.
+inline uint64_t w5_refusal_frame(uint64_t refuseAfter, uint32_t block) {
+    uint64_t f = refuseAfter;
+    if (block && w5_ab_backend(f, block) != kW5Nvidia)
+        f = (f / block + 1) * block;  // the next block (NVIDIA's)
+    return f;
 }
 
 // ---- The draws ----
@@ -105,7 +121,7 @@ enum class W5Way : int { Doubled = 0, Redrawn = 1, EyeAlone = 2, Count = 3 };
 // The reasons a draw is redrawn rather than doubled (instancing's limits; NVIDIA's too for the stages and missing twins).
 inline bool w5_redrawable(W1Skip why) {
     return why == W1Skip::Indirect || why == W1Skip::Stages || why == W1Skip::VsUnseen || why == W1Skip::VsRefused ||
-           why == W1Skip::Layout;
+           why == W1Skip::Layout || why == W1Skip::LayoutUnknown;
 }
 
 struct W5Census {
@@ -224,6 +240,23 @@ inline bool w5_clip_rect(long (&r)[4], const long (&clip)[4]) {
     return r[2] > r[0] && r[3] > r[1];
 }
 
+// 0.8.1: the layouts made before the device was seen, as the probe measured them (mod_layout_probe.h).
+inline std::string w5_layouts_text(uint64_t probes, uint64_t perVertex, uint64_t perInstance, uint64_t readsNothing,
+                                   uint64_t noEcho, uint64_t failed, uint64_t pairs) {
+    if (!pairs)
+        return "";
+    const uint64_t back = perVertex + perInstance + failed;
+    return printf_string("input layouts made before the device was seen, with the vertex shaders drawn through them: %llu "
+                         "pairs; measured %llu (%llu per-vertex: doubled; %llu per-instance: redrawn; %llu failed: "
+                         "redrawn), %llu not back yet; %llu whose shader reads nothing from its layout (doubled); %llu "
+                         "whose shader has no input echo (redrawn)",
+                         static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(back),
+                         static_cast<unsigned long long>(perVertex), static_cast<unsigned long long>(perInstance),
+                         static_cast<unsigned long long>(failed),
+                         static_cast<unsigned long long>(probes > back ? probes - back : 0),
+                         static_cast<unsigned long long>(readsNothing), static_cast<unsigned long long>(noEcho));
+}
+
 // ---- Per backend ----
 
 struct W5Backend {
@@ -235,6 +268,7 @@ struct W5Backend {
     double gpuMs = 0;             // the eyes' scene parts' GPU time (timed frames with the second view)
     uint64_t gpuFrames = 0;
     uint64_t comparePass = 0, compareFail = 0;  // W3's compares of its frames (the room vs the eye, the focus picture)
+    uint64_t redrawnWhy[static_cast<uint32_t>(W1Skip::Count)] = {};  // 0.8.1: the redrawn draws by reason
     double share() const {
         return sceneDraws ? 100.0 * static_cast<double>(doubled + redrawn) / static_cast<double>(sceneDraws) : 0;
     }
@@ -259,10 +293,24 @@ struct W5Tally {
     W5LeftOut left;
     uint64_t frames = 0;
     bool comparesWanted = true;    // W3's compares on (ac_w3): needed per backend
+    std::string layouts;           // 0.8.1: the layouts made before the device was seen, as measured (empty: none met)
 };
 
 inline constexpr uint64_t kW5MinComparesPerBackend = 2;
 inline constexpr uint64_t kW5MinFramesPerBackend = 300;  // a backend that ran this long must have its compares
+
+// 0.8.1: "; redrawn by reason: indirect or DrawAuto with instancing 8.9%, ..." (shares of the backend's scene draws).
+inline std::string w5_redrawn_text(const W5Backend& b) {
+    if (!b.redrawn || !b.sceneDraws)
+        return "";
+    std::string s;
+    for (uint32_t i = 1; i < static_cast<uint32_t>(W1Skip::Count); ++i)
+        if (b.redrawnWhy[i])
+            s += printf_string("%s%s %llu (%.1f%%)", s.empty() ? "" : ", ", w1_skip_name(static_cast<W1Skip>(i)),
+                               static_cast<unsigned long long>(b.redrawnWhy[i]),
+                               100.0 * static_cast<double>(b.redrawnWhy[i]) / static_cast<double>(b.sceneDraws));
+    return s.empty() ? s : "; redrawn by reason: " + s;
+}
 
 inline std::string w5_backend_text(const W5Backend& b, const char* name) {
     if (!b.frames)
@@ -280,7 +328,8 @@ inline std::string w5_backend_text(const W5Backend& b, const char* name) {
         b.frames ? b.cpuMs / static_cast<double>(b.frames) : 0.0,
         b.sceneCpuFrames ? printf_string("%.3f ms a frame", b.sceneCpuMs / static_cast<double>(b.sceneCpuFrames)).c_str()
                          : "not timed",
-        static_cast<unsigned long long>(b.comparePass), static_cast<unsigned long long>(b.comparePass + b.compareFail));
+        static_cast<unsigned long long>(b.comparePass), static_cast<unsigned long long>(b.comparePass + b.compareFail)) +
+           w5_redrawn_text(b);
 }
 
 // "W5: <backend> (<why>) ... -> PASS" or "-> CHECK (...)". PASS: no scene draw left to the eye alone (each named
@@ -324,7 +373,7 @@ inline std::string w5_verdict(const W5Tally& t, bool& pass) {
                                       t.b[0].sceneCpuMs / static_cast<double>(t.b[0].sceneCpuFrames));
     }
     return printf_string(
-        "W5: %s (%s)%s%s; the draws instancing can't double %s; scene draws by kind: %s; %s; %s%s; eye alone: %s -> %s",
+        "W5: %s (%s)%s%s; the draws instancing can't double %s; scene draws by kind: %s; %s; %s%s%s; eye alone: %s -> %s",
         w5_backend_name(t.backend), t.why.c_str(),
         t.ab ? printf_string("; A/B every %u frames (%llu switches)", t.abFrames, static_cast<unsigned long long>(t.switches))
                    .c_str()
@@ -337,7 +386,8 @@ inline std::string w5_verdict(const W5Tally& t, bool& pass) {
                    : (t.refuseTest ? "; the refusal test armed, not reached" : ""),
         t.redraw ? "redrawn for the second view (ac_w5_redraw 1)" : "left to the eye alone (ac_w5_redraw 0)",
         t.census.text(t.frames).c_str(), w5_backend_text(t.b[0], "NVIDIA's").c_str(),
-        w5_backend_text(t.b[1], "instancing").c_str(), cost.c_str(), left ? t.left.text(t.frames).c_str() : "none",
+        w5_backend_text(t.b[1], "instancing").c_str(), cost.c_str(),
+        t.layouts.empty() ? "" : ("; " + t.layouts).c_str(), left ? t.left.text(t.frames).c_str() : "none",
         pass ? "PASS (every scene draw reaches the focus view; the compares agree per backend)"
              : ("CHECK (" + failed + ")").c_str());
 }

@@ -53,6 +53,21 @@ int SIM_QVFR_TEST_MAIN() {
         const W3Settings s = w3_settings(1, 0, 99999);
         check(s.on && !s.follow && s.roomCapMiB == W3Settings::kMaxCapMiB, "set: as given, the cap clamped to 4096 MiB");
         check(w3_settings(1, 1, 10).roomCapMiB == W3Settings::kMinCapMiB, "a tiny cap raised to 64 MiB");
+        check(!d.boxAtEye && w3_settings(1, -1, -1, 1).boxAtEye,
+              "ac_w3_box_at_eye (0.8.1): off by default (the box at the frame's start, as 0.8.0), 1 turns it on");
+        W3Latency l;
+        check(w3_latency_text(l) == "the box's latency: no frame timed yet", "the latency line before a frame");
+        l.frames = l.timed = 10;
+        l.boxToEye0 = 0;
+        l.eye0ToEye1 = 10;
+        l.afterEye1 = 10;
+        l.boxAgeMs = 80;
+        l.latestAgeMs = 80;
+        l.takeToEye0Ms = 30;
+        check(w3_latency_text(l).find("stereo locates a frame 0.00 between the box's take and the first eye's scene start, "
+                                      "1.00 between the eyes, 1.00 after the second eye's start; the box's locate 8.00 ms "
+                                      "old at the first eye's scene start (the take 3.00 ms before it)") != std::string::npos,
+              "the latency line: locates per window, ages averaged over the timed frames");
     }
     // ---- The automatic cap ----
     check(w3_auto_cap_mib(0) == 256 && w3_auto_cap_mib(8ull << 30) == 256 && w3_auto_cap_mib(16ull << 30) == 512 &&
@@ -176,7 +191,8 @@ int SIM_QVFR_TEST_MAIN() {
               what);
     }
     {
-        // A uniform offset (exposure off by 6 steps): the interior mean and the rim offset FAIL.
+        // A uniform offset (exposure off by 6 steps): the interior's offset (0.8.1; the mean before) and the rim offset
+        // FAIL.
         Pictures p;
         for (uint32_t y = 0; y < p.gh; ++y)
             for (uint32_t x = 0; x < p.gw; ++x)
@@ -185,9 +201,54 @@ int SIM_QVFR_TEST_MAIN() {
                         p.at(x, y).b[ch] += 6.0f / 255.0f;
         const W3Measure m = p.measure();
         std::string why;
-        check(!w3_measure_pass(true, m, &why) && why.find("mean") != std::string::npos &&
+        check(!w3_measure_pass(true, m, &why) && why.find("interior +6.00") != std::string::npos &&
                   why.find("rim") != std::string::npos,
               ("a uniform 6-step offset FAILS: " + why).c_str());
+        // A colour cast inside the box only (red 6 steps up, the rim exact: a tint the rim doesn't show): the interior's
+        // offset FAILS on its own.
+        Pictures q;
+        for (uint32_t y = 0; y < q.gh; ++y)
+            for (uint32_t x = 0; x < q.gw; ++x)
+                if (q.inside(x, y) && !q.rim(x, y))
+                    q.at(x, y).b[0] += 6.0f / 255.0f;
+        const W3Measure n = q.measure();
+        check(!w3_measure_pass(true, n, &why) && why.find("interior +6.00") != std::string::npos &&
+                  why.find("rim") == std::string::npos,
+              ("a 6-step red cast inside the box FAILS on the interior's offset alone: " + why).c_str());
+    }
+    {
+        // 0.8.1: the W5 run's frame 4875 in shape: the whole box textured (foliage, gravel, a glove's fabric: cells
+        // alternating 0.2 / 0.7, 127 steps of local contrast), the focus picture's coverage 4% off at twice the density
+        // in every textured cell (5.1 steps), the rim exact: the raw mean over 4 (the 0.8.0 rule FAILED), beyond detail
+        // under it: PASS.
+        Pictures p;
+        for (uint32_t y = 0; y < p.gh; ++y)
+            for (uint32_t x = 0; x < p.gw; ++x) {
+                const bool odd = (x + y) % 2 != 0;
+                const float v = odd ? 0.7f : 0.2f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    p.at(x, y).a[ch] = v;
+                    if (p.inside(x, y))
+                        p.at(x, y).b[ch] = p.rim(x, y) ? v : v + (odd ? -0.02f : 0.02f);
+                }
+            }
+        const W3Measure m = p.measure();
+        std::string why;
+        const bool ok = w3_measure_pass(true, m, &why);
+        std::snprintf(what, sizeof(what), "detail at twice the density over the whole box: %s -> %s",
+                      w3_measure_text(true, m).c_str(), why.c_str());
+        check(ok && m.mean > kW3FocusMean && m.meanDetail <= kW3FocusMean, what);
+        // The same textured box with a real look fault: 8 steps brighter everywhere (an exposure jump): the rim offset
+        // FAILS (the rim is part of the box: it moves with it).
+        Pictures q = p;
+        for (uint32_t y = 0; y < q.gh; ++y)
+            for (uint32_t x = 0; x < q.gw; ++x)
+                if (q.inside(x, y))
+                    for (int ch = 0; ch < 3; ++ch)
+                        q.at(x, y).b[ch] = q.at(x, y).a[ch] + 8.0f / 255.0f;
+        const W3Measure n = q.measure();
+        check(!w3_measure_pass(true, n, &why) && why.find("rim") != std::string::npos,
+              ("an 8-step exposure jump on a textured box still FAILS: " + why).c_str());
     }
     {
         // Something drawn in the wrong place inside the box (a block of 8x8 cells 60 steps off): the 95th percentile FAILS.

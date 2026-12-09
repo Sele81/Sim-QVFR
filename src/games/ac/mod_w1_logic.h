@@ -58,10 +58,11 @@ enum class W1Skip : uint32_t {
     NoVs,         // no vertex shader bound
     VsUnseen,     // a vertex shader the service never saw made (made before it adopted the device): no twin
     VsRefused,    // a vertex shader the service saw and couldn't convert (its log says why: a remap slot in use)
-    Layout,       // instancing: an input layout of per-instance data without its twin, or one never seen made
+    Layout,       // instancing: an input layout of per-instance data without its twin (0.8.1: measured so too)
     PixelSwapped, // W0 already drew this draw with a pixel shader of its own (a twin or a copy)
     NvapiFailed,  // NVIDIA's two views refused at this draw, and no instanced twin to fall back on
     NoFocus,      // W2: no focus view geometry for this eye this frame (the views' edges not known yet, or it doesn't fit)
+    LayoutUnknown, // instancing (0.8.1): an input layout made before the device was seen, its kind not measured (yet)
     Count
 };
 
@@ -79,6 +80,7 @@ inline const char* w1_skip_name(W1Skip s) {
         case W1Skip::PixelSwapped: return "W0 drew it with a pixel shader of its own";
         case W1Skip::NvapiFailed: return "NVIDIA's two views refused";
         case W1Skip::NoFocus: return "W2: no focus view geometry";
+        case W1Skip::LayoutUnknown: return "an input layout made before the device was seen, not measured";
         default: return "doubled";
     }
 }

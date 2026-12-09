@@ -185,6 +185,7 @@ void W0::w1_session_end() {
         log(w5_verdict(w5_tally(), w5Pass) + " [at the session's end]");
     }
     w5_release();
+    layoutProbe_.release();  // (its counts were said in the verdict above)
     if (w1Settings_.on && !w2Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
         bool pass = false;
         log(w1_verdict(w1_tally(), pass) + " [at the session's end]");
@@ -212,6 +213,10 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
         w1_read_timings(context);
     w1_collect(context);
     w5_frame(context);  // (W5: the frame's backend, the A/B's switch, the last frame's CPU per backend)
+    if (w5Settings_.on) {
+        layoutProbe_.poll(context);  // (0.8.1: the layout measures back on the GPU, never waited for)
+        w5_layout_news();
+    }
     const uint64_t sceneFrame = counts_.sceneFrames + 1;  // the session's scene frame this one is (when it has eyes)
     const uint32_t every = std::max(1u, w1Settings_.compareEvery);
     w1CompareFrame_ = sceneFrame % every == every / 2;
@@ -494,6 +499,25 @@ W1Skip W0::w1_layout(ID3D11DeviceContext* context, W1Saved& s) {
             return W1Skip::None;
         }
     }
+    if (kind == 0) {
+        // 0.8.1: a layout made before the device was seen (no kind mark; D3D11 can't say what it holds): measured with
+        // the vertex shader's input echo (mod_layout_probe.h). Per-vertex: doubled as it is; per-instance, or until
+        // measured: redrawn.
+        W1Skip why = W1Skip::LayoutUnknown;
+        if (w5Settings_.on && w5Settings_.layoutProbe) {
+            const VsInfo& info = vs_info(s.vs);
+            const uint64_t key = info.identified ? info.hash : reinterpret_cast<uintptr_t>(s.vs);
+            const LayoutProbe::Kind k = layoutProbe_.check(context, layout, s.vs, key);
+            if (k == LayoutProbe::Kind::PerVertex) {
+                drop(layout);
+                return W1Skip::None;
+            }
+            if (k == LayoutProbe::Kind::PerInstance)
+                why = W1Skip::Layout;
+        }
+        drop(layout);
+        return why;
+    }
     drop(layout);
     return W1Skip::Layout;
 }
@@ -695,12 +719,16 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         w1Nvidia_ = false;
         w1FellBack_ = true;
         w5FellBackFrame_ = current_;
-        log(printf_string("W1 (session %u, frame %llu): NVIDIA's two views REFUSED at eye %d's scene draw%s: %s",
+        log(printf_string("W1 (session %u, frame %llu): NVIDIA's two views REFUSED at eye %d's scene draw%s: %s%s",
                           sessions_, static_cast<unsigned long long>(current_), tracker_.eye(),
                           w5RefusedTest_ ? " (on purpose: ac_w5_refuse_after)" : "",
                           instancedTwins ? (w5Settings_.on ? "instancing from this draw on (this draw too)"
                                                            : "instancing from the next draw on")
-                                         : "the eye alone (no instanced twins either)"));
+                                         : "the eye alone (no instanced twins either)",
+                          w5Ab_ ? printf_string("; the A/B stops after %llu switches (instancing for the rest of the session)",
+                                                static_cast<unsigned long long>(w5Switches_))
+                                      .c_str()
+                                : ""));
         if (instancedTwins && w5Settings_.on) {
             --w1c_.sceneDraws;
             --w1Since_.sceneDraws;

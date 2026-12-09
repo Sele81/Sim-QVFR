@@ -58,6 +58,7 @@ void W0::w5_session_start(bool instancedTwins, int32_t serviceBackend) {
     w5Why_.clear();
     w5NvidiaThere_ = w5Ab_ = w5RefusedTest_ = w5FirstRedrawSaid_ = w5SwitchSaid_ = w5FailSaid_ = false;
     w5Switches_ = w5FellBackFrame_ = w5AfterFallBack_ = 0;
+    w5LayoutSaid_ = 0;
     w5CpuMark_ = 0;
     w5SceneStart_ = 0;
     w5SceneCpuFrame_ = 0;
@@ -102,8 +103,15 @@ void W0::w5_session_start(bool instancedTwins, int32_t serviceBackend) {
                     .c_str()
               : "no A/B",
         w5Settings_.refuseAfter
-            ? printf_string("the fallback test: NVIDIA's two views refused on purpose after %llu frames (ac_w5_refuse_after)",
-                            static_cast<unsigned long long>(w5Settings_.refuseAfter))
+            ? printf_string("the fallback test: NVIDIA's two views refused on purpose after %llu frames (ac_w5_refuse_after%s; "
+                            "then instancing for the rest of the session%s)",
+                            static_cast<unsigned long long>(w5Settings_.refuseAfter),
+                            w5Ab_ ? printf_string(": in the session's frame %llu as the A/B counts them, the first NVIDIA's draws from then",
+                                                  static_cast<unsigned long long>(w5_refusal_frame(
+                                                      w5Settings_.refuseAfter, w5Settings_.abFrames)))
+                                        .c_str()
+                                  : "",
+                            w5Ab_ ? ", the A/B stopped" : "")
                   .c_str()
             : "no fallback test"));
 }
@@ -202,9 +210,11 @@ void W0::w5_count(ID3D11DeviceContext* context, int32_t entry, W5Way way, W1Skip
     ++b.sceneDraws;
     if (way == W5Way::Doubled)
         ++b.doubled;
-    else if (way == W5Way::Redrawn)
+    else if (way == W5Way::Redrawn) {
         ++b.redrawn;
-    else
+        if (static_cast<uint32_t>(why) < static_cast<uint32_t>(W1Skip::Count))
+            ++b.redrawnWhy[static_cast<uint32_t>(why)];
+    } else
         ++b.eyeAlone;
     w5Census_.add(entry, way);
     w5CensusSince_.add(entry, way);
@@ -468,7 +478,43 @@ W5Tally W0::w5_tally() const {
     t.left = w5Left_;
     t.frames = w1c_.frames;
     t.comparesWanted = w2Settings_.on && w3Settings_.on;
+    const LayoutProbe::Counts& c = layoutProbe_.counts();
+    t.layouts = w5_layouts_text(c.probes, c.perVertex, c.perInstance, c.readsNothing, c.noEcho, c.failed,
+                                layoutProbe_.known());
     return t;
+}
+
+// 0.8.1: each layout measure that came back (the first 24 a session said one by one).
+void W0::w5_layout_news() {
+    std::vector<LayoutProbe::News>& news = layoutProbe_.news();
+    for (const LayoutProbe::News& n : news) {
+        if (w5LayoutSaid_++ >= 24)
+            break;
+        char name[17] = "?";
+        if (n.vs)
+            sqvfr::multi_view_shader_name(n.vs, name);
+        const char* what = "";
+        switch (n.kind) {
+            case LayoutProbe::Kind::PerVertex:
+                what = n.stride ? "per-vertex (its input echo the same at instances 0, 1 and 65537): doubled as it is"
+                                : "the shader reads nothing from its layout: doubled as it is";
+                break;
+            case LayoutProbe::Kind::PerInstance:
+                what = "PER-INSTANCE data read (its input echo differs between instances): redrawn (no twin can be made "
+                       "without the layout's description)";
+                break;
+            case LayoutProbe::Kind::NoEcho:
+                what = "the shader carries no input echo (made before the device was seen, or no echo could be made): "
+                       "redrawn";
+                break;
+            case LayoutProbe::Kind::Failed: what = "the probe drew nothing (3 vertices streamed out wanted): redrawn"; break;
+            default: what = "?"; break;
+        }
+        log(printf_string("W5 layout (session %u, frame %llu): input layout %p (made before the device was seen) with "
+                          "vertex shader %s: %s",
+                          sessions_, static_cast<unsigned long long>(current_), n.layout, name, what));
+    }
+    news.clear();
 }
 
 void W0::w5_summary(uint64_t frames) {

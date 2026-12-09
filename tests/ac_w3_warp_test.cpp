@@ -203,6 +203,7 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
     std::function<void()> between;  // called between the eyes (a late xrLocateViews)
+    std::function<void()> early;    // called after the frame's first call, before eye 0's scene (0.8.1)
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -242,6 +243,8 @@ struct Game {
             ID3D11RenderTargetView* r = sceneRtv.Get();
             c->OMSetRenderTargets(1, &r, dsv.Get());
             viewport();
+            if (eye == 0 && early)
+                early();  // (the frame began at the bind above: W0 took its box there)
             c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             c->ClearRenderTargetView(sceneRtv.Get(), black);
             g->planes(cam, false);
@@ -327,6 +330,12 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_room_mb", L"64", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"none", ini.c_str());
+#ifdef SQVFR_AC_W3_BOX_AT_EYE
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3_box_at_eye", L"1", ini.c_str());
+    const bool boxAtEye = true;
+#else
+    const bool boxAtEye = false;
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
     std::wstring path = SQVFR_AC_DLL;
@@ -390,10 +399,20 @@ int SIM_QVFR_TEST_MAIN() {
     simqvfr::Views4Frame record{};
     char what[600];
     // One frame as the layer plays it: the views and the gaze before the game draws; after, the record and the atlas.
+    // 0.8.1: a gaze given after the frame's first call, before eye 0's scene (`earlyGaze` when `earlyOn`): with
+    // ac_w3_box_at_eye 1 the box is taken again there and the record is that gaze; else the one before the frame.
+    float earlyGaze[2][2] = {{-0.2f, 0.1f}, {-0.22f, 0.1f}};
+    bool earlyOn = false;
+    int earlyFrames = 0;
     const auto one = [&](bool checkRecord) {
         a->qvfr_note_views(views, 2);
         a->qvfr_set_gaze(gaze, valid, true);
-        const float drawn[2][2] = {{gaze[0][0], gaze[0][1]}, {gaze[1][0], gaze[1][1]}};
+        game.early = earlyOn ? std::function<void()>([&] { a->qvfr_set_gaze(earlyGaze, valid, true); })
+                             : std::function<void()>();
+        earlyFrames += earlyOn ? 1 : 0;
+        const bool useEarly = earlyOn && boxAtEye;
+        const float drawn[2][2] = {{useEarly ? earlyGaze[0][0] : gaze[0][0], useEarly ? earlyGaze[0][1] : gaze[0][1]},
+                                   {useEarly ? earlyGaze[1][0] : gaze[1][0], useEarly ? earlyGaze[1][1] : gaze[1][1]}};
         game.frame();
         a->frame_end();
         host.d3d11_hooks_bypass(1);
@@ -479,9 +498,12 @@ int SIM_QVFR_TEST_MAIN() {
             a->qvfr_set_gaze(late, valid, true);
         })
                                   : std::function<void()>();
+        earlyOn = f % 7 == 3;  // (0.8.1: a locate after the frame's take, before eye 0)
         one(true);
     }
     game.between = nullptr;
+    earlyOn = false;
+    game.early = nullptr;
     std::snprintf(what, sizeof(what), "the moving box: %d of %d composed frames' records are the box given before the frame "
                                       "(%d not)",
                   recordChecked - recordWrong, recordChecked, recordWrong);
@@ -516,7 +538,20 @@ int SIM_QVFR_TEST_MAIN() {
     a->session_destroyed();
     const std::string log = log_text().substr(logStart, logMain - logStart);
     const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
-    check(has("ac: W3: ac_w3 1, ac_w3_follow 1, ac_w3_room_mb 64"), "W3's settings line");
+    check(has(boxAtEye ? "ac: W3: ac_w3 1, ac_w3_follow 1, ac_w3_room_mb 64, ac_w3_box_at_eye 1"
+                       : "ac: W3: ac_w3 1, ac_w3_follow 1, ac_w3_room_mb 64, ac_w3_box_at_eye 0"),
+          "W3's settings line");
+    {
+        // 0.8.1: the box's latency line: the early locates seen before eye 0, taken again only with ac_w3_box_at_eye.
+        char want[160];
+        std::snprintf(want, sizeof(want), "frames; taken again there in %d, ac_w3_box_at_eye)", boxAtEye ? earlyFrames : 0);
+        const size_t at = log.find("W3: the box's latency (");
+        std::printf("%s\n",
+                    at == std::string::npos ? "(no latency line)" : log.substr(at, log.find('\n', at) - at).c_str());
+        check(at != std::string::npos && log.find(want) != std::string::npos && earlyFrames >= 17,
+              boxAtEye ? "the latency line: every early locate before eye 0 taken again there"
+                       : "the latency line: early locates seen, the box not taken again (ac_w3_box_at_eye 0)");
+    }
     check(has("W3 room: 2496x0 added beside the 400x320 eye (set by the VRAM cap): the focus view up to 2480x320 (the "
               "launch's 280x224, the headset menu's largest 3200x2560"),
           "the room: sized by the cap for the menu's largest");
@@ -534,7 +569,8 @@ int SIM_QVFR_TEST_MAIN() {
           "the W3 verdict PASS");
     {
         const size_t at = log.find("ac mvr: W3: the box following");
-        std::printf("%s\n", at == std::string::npos ? "(no W3 verdict)" : log.substr(at, log.find('\n', at) - at).c_str());
+        std::printf("%s\n",
+                    at == std::string::npos ? "(no W3 verdict)" : log.substr(at, log.find('\n', at) - at).c_str());
     }
     check(!has("an exception in"), "no exception in any observer");
     DeleteFileW(ini.c_str());

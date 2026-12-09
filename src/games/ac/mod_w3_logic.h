@@ -33,11 +33,15 @@ struct W3Settings {
     bool on = false;         // ac_w3 (settings.json default 0): W2 with the box following, live sizes, W3's compares
     bool follow = true;      // ac_w3_follow (live): the box where the core puts it; 0: fixed on each eye's view axis
     uint32_t roomCapMiB = 0; // ac_w3_room_mb (ini only): the room's VRAM cap; 0: automatic (w3_auto_cap_mib)
+    bool boxAtEye = false;   // ac_w3_box_at_eye (ini only, 0.8.1): a locate newer than the frame's box at the first eye's
+                             // scene start takes the box again there (both eyes still one box); 0: as 0.8.0
     static constexpr uint32_t kMinCapMiB = 64, kMaxCapMiB = 4096;
 };
 
-inline W3Settings w3_settings(int on, int follow = -1, long long roomCapMiB = -1) {
+inline W3Settings w3_settings(int on, int follow = -1, long long roomCapMiB = -1, int boxAtEye = -1) {
     W3Settings s;
+    if (boxAtEye >= 0)
+        s.boxAtEye = boxAtEye != 0;
     if (on >= 0)
         s.on = on != 0;
     if (follow >= 0)
@@ -46,6 +50,39 @@ inline W3Settings w3_settings(int on, int follow = -1, long long roomCapMiB = -1
         s.roomCapMiB = static_cast<uint32_t>(
             std::clamp<long long>(roomCapMiB, W3Settings::kMinCapMiB, W3Settings::kMaxCapMiB));
     return s;
+}
+
+// ---- The box's latency (0.8.1) ----
+
+// Where the stereo xrLocateViews calls fall in a frame (each one gives the core's gaze/box: w2_set_gaze), and how old the
+// box is when the first eye's scene starts drawing with it. The box is taken at the frame's first call W0 sees (before
+// the shadows, the mirror and the cube map), from the latest locate then; OpenComposite locates twice a frame (the W5
+// run: calls 3 and 4 at the same display time, one in the game's space, one in VIEW space: its eye-to-head poses).
+struct W3Latency {
+    uint64_t frames = 0;             // frames whose first eye started with a box
+    uint64_t boxToEye0 = 0;          // locates between the box's take and the first eye's scene start
+    uint64_t eye0ToEye1 = 0;         // between the two eyes' scene starts
+    uint64_t afterEye1 = 0;          // from the second eye's start to the next frame's take
+    uint64_t newerAtEye0 = 0;        // frames with a newer locate at the first eye's start than the box's
+    uint64_t retaken = 0;            // of those, the box taken again there (ac_w3_box_at_eye)
+    double boxAgeMs = 0;             // the box's locate to the first eye's scene start (as drawn), summed
+    double latestAgeMs = 0;          // the latest locate then to that start (what a box taken there would be), summed
+    double takeToEye0Ms = 0;         // the take to the first eye's start, summed
+    uint64_t timed = 0;              // frames with both times known
+};
+
+inline std::string w3_latency_text(const W3Latency& l) {
+    if (!l.frames)
+        return "the box's latency: no frame timed yet";
+    const double f = static_cast<double>(l.frames), t = l.timed ? static_cast<double>(l.timed) : 1.0;
+    return printf_string(
+        "the box's latency (%llu frames): stereo locates a frame %.2f between the box's take and the first eye's scene "
+        "start, %.2f between the eyes, %.2f after the second eye's start; the box's locate %.2f ms old at the first eye's "
+        "scene start (the take %.2f ms before it), the latest locate there %.2f ms old (newer than the box's in %llu "
+        "frames; taken again there in %llu, ac_w3_box_at_eye)",
+        static_cast<unsigned long long>(l.frames), static_cast<double>(l.boxToEye0) / f,
+        static_cast<double>(l.eye0ToEye1) / f, static_cast<double>(l.afterEye1) / f, l.boxAgeMs / t, l.takeToEye0Ms / t,
+        l.latestAgeMs / t, static_cast<unsigned long long>(l.newerAtEye0), static_cast<unsigned long long>(l.retaken));
 }
 
 // ---- The room ----
@@ -190,7 +227,19 @@ inline constexpr double kW3Seam = 4.0, kW3RimOffset = 3.0;
 // the wrong place) doesn't, and smooth areas (sky, road, panels) keep their tolerance near 0. The mean, the rim, the
 // seam and the scene compare are unchanged. Measured on the W4 run's failing frame 2325 (fence mesh, carbon weave): the
 // raw 95th percentile 20.4 / 24.0 (saved pair re-scored), this one 2.7 / 3.4.
+// 0.8.1, the focus compare's mean told detail from look the same way (the mean of those differences, the raw mean
+// logged beside it): the W5 run's one failing frame (4875, NVIDIA's frames, view 0: trees, a gravel trap and a glove's
+// fabric) had a raw mean 4.02 over 4.0 with its 95th percentile beyond detail 5.07, the rim 2.55 (offset -0.06), the
+// replay check 0.00 and the room's scene colour 1.13: the same look at twice the density. The saved pair re-scored: raw
+// mean 4.55, beyond detail 0.96; 81% of the raw sum from cells over the median local contrast; smooth cells (contrast
+// under 10) 0.54; signed offset -0.30. A wrong look still fails: an exposure jump or a misplaced block on a smooth part
+// isn't detail, and on a textured part the rim offset and the 95th percentile beyond detail still catch it. What the
+// allowance can hide (a smooth gradient counts as local contrast too, so a uniform exposure step there shrinks beyond
+// detail) the interior's signed offset keeps: the box's cells' mean signed difference, the largest channel's, at most
+// the mean's own limit (kW3InteriorOffset): finer detail moves coverage both ways (frame 4875: -0.44 / -0.30 / -0.15;
+// the W4 run's fence frame 2325: -2.81 at worst), a look fault (exposure, tone, a colour cast) one way.
 inline constexpr double kW3DetailShare = 0.2;
+inline constexpr double kW3InteriorOffset = 4.0;
 // The room's scene colour against the eye's, before any post (both tone mapped simply, x / (1 + x), sRGB-encoded): the
 // same camera at another density, so tighter.
 inline constexpr double kW3SceneMean = 3.0, kW3SceneP95 = 12.0;
@@ -206,6 +255,8 @@ struct W3Measure {
     // 0.8.0: the 95th percentile of each interior cell's difference less kW3DetailShare x the eye's local contrast (the
     // focus compare's p95 rule), and the median of that contrast (8-bit steps).
     double p95Detail = 0, contrastP50 = 0;
+    double meanDetail = 0;  // 0.8.1: the mean of those differences (the focus compare's mean rule)
+    double offset = 0;      // 0.8.1: the interior cells' mean signed difference (B - A), the largest channel's
 };
 
 // The eye picture's local contrast at cell (x, y): the range of A over its valid 3 x 3 cells, largest channel, 8-bit steps.
@@ -247,7 +298,7 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
     d.reserve(static_cast<size_t>(gw) * gh);
     detail.reserve(static_cast<size_t>(gw) * gh);
     contrast.reserve(static_cast<size_t>(gw) * gh);
-    double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0;
+    double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0, signedSum[3] = {0, 0, 0};
     for (int y = 0; y < static_cast<int>(gh); ++y)
         for (int x = 0; x < static_cast<int>(gw); ++x) {
             const W3Cell& c = *at(x, y);
@@ -273,6 +324,8 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                 d.push_back(diff);
                 contrast.push_back(local);
                 detail.push_back(std::max(0.0, diff - kW3DetailShare * local));
+                for (int k = 0; k < 3; ++k)
+                    signedSum[k] += 255.0 * (c.b[k] - c.a[k]);
             }
         }
     m.cells = d.size();
@@ -284,6 +337,15 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
         std::sort(d.begin(), d.end());
         m.p95 = d[std::min(d.size() - 1, d.size() * 95 / 100)];
         m.worst = d.back();
+        double sd = 0;
+        for (double v : detail)
+            sd += v;
+        m.meanDetail = sd / static_cast<double>(detail.size());
+        for (int k = 0; k < 3; ++k) {
+            const double o = signedSum[k] / static_cast<double>(d.size());
+            if (std::fabs(o) > std::fabs(m.offset))
+                m.offset = o;
+        }
         std::sort(detail.begin(), detail.end());
         m.p95Detail = detail[std::min(detail.size() - 1, detail.size() * 95 / 100)];
         std::sort(contrast.begin(), contrast.end());
@@ -307,8 +369,13 @@ inline bool w3_measure_pass(bool focus, const W3Measure& m, std::string* why = n
     if (m.cells < kW3MinCells)
         fail(printf_string("%zu cells compared (under %zu)", m.cells, kW3MinCells));
     const double meanMax = focus ? kW3FocusMean : kW3SceneMean, p95Max = focus ? kW3FocusP95 : kW3SceneP95;
-    if (!(m.mean <= meanMax))
-        fail(printf_string("mean %.2f over %.1f", m.mean, meanMax));
+    // The focus picture's mean: detail-aware too (0.8.1); the scene compare's: raw, as before.
+    if (focus ? !(m.meanDetail <= meanMax) : !(m.mean <= meanMax))
+        fail(focus ? printf_string("mean beyond detail %.2f over %.1f (raw %.2f)", m.meanDetail, meanMax, m.mean)
+                   : printf_string("mean %.2f over %.1f", m.mean, meanMax));
+    if (focus && !(std::fabs(m.offset) <= kW3InteriorOffset))
+        fail(printf_string("the interior %+.2f off the eye (mean signed, largest channel; over %.1f)", m.offset,
+                           kW3InteriorOffset));
     // The focus picture's p95: detail-aware (kW3DetailShare); the scene compare's: raw, as before.
     if (focus ? !(m.p95Detail <= p95Max) : !(m.p95 <= p95Max))
         fail(focus ? printf_string("95th percentile beyond detail %.2f over %.1f (raw %.2f; less %.1f x the eye's local "
@@ -336,8 +403,9 @@ inline std::string w3_measure_text(bool focus, const W3Measure& m) {
     std::string s = printf_string("%zu cells of %ux%u eye pixels: mean %.2f, 95th percentile %.2f, worst %.1f 8-bit steps",
                                   m.cells, kW3Cell, kW3Cell, m.mean, m.p95, m.worst);
     if (focus)
-        s += printf_string("; beyond detail (less %.1f x the eye's local contrast, median %.1f): 95th percentile %.2f",
-                           kW3DetailShare, m.contrastP50, m.p95Detail);
+        s += printf_string("; beyond detail (less %.1f x the eye's local contrast, median %.1f): mean %.2f, 95th percentile "
+                           "%.2f; the interior's offset %+.2f",
+                           kW3DetailShare, m.contrastP50, m.meanDetail, m.p95Detail, m.offset);
     if (focus)
         s += m.seamMeasured ? printf_string("; the box's edge (%zu pairs): the rim against the periphery there %.2f, rim offset "
                                             "%+.2f; the step to the periphery outside %.2f, the eye's own there %.2f (excess "
@@ -349,10 +417,11 @@ inline std::string w3_measure_text(bool focus, const W3Measure& m) {
 
 struct W3Compares {
     uint64_t pass = 0, fail = 0;
-    double worstMean = 0, worstP95 = 0, worstSeam = 0, worstOffset = 0, worstP95Detail = 0;
+    double worstMean = 0, worstP95 = 0, worstSeam = 0, worstOffset = 0, worstP95Detail = 0, worstMeanDetail = 0;
     void add(const W3Measure& m, bool ok) {
         (ok ? pass : fail) += 1;
         worstMean = std::max(worstMean, m.mean);
+        worstMeanDetail = std::max(worstMeanDetail, m.meanDetail);
         worstP95 = std::max(worstP95, m.p95);
         worstP95Detail = std::max(worstP95Detail, m.p95Detail);
         if (m.seamMeasured) {
@@ -368,7 +437,8 @@ struct W3Compares {
                                       static_cast<unsigned long long>(pass), static_cast<unsigned long long>(pass + fail),
                                       worstMean, worstP95);
         if (focus)
-            s += printf_string(" (beyond detail %.2f), seam %.2f, rim offset %+.2f", worstP95Detail, worstSeam, worstOffset);
+            s += printf_string(" (beyond detail: mean %.2f, 95th percentile %.2f), seam %.2f, rim offset %+.2f",
+                               worstMeanDetail, worstP95Detail, worstSeam, worstOffset);
         return s + " 8-bit steps)";
     }
 };

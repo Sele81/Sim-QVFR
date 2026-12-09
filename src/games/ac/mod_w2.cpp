@@ -334,6 +334,9 @@ void W0::w2_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool s
         }
     w2GazeSample_ = sample;
     ++w3GazeSeq_;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    w3LocateQpc_ = now.QuadPart;  // (0.8.1: the box's latency)
 }
 
 void W0::w3_set_box(double fx, double fy) {
@@ -414,8 +417,12 @@ void W0::w2_session_start() {
         w4_session_start();  // (says nothing with ac_w4 off; with it on, that W2 is off)
     w3c_ = W3Counts();
     w3FocusC_ = w3SceneC_ = W3Compares();
-    w3HavePrev_ = false;
+    w3HavePrev_ = w3HavePrevFrame_ = false;
     w3GazeSeqAtFrame_ = UINT64_MAX;
+    w3Latency_ = W3Latency();
+    w3SeqAtTake_ = 0;
+    w3SeqAtEye0_ = w3SeqAtEye1_ = w3EyeFrame_ = UINT64_MAX;
+    w3TakeQpc_ = w3BoxLocateQpc_ = 0;
     w3Size_ = W3Focus();
     w3LastW_ = w3LastH_ = 0;
     w3ClampSaid_.clear();
@@ -468,7 +475,7 @@ void W0::w2_session_start() {
             "fixation reader) and used for both eyes and the frame's record; ac_w3_follow %d (live), ac_w2_residual %u%% "
             "(live); the focus view's size live from the headset menu (now %.3f x %.3f of the native eye) inside the room "
             "%ux%u (up to %ux%u); W3's compares every %u scene frames (%ux%u-pixel cells at the eye's density, 8-bit "
-            "steps; focus picture mean <= %.1f, 95th percentile <= %.1f, seam <= %.1f, rim offset <= %.1f; scene "
+            "steps; focus picture mean <= %.1f and 95th percentile <= %.1f beyond detail, seam <= %.1f, rim offset <= %.1f; scene "
             "colour mean <= %.1f, 95th percentile <= %.1f), W2's numbers kept for reference",
             sessions_, follow ? 1 : 0, residual, focus, focusH, room_.width, room_.height, w3Room_.maxFocusW,
             w3Room_.maxFocusH, w2Settings_.compareEvery, kW3Cell, kW3Cell, kW3FocusMean, kW3FocusP95, kW3Seam,
@@ -543,6 +550,8 @@ void W0::w2_session_end() {
         bool pass = false;
         log((w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass)) + " [at the session's end]");
     }
+    if (w3Settings_.on && w2c_.frames)
+        log("W3: " + w3_latency_text(w3Latency_) + " [at the session's end]");
     w4_session_end();
     w2_release();
 }
@@ -563,7 +572,19 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
     ++w2Since_.frames;
     if (w3Settings_.on)
         w3_read(context, false);
+    w2_take_box(false);
+    w2_projection_check();
+    const double ms = w2_ms_since(t0);
+    w2c_.cpuMs += ms;
+    w2Since_.cpuMs += ms;
+}
+
+// The frame's box (W3: the core's latest locate) and each tracker eye's geometry from it: at the frame's start, and with
+// ac_w3_box_at_eye again at the first eye's scene start when a newer locate came (`again`: the frame's counters as at
+// the first take; nothing drawn with the first take yet).
+void W0::w2_take_box(bool again) {
     float tan[2][4] = {}, centre[2][2] = {};
+    int64_t locateQpc = 0;
     bool known, follow = w2Settings_.follow, sample = false, centred = false;
     double fx, fy, focus = 0, focusH = 0;
     uint64_t seq = 0;
@@ -585,6 +606,7 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         focus = w3Focus_;
         focusH = w3FocusH_;
         seq = w3GazeSeq_;
+        locateQpc = w3LocateQpc_;
     }
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
     uint32_t fw = room_.focusW, fh = room_.focusH;
@@ -627,13 +649,15 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         }
         w3Size_ = s;
         // The gaze: a new xrLocateViews since the frame before, or the box of the frame before's.
-        if (seq == w3GazeSeqAtFrame_)
-            ++w3c_.staleGaze;
-        w3GazeSeqAtFrame_ = seq;
-        if (centred) {
-            ++w3c_.followFrames;
-            w3c_.gazeFrames += sample ? 1 : 0;
+        if (!again) {
+            if (seq == w3GazeSeqAtFrame_)
+                ++w3c_.staleGaze;
+            if (centred) {
+                ++w3c_.followFrames;
+                w3c_.gazeFrames += sample ? 1 : 0;
+            }
         }
+        w3GazeSeqAtFrame_ = seq;
     }
     const W2Rect fv = w2_focus_viewport(W, fw, fh);
     const uint32_t realW = sceneWide_.widened ? sceneWide_.w : W + room_.width,
@@ -666,6 +690,13 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then)
         g.compare = w1CompareFrame_ || w4_wants_check();
         g.save = w1SaveFrame_;
+    }
+    if (again) {  // (the move measured from the frame before's box again, not from this frame's first take)
+        std::memcpy(w3PrevCentre_, w3PrevCentreFrame_, sizeof(w3PrevCentre_));
+        w3HavePrev_ = w3HavePrevFrame_;
+    } else {
+        std::memcpy(w3PrevCentreFrame_, w3PrevCentre_, sizeof(w3PrevCentre_));
+        w3HavePrevFrame_ = w3HavePrev_;
     }
     if (w3Settings_.on && w2Frame_[0].valid && w2Frame_[1].valid) {  // the largest move of a box between two frames
         float now[2][2];
@@ -700,10 +731,17 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
                           "drawn into the room, the eyes as stock",
                           sessions_, fw, fh, fv.x, fv.y, realW, realH));
     }
-    w2_projection_check();
-    const double ms = w2_ms_since(t0);
-    w2c_.cpuMs += ms;
-    w2Since_.cpuMs += ms;
+    if (w3Settings_.on) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        w3TakeQpc_ = now.QuadPart;
+        w3BoxLocateQpc_ = locateQpc;
+        if (!again && w3SeqAtEye1_ != UINT64_MAX && seq >= w3SeqAtEye1_)
+            w3Latency_.afterEye1 += seq - w3SeqAtEye1_;
+        if (!again)
+            w3SeqAtEye1_ = UINT64_MAX;
+        w3SeqAtTake_ = seq;
+    }
 }
 
 // The game's projection (cbCamera's +64.., read at eye 0's first scene draw) against the edges W2 records for that eye:
@@ -741,10 +779,57 @@ bool W0::w2_buffers() {
     return w2RemapCb_ && w2RemapDrawCb_ && w2PixelCb_;
 }
 
+// 0.8.1: the box's latency at each eye's scene start (w3_latency_text), and with ac_w3_box_at_eye the box taken again at
+// the first eye's start when a newer locate came since the frame's take (nothing drawn with it yet; both eyes then draw
+// with that one box and the record is the box drawn).
+void W0::w3_eye_latency(int e) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t seq;
+    int64_t latest;
+    {
+        std::lock_guard<std::mutex> guard(w2Mutex_);
+        seq = w3GazeSeq_;
+        latest = w3LocateQpc_;
+    }
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const auto ms = [&](int64_t from, int64_t to) {
+        return static_cast<double>(to - from) * 1000.0 / static_cast<double>(freq.QuadPart);
+    };
+    if (e == 0) {
+        if (w3EyeFrame_ == current_)
+            return;  // (once a frame)
+        w3EyeFrame_ = current_;
+        ++w3Latency_.frames;
+        w3Latency_.boxToEye0 += seq >= w3SeqAtTake_ ? seq - w3SeqAtTake_ : 0;
+        const bool newer = seq != w3SeqAtTake_;
+        if (newer)
+            ++w3Latency_.newerAtEye0;
+        if (w3BoxLocateQpc_ && latest && w3TakeQpc_) {
+            ++w3Latency_.timed;
+            w3Latency_.boxAgeMs += ms(w3BoxLocateQpc_, now.QuadPart);
+            w3Latency_.latestAgeMs += ms(latest, now.QuadPart);
+            w3Latency_.takeToEye0Ms += ms(w3TakeQpc_, now.QuadPart);
+        }
+        if (newer && w3Settings_.boxAtEye) {
+            w2_take_box(true);
+            ++w3Latency_.retaken;
+        }
+        w3SeqAtEye0_ = seq;
+    } else if (w3SeqAtEye0_ != UINT64_MAX && w3SeqAtEye1_ == UINT64_MAX) {
+        w3Latency_.eye0ToEye1 += seq >= w3SeqAtEye0_ ? seq - w3SeqAtEye0_ : 0;
+        w3SeqAtEye1_ = seq;
+        w3SeqAtEye0_ = UINT64_MAX;
+    }
+}
+
 void W0::w2_eye_start(ID3D11DeviceContext* context) {
     if (!w2Settings_.on)
         return;
     const int e = tracker_.eye();
+    if (w3Settings_.on && (e == 0 || e == 1))
+        w3_eye_latency(e);
     if (e < 0 || e > 1 || !w2Frame_[e].valid || !w2_buffers())
         return;
     const W2Eye& g = w2Frame_[e];
@@ -1631,6 +1716,9 @@ void W0::w2_summary(uint64_t frames) {
                           static_cast<unsigned long long>(w3c_.clamps), static_cast<unsigned long long>(w3c_.recordChecks),
                           static_cast<unsigned long long>(w3c_.recordMismatch),
                           w3FocusC_.text("W3 focus picture", true).c_str(), w3SceneC_.text("W3 scene colour", false).c_str()));
+    if (w3Settings_.on)
+        log(printf_string("summary frame %llu: W3: %s", static_cast<unsigned long long>(current_),
+                          w3_latency_text(w3Latency_).c_str()));
     w2Since_ = W2Counts();
     w2CensusSince_ = W2Census();
 }
