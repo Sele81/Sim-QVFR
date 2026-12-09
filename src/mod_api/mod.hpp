@@ -345,6 +345,11 @@ public:
     // Convergence's aim (appended to ABI 1 on 2026-12-03): the left eye's tangents to read the scene depth along for
     // qvfr_fixation_m, with no convergence (`valid` false: none, read at the focus box's centre). Before qvfr_set_gaze.
     virtual void qvfr_set_fixation_aim(const float (&)[2], bool) {}
+
+    // The periphery's size at the next start (appended to ABI 1 on 2026-12-08): with live resolution, 1 when the game
+    // makes its eye targets once (the periphery and the eye scale apply at its next start, the focus sizes live); the
+    // headset menu says so. kDefault: 0.
+    virtual int32_t qvfr_periphery_next_start() { return kDefault; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -541,6 +546,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         static const float none[2] = {0, 0};
         as_mod(s).qvfr_set_fixation_aim(*reinterpret_cast<const float(*)[2]>(tan ? tan : none), tan && valid != 0);
     };
+    t.qvfr_periphery_next_start = [](void* s) { return as_mod(s).qvfr_periphery_next_start(); };
     return t;
 }
 

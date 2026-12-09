@@ -650,6 +650,27 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
         }
         {
+            // A game whose focus sizes are live but whose periphery waits for its next start (Assetto Corsa:
+            // GameAdapter::qvfr_periphery_next_start): the Resolution section says so; without the flag (every other
+            // game, an older mod) no such note, as before; without live resolution the old note, not this one.
+            SettingsMenu g = c;
+            const auto noted = [](const SettingsMenu& m, const wchar_t* text) {
+                bool found = false;
+                for (const std::wstring& n : menu_notes(m))
+                    found |= n.find(text) != std::wstring::npos;
+                return found;
+            };
+            const wchar_t* kNote = L"Periphery resolution applies at the next launch in this game; focus density and "
+                                   L"size apply now";
+            check(!noted(g, kNote) && !noted(g, L"next launch"), "live resolution: no next-launch note (as before)");
+            g.launch.peripheryNextStart = true;
+            check(noted(g, kNote) && !noted(g, L"Resolution changes apply at the next launch"),
+                  "the periphery at the next start: its note on the Resolution section");
+            g.launch.liveResolution = false;
+            check(!noted(g, kNote) && noted(g, L"Resolution changes apply at the next launch in this game"),
+                  "no live resolution: the old note, not the periphery's");
+        }
+        {
             // X-Plane 12, its pages from its GameFeatures as the layer sets them (xr_layer.cpp): no FOV crop or helmet,
             // so no View page.
             SettingsMenu g = c;

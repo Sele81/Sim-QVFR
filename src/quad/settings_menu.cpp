@@ -1292,6 +1292,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     }
     else if (!menu.launch.liveResolution)
         notes.push_back(lang::tr(L"Resolution changes apply at the next launch in this game"));
+    else if (menu.launch.peripheryNextStart)
+        notes.push_back(lang::tr(L"Periphery resolution applies at the next launch in this game; focus density and size "
+                                 L"apply now"));
     const MenuFit f = menu_fit(menu);
     const MenuLaunch& l = menu.launch;
     const bool known = l.nativeWidth > 0 && l.nativeHeight > 0;

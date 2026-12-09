@@ -97,6 +97,8 @@ MenuLaunch menu_launch_sizes() {
     m.liveResolution = features.liveResolution;
     if (experiment.replayCompose)
         m.liveResolution = false;  // periphery and density: the next launch
+    // A game whose periphery waits for its next start while its focus sizes are live (its adapter or mod says so).
+    m.peripheryNextStart = m.liveResolution && game && game->qvfr_periphery_next_start();
     if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
         m.liveResolution = true;
         m.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path

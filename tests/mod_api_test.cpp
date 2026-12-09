@@ -2694,6 +2694,51 @@ void fixation_aim_through_the_tables() {
     check(ga && game.calls == 1 && game.valid && game.tan[0] == 0.125f && game.tan[1] == -0.25f,
           "fixation aim: a first-party adapter built as a mod gets the aim");
 }
+// The periphery at the next start (SqvfrMod::qvfr_periphery_next_start, appended 2026-12-08): a mod's answer reaches the
+// core and a first-party adapter behind AdapterMod; a table from before the entry, a mod that doesn't answer and every
+// built-in game answer no (the menu as before).
+class NextStartMod final : public sqvfr::Mod {
+public:
+    int32_t answer = kDefault;
+    int calls = 0;
+    int32_t qvfr_periphery_next_start() override {
+        ++calls;
+        return answer;
+    }
+};
+class NextStartAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    NextStartAdapter() : IdentityAdapter(&test_game()) {}
+    bool qvfr_periphery_next_start() const override { return true; }
+};
+void periphery_next_start_through_the_tables() {
+    std::string why;
+    NextStartMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "periphery next start: the table is taken");
+    if (!a)
+        return;
+    check(!a->qvfr_periphery_next_start() && mod.calls == 1, "periphery next start: a mod that doesn't answer: no");
+    mod.answer = 1;
+    check(a->qvfr_periphery_next_start(), "periphery next start: the mod's 1 reaches the core");
+    mod.answer = 0;
+    check(!a->qvfr_periphery_next_start(), "periphery next start: its 0 too");
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_periphery_next_start));
+    mod.answer = 1;
+    const int before = mod.calls;
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->qvfr_periphery_next_start() && mod.calls == before,
+          "periphery next start: an entry beyond the table is never called (no)");
+    NextStartAdapter game;
+    simqvfr::mod_api::AdapterMod gameMod(game);
+    const SqvfrMod gt = sqvfr::mod_table(gameMod, "testgame");
+    auto ga = PluginAdapter::create(&test_game(), &gt, why);
+    check(ga && ga->qvfr_periphery_next_start(), "periphery next start: a first-party adapter built as a mod");
+    simqvfr::games::IdentityAdapter plain(&test_game());
+    check(!plain.qvfr_periphery_next_start(), "periphery next start: a built-in game's default is no");
+}
 void framegen_through_the_tables() {
     using simqvfr::layer::FramegenBlock;
     std::string why;
@@ -3013,6 +3058,7 @@ int SIM_QVFR_TEST_MAIN() {
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
     fixation_aim_through_the_tables();
+    periphery_next_start_through_the_tables();
     multi_view_remap_maths();
     framegen_through_the_tables();
     if (failures) {

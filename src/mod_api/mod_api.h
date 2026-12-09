@@ -1109,6 +1109,16 @@ typedef struct SqvfrMod {
      * Read here, not at qvfr_set_gaze's converged centre: that centre moves with the distance found, so at a depth edge
      * the read chased its own result (0.67 <-> 2.2 m every 120-230 ms, the boxes swinging 2 degrees). */
     void (*qvfr_set_fixation_aim)(void* self, const float tan[2], int32_t valid);
+
+    /* ---- Appended to ABI 1 (2026-12-08): the periphery's size at the next start ----
+     *
+     * An older core's reading of this table stops before it: its headset menu shows no such note, nothing else
+     * changes. */
+
+    /* (query) With qvfr_live_resolution 1: the periphery's size (its resolution and the eye scale) applies only when the
+     * game next starts (a game that makes its eye targets once, at its start), while the focus sizes stay live: the
+     * headset menu says so on its resolution rows. Default 0: the periphery as live as qvfr_live_resolution says. */
+    int32_t (*qvfr_periphery_next_start)(void* self);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs
