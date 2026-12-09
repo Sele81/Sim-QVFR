@@ -164,7 +164,7 @@ std::vector<Card> tab_cards(Tab tab);
 bool external_start_card(Card& out);
 // Its buttons (kImplicitAction's option).
 enum ImplicitAction { kImplicitEnable, kImplicitDisable, kImplicitMoveHere, kImplicitMachineOn, kImplicitMachineOff,
-                      kImplicitGuide, kImplicitOpenComposite };
+                      kImplicitGuide, kImplicitOpenComposite, kImplicitMachineMoveHere };
 Card own_fg_card();  // Sim-QVFR's frame generation (LMU, ACE), on the Picture tab (pane_games.cpp)
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any

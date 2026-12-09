@@ -11,13 +11,18 @@
 // off stays.
 // An elevated game (Content Manager run as administrator, which acs.exe inherits) doesn't see it: the OpenXR loader skips
 // HKCU above medium integrity ("Do not allow high integrity processes to act on data that can be controlled by medium
-// integrity processes", manifest_file.cpp). For that case alone the player may register the same manifest in HKLM
-// (implicit_machine_target), through an elevated copy of the launcher, with its own ledger (HKLM.txt) and backup; never
-// done without the player asking (the Game tab's card).
+// integrity processes", manifest_file.cpp). For that case the same manifest is registered in HKLM as well
+// (implicit_machine_target), with its own ledger (HKLM.txt) and backup, never without the player's Enable:
+// - a launcher running as administrator (UAC off and an administrator, or started elevated) registers both hives in
+//   Enable's one click (it already has the rights; its games run elevated too) and Disable takes out both;
+// - a normal launcher offers it (a confirmation, then one UAC prompt for an elevated copy) only where something says the
+//   game may run elevated (elevation_hints: Content Manager / acs.exe flagged or running as administrator, or UAC off),
+//   or a machine-wide registration is already there; otherwise the card doesn't show it (machine_section).
+// Disable takes out both, each by its own ledger (the machine-wide one through the elevated copy when not elevated).
 // The manifest has disable_environment (DISABLE_XR_APILAYER_SIM_qvfr), which the loader requires of an implicit layer
 // (without it the layer is dropped) and which a player can set to switch it off for any program.
 // Command line: sim-qvfr-launcher --register-implicit | --unregister-implicit | --implicit-status, and as administrator
-// --register-implicit-machine | --unregister-implicit-machine (main.cpp).
+// --register-implicit-machine | --unregister-implicit-machine | --move-implicit-machine (main.cpp).
 #pragma once
 
 #include <string>
@@ -98,23 +103,47 @@ ImplicitState implicit_state(const ImplicitStatus& user);
 const ImplicitStatus::Other* implicit_other_folder(const ImplicitStatus& user);
 
 // What says the game may run elevated (so it wouldn't see the HKCU registration): Windows' "Run as administrator"
-// compatibility flag on Content Manager or acs.exe (AppCompatFlags\Layers in HKCU or HKLM, RUNASADMIN), or a Content
-// Manager / acs.exe running elevated now. Read only. One line each.
+// compatibility flag on Content Manager or acs.exe (AppCompatFlags\Layers in HKCU or HKLM, RUNASADMIN), a Content
+// Manager / acs.exe running elevated now, or User Account Control off (EnableLUA=0: an administrator's programs all
+// run elevated). Read only. One line each.
 struct ElevationHints {
     bool runAsAdminFlag = false;  // a compatibility flag
     bool runningElevated = false; // a process now
+    bool uacOff = false;          // HKLM ...\Policies\System EnableLUA = 0
     std::vector<std::wstring> lines;
-    bool any() const { return runAsAdminFlag || runningElevated; }
+    bool any() const { return runAsAdminFlag || runningElevated || uacOff; }
 };
 inline constexpr wchar_t kAppCompatLayersKey[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+inline constexpr wchar_t kUacPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
 // The compatibility value's data asks for administrator rights ("~ RUNASADMIN WIN8RTM": a word of it).
 bool compat_runs_as_admin(const std::wstring& data);
 // The exe a compatibility value names is one that starts Assetto Corsa: acs.exe, or Content Manager (its file name has
 // "content manager" in it, any case; players rename it).
 bool ac_starter_exe(const std::wstring& path);
-// From the compatibility keys under `user` and `machine` (either may be null; tests: scratch keys) and, with
-// `processes`, the running processes.
-ElevationHints elevation_hints(HKEY user, HKEY machine, const std::wstring& subkey = kAppCompatLayersKey, bool processes = true);
+// From the compatibility keys under `user` and `machine` (either may be null; tests: scratch keys), UAC's policy under
+// `machine` (`policySubkey`), and, with `processes`, the running processes.
+ElevationHints elevation_hints(HKEY user, HKEY machine, const std::wstring& subkey = kAppCompatLayersKey, bool processes = true,
+                               const std::wstring& policySubkey = kUacPolicyKey);
+
+// The card's machine-wide part. Hidden: nothing says the game runs elevated and nothing is registered there (no
+// clutter). Elevated: the launcher runs as administrator, so Enable / Disable do both hives in one click, no sheet, no
+// UAC hop. OptIn: a normal launcher, but the hints say the game may run elevated (or a machine-wide registration of
+// Sim-QVFR is there): its own row, Enable… with a confirmation and one UAC prompt.
+enum class MachineSection { Hidden, Elevated, OptIn };
+MachineSection machine_section(bool launcherElevated, const ElevationHints& hints, const ImplicitStatus& machine);
+// The other Sim-QVFR folder's machine-wide registration that is on and whose manifest exists (as implicit_other_folder,
+// in HKLM): Use This Folder Instead moves it, by that folder's own ledger.
+const ImplicitStatus::Other* implicit_other_machine_folder(const ImplicitStatus& machine);
+
+// Enable from the card: this user's registration and, with `elevated`, the machine-wide one in the same step. The
+// machine-wide one is left out (a note, `machineSkipped`) while another Sim-QVFR folder's is on there: the card then
+// offers Use This Folder Instead for it, as for this user's. False with `error` when this user's failed.
+bool enable_implicit(const ImplicitTarget& user, const ImplicitTarget& machine, bool elevated, std::vector<std::wstring>& notes,
+                     std::wstring& error, bool* machineSkipped = nullptr);
+// Disable from the card: this user's registration, and the machine-wide one when its ledger lists it: taken out here
+// with `elevated`; otherwise `machineNeedsAdmin` is set for the caller's elevated copy (--unregister-implicit-machine).
+bool disable_implicit(const ImplicitTarget& user, const ImplicitTarget& machine, bool elevated, std::vector<std::wstring>& notes,
+                      bool& machineNeedsAdmin);
 
 // Why the launcher won't start `game` (empty: it may): a game another program starts (GameInfo::externalStart).
 std::wstring external_start_refusal(const games::GameInfo& game);

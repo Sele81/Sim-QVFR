@@ -15,6 +15,7 @@
 #include "../game_tabs.h"
 #include "../implicit_layer.h"
 #include "../openvr_dll.h"
+#include "../preflight.h"
 #include "../../games/ac/csp_setup.h"
 #include "../../games/game.h"
 #include "window_state.h"
@@ -523,6 +524,10 @@ struct ExternalState {
     ImplicitState state = ImplicitState::NotEnabled;
     std::wstring otherFolder;
     ElevationHints elevation;
+    bool launcherElevated = false;  // this launcher runs as administrator: both hives in one click
+    MachineSection section = MachineSection::Hidden;
+    std::wstring otherMachineFolder;  // another Sim-QVFR folder's machine-wide registration (on, its file there)
+    bool otherMachineListed = false;  // ... which its own ledger lists (Use This Folder Instead may move it)
     bool gameFound = false;
     acmod::CspSetup csp;
     OpenVrDll openvr = OpenVrDll::Missing;
@@ -543,6 +548,12 @@ const ExternalState& external_state() {
     if (const ImplicitStatus::Other* o = implicit_other_folder(e.user))
         e.otherFolder = install_of_manifest(o->manifest);
     e.elevation = elevation_hints(HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE);
+    e.launcherElevated = launcher_elevated();
+    e.section = machine_section(e.launcherElevated, e.elevation, e.machine);
+    if (const ImplicitStatus::Other* o = implicit_other_machine_folder(e.machine)) {
+        e.otherMachineFolder = install_of_manifest(o->manifest);
+        e.otherMachineListed = o->listed;
+    }
     const std::wstring exe = launcher_game_exe();
     e.gameFound = !exe.empty();
     if (e.gameFound) {
@@ -573,8 +584,12 @@ bool external_start_card(Card& out) {
         switch (e.state) {
         case ImplicitState::Enabled:
             b.status(tr(L"Sim-QVFR for Assetto Corsa"),
-                     tr(L"Registered for your Windows user: Assetto Corsa started from Content Manager runs with "
-                        L"Sim-QVFR. Every other program is left alone."),
+                     e.machine.registered && e.machine.on
+                         ? tr(L"Registered for your Windows user and machine-wide (for programs run as administrator): "
+                              L"Assetto Corsa started from Content Manager runs with Sim-QVFR, elevated or not. Every "
+                              L"other program is left alone.")
+                         : tr(L"Registered for your Windows user: Assetto Corsa started from Content Manager runs with "
+                              L"Sim-QVFR. Every other program is left alone."),
                      0, tr(L"Enabled"));
             b.actions({{kImplicitAction, tr(L"Disable"), Btn::Secondary, nullptr, kImplicitDisable}});
             break;
@@ -610,8 +625,13 @@ bool external_start_card(Card& out) {
             break;
         case ImplicitState::NotEnabled:
             b.status(tr(L"Sim-QVFR for Assetto Corsa"),
-                     tr(L"Not enabled. Enable it once: Assetto Corsa then runs with Sim-QVFR whenever Content Manager "
-                        L"starts it."),
+                     e.launcherElevated
+                         ? tr(L"Not enabled. Enable it once: Assetto Corsa then runs with Sim-QVFR whenever Content "
+                              L"Manager starts it. This launcher runs as administrator, so it registers Sim-QVFR for your "
+                              L"Windows user and machine-wide in the same step: programs run as administrator (as Content "
+                              L"Manager is too, here) only see the machine-wide one.")
+                         : tr(L"Not enabled. Enable it once: Assetto Corsa then runs with Sim-QVFR whenever Content Manager "
+                              L"starts it."),
                      3, tr(L"Not enabled"));
             b.actions({{kImplicitAction, tr(L"Enable for Assetto Corsa"), Btn::Primary, nullptr, kImplicitEnable}});
             break;
@@ -652,32 +672,74 @@ bool external_start_card(Card& out) {
                          kImplicitAction, tr(L"Open the guide"), kImplicitOpenComposite);
         }
 
-        // An elevated Content Manager: its games don't see this user's registration.
-        const bool machineOn = e.machine.registered;
-        const auto admin_rows = [&e, machineOn](Body& m) {
-            if (machineOn)
-                m.action(tr(L"Programs run as administrator"),
-                         tr(L"Also enabled for them (Windows’ machine-wide list), for a Content Manager run as "
-                            L"administrator."),
-                         kImplicitAction, tr(L"Disable…"), kImplicitMachineOff);
-            else
-                m.action(tr(L"Programs run as administrator"),
-                         tr(L"A Content Manager run as administrator starts Assetto Corsa as administrator too, and then "
-                            L"Windows’ OpenXR ignores your own registration. Better: don’t run Content Manager as "
-                            L"administrator. Or enable it machine-wide (asks for administrator rights)."),
+        // Programs run as administrator (an elevated Content Manager, UAC off): they don't see this user's registration,
+        // only the machine-wide one (implicit_layer.h machine_section). Out of sight when nothing calls for it.
+        if (e.section != MachineSection::Hidden) {
+            const bool elevated = e.section == MachineSection::Elevated;
+            const bool machineOn = e.machine.registered && e.machine.on;
+            b.group(tr(L"Programs run as administrator"));
+            if (e.elevation.any()) {
+                std::wstring why;
+                for (const std::wstring& line : e.elevation.lines)
+                    why += (why.empty() ? L"" : L"; ") + line;
+                b.note(trf(L"Found: {why}. Programs run as administrator only load Sim-QVFR from the machine-wide "
+                           L"registration.",
+                           {{L"why", why}}));
+            }
+            if (e.machine.registered) {
+                // This folder's, on or switched off: Disable (here when elevated, else one UAC prompt).
+                if (!machineOn)
+                    b.status(tr(L"Machine-wide"),
+                             tr(L"Registered, but switched off in Windows’ list of OpenXR add-ons: switch it on there."), 1,
+                             tr(L"Switched off"));
+                else if (e.machine.listed)
+                    b.action(tr(L"Machine-wide"),
+                             elevated ? tr(L"Enabled: Assetto Corsa started by a Content Manager run as administrator loads "
+                                           L"Sim-QVFR too. Disable above takes out both.")
+                                      : tr(L"Enabled: Assetto Corsa started by a Content Manager run as administrator loads "
+                                           L"Sim-QVFR too. Disable above takes out both (Windows asks for administrator "
+                                           L"rights for this one)."),
+                             kImplicitAction, elevated ? tr(L"Disable") : tr(L"Disable…"), kImplicitMachineOff);
+                else
+                    b.status(tr(L"Machine-wide"),
+                             tr(L"Registered for this folder, but not by this launcher (its list doesn’t have it), so it "
+                                L"can’t switch it off: use the OpenXR layers card."),
+                             0, tr(L"Enabled"));
+            } else if (!e.otherMachineFolder.empty()) {
+                // Another Sim-QVFR folder's, as for this user's registration: moved by that folder's own ledger.
+                if (e.otherMachineListed)
+                    b.action(tr(L"Machine-wide"),
+                             trf(L"Enabled for another Sim-QVFR folder: {folder}. Programs run as administrator get that "
+                                 L"one’s settings and version.",
+                                 {{L"folder", e.otherMachineFolder}}),
+                             kImplicitAction, elevated ? tr(L"Use This Folder Instead") : tr(L"Use This Folder Instead…"),
+                             kImplicitMachineMoveHere);
+                else
+                    b.status(tr(L"Machine-wide"),
+                             trf(L"Enabled for another Sim-QVFR folder: {folder}. Its own launcher didn’t list it, so this "
+                                 L"one leaves it alone: disable it from that folder’s launcher first.",
+                                 {{L"folder", e.otherMachineFolder}}),
+                             1, tr(L"Other folder"));
+            } else if (elevated) {
+                // Enable above does both; this row for a user registration made earlier from a normal launcher.
+                if (e.state == ImplicitState::NotEnabled)
+                    b.note(tr(L"Enable above registers it machine-wide as well."));
+                else
+                    b.action(tr(L"Machine-wide"),
+                             tr(L"Not registered machine-wide: a Content Manager run as administrator starts Assetto "
+                                L"Corsa without Sim-QVFR. This launcher runs as administrator, so it can add it now."),
+                             kImplicitAction, tr(L"Enable"), kImplicitMachineOn);
+            } else {
+                b.action(tr(L"Machine-wide"),
+                         e.elevation.uacOff
+                             ? tr(L"User Account Control is off on this PC, so an administrator’s Content Manager and "
+                                  L"Assetto Corsa run as administrator, and Windows’ OpenXR ignores your own registration "
+                                  L"for them. Enable it machine-wide (asks for administrator rights).")
+                             : tr(L"A Content Manager run as administrator starts Assetto Corsa as administrator too, and "
+                                  L"then Windows’ OpenXR ignores your own registration. Better: don’t run Content Manager "
+                                  L"as administrator. Or enable it machine-wide (asks for administrator rights)."),
                          kImplicitAction, tr(L"Enable…"), kImplicitMachineOn);
-        };
-        if (e.elevation.any()) {
-            std::wstring why;
-            for (const std::wstring& line : e.elevation.lines)
-                why += (why.empty() ? L"" : L"; ") + line;
-            b.status(tr(L"Run as administrator"),
-                     trf(L"Found: {why}. Without the machine-wide registration Sim-QVFR doesn’t load there.",
-                         {{L"why", why}}),
-                     machineOn ? 0 : 1, machineOn ? tr(L"Covered") : tr(L"Check"));
-            admin_rows(b);
-        } else {
-            b.more(tr(L"for Content Manager run as administrator"), {tr(L"Programs run as administrator")}, admin_rows);
+            }
         }
         b.note(tr(L"Other OpenXR programs load it too, as Windows does with any registered add-on, and it does nothing "
                   L"in them: no files, no logs, no changes. To keep it out of one, set the variable "
@@ -699,7 +761,15 @@ void implicit_action(int action) {
     case kImplicitDisable: done(change_implicit(app.hwnd, ImplicitChange::Disable), tr(L"Not disabled")); return;
     case kImplicitMoveHere: done(change_implicit(app.hwnd, ImplicitChange::MoveHere), tr(L"Not moved")); return;
     case kImplicitMachineOff: done(change_implicit(app.hwnd, ImplicitChange::DisableMachine), tr(L"Not disabled")); return;
+    case kImplicitMachineMoveHere:
+        done(change_implicit(app.hwnd, ImplicitChange::MoveMachineHere), tr(L"Not moved"));
+        return;
     case kImplicitMachineOn: {
+        // Running as administrator: it has the rights, and its programs run elevated: no sheet, no UAC hop.
+        if (launcher_elevated()) {
+            done(change_implicit(app.hwnd, ImplicitChange::EnableMachine), tr(L"Not enabled"));
+            return;
+        }
         Sheet s;
         s.title = tr(L"Enable for programs run as administrator?");
         s.text = tr(L"Windows asks for administrator rights once, and Sim-QVFR is then registered machine-wide too, so "

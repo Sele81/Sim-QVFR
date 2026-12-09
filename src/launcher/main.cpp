@@ -23,7 +23,9 @@
 //                                            then takes out the layers registered for it (explicit_layers.h)
 //        sim-qvfr-launcher --register-implicit | --unregister-implicit | --implicit-status   the layer's implicit
 //                                            registration for this user, for a game another program starts (Assetto
-//                                            Corsa from Content Manager; implicit_layer.h), and its status
+//                                            Corsa from Content Manager; implicit_layer.h), and its status;
+//                                            as administrator --register-implicit-machine | --unregister-implicit-machine
+//                                            | --move-implicit-machine the same machine-wide (HKLM)
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -1002,6 +1004,18 @@ int implicit_command(const std::wstring& verb) {
     } else if (_wcsicmp(verb.c_str(), L"--unregister-implicit") == 0 ||
                _wcsicmp(verb.c_str(), L"--unregister-implicit-machine") == 0) {
         ok = unregister_implicit(target, notes);
+    } else if (_wcsicmp(verb.c_str(), L"--move-implicit-machine") == 0) {
+        // Another Sim-QVFR folder's machine-wide registration moved here, by that folder's own ledger (the card's Use
+        // This Folder Instead for programs run as administrator).
+        std::wstring error;
+        const ImplicitStatus::Other* other = nullptr;
+        const ImplicitStatus s = implicit_status(target);
+        other = implicit_other_machine_folder(s);
+        ok = other && move_implicit(target, other->manifest, notes, error);
+        if (!other)
+            error = L"no other folder's machine-wide registration was found";
+        if (!ok)
+            notes.push_back(L"ERROR: " + error);
     }
     for (const std::wstring& note : notes)
         say(note);
@@ -1090,41 +1104,77 @@ std::wstring apply_system_layers(HWND owner, const std::vector<SystemLayer>& wan
     return {};
 }
 
+namespace {
+
+// HKLM through an elevated copy of this launcher (one UAC prompt, only now that the player asked): it registers, takes
+// out or moves its own folder's manifest, from nothing this process hands it but the verb. Empty when done.
+std::wstring machine_by_elevated_copy(HWND owner, const wchar_t* verb) {
+    const std::wstring exe = module_path();
+    const std::wstring parameters = verb;
+    SHELLEXECUTEINFOW info{sizeof(info)};
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.hwnd = owner;
+    info.lpVerb = L"runas";
+    info.lpFile = exe.c_str();
+    info.lpParameters = parameters.c_str();
+    info.nShow = SW_HIDE;
+    if (exe.empty() || !ShellExecuteExW(&info) || !info.hProcess)
+        return GetLastError() == ERROR_CANCELLED ? lang::tr(L"administrator rights were declined; nothing was changed")
+                                                 : lang::tr(L"the elevated launcher did not start; nothing was changed");
+    const DWORD waited = WaitForSingleObject(info.hProcess, 60000);
+    DWORD code = 1;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hProcess);
+    if (waited != WAIT_OBJECT_0)
+        return lang::tr(L"the elevated launcher did not finish within a minute");
+    return code == 0 ? std::wstring()
+                     : lang::tr(L"the change for programs run as administrator failed (logs\\openxr-implicit\\HKLM.log "
+                                L"says why)");
+}
+
+}  // namespace
+
 std::wstring change_implicit(HWND owner, ImplicitChange what) {
-    std::vector<std::wstring> notes;
+    std::vector<std::wstring> notes, machineNotes;
     std::wstring error;
-    if (what == ImplicitChange::EnableMachine || what == ImplicitChange::DisableMachine) {
-        // HKLM through an elevated copy of this launcher (one UAC prompt, only now that the player asked): it registers
-        // its own folder's manifest, from nothing this process hands it but the verb.
-        const std::wstring exe = module_path();
-        const std::wstring parameters =
-            what == ImplicitChange::EnableMachine ? L"--register-implicit-machine" : L"--unregister-implicit-machine";
-        SHELLEXECUTEINFOW info{sizeof(info)};
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.hwnd = owner;
-        info.lpVerb = L"runas";
-        info.lpFile = exe.c_str();
-        info.lpParameters = parameters.c_str();
-        info.nShow = SW_HIDE;
-        if (exe.empty() || !ShellExecuteExW(&info) || !info.hProcess)
-            return GetLastError() == ERROR_CANCELLED ? lang::tr(L"administrator rights were declined; nothing was changed")
-                                                     : lang::tr(L"the elevated launcher did not start; nothing was changed");
-        const DWORD waited = WaitForSingleObject(info.hProcess, 60000);
-        DWORD code = 1;
-        GetExitCodeProcess(info.hProcess, &code);
-        CloseHandle(info.hProcess);
-        if (waited != WAIT_OBJECT_0)
-            return lang::tr(L"the elevated launcher did not finish within a minute");
-        return code == 0 ? std::wstring()
-                         : lang::tr(L"the change for programs run as administrator failed (logs\\openxr-implicit\\HKLM.log "
-                                    L"says why)");
-    }
     const ImplicitTarget target = implicit_target(exe_folder(), layer_folder());
+    const ImplicitTarget machine = implicit_machine_target(exe_folder(), layer_folder());
+    // Running as administrator (started elevated, or UAC off): HKLM is written here, in the same click, no UAC hop.
+    const bool elevated = launcher_elevated();
+    if (what == ImplicitChange::EnableMachine || what == ImplicitChange::DisableMachine ||
+        what == ImplicitChange::MoveMachineHere) {
+        if (!elevated)
+            return machine_by_elevated_copy(owner, what == ImplicitChange::EnableMachine    ? L"--register-implicit-machine"
+                                                   : what == ImplicitChange::DisableMachine ? L"--unregister-implicit-machine"
+                                                                                            : L"--move-implicit-machine");
+        bool ok = true;
+        if (what == ImplicitChange::EnableMachine) {
+            ok = register_implicit(machine, machineNotes, error);
+        } else if (what == ImplicitChange::DisableMachine) {
+            ok = unregister_implicit(machine, machineNotes);
+            if (!ok)
+                error = lang::tr(L"the change for programs run as administrator failed (logs\\openxr-implicit\\HKLM.log "
+                                 L"says why)");
+        } else {
+            const ImplicitStatus s = implicit_status(machine);
+            const ImplicitStatus::Other* other = implicit_other_machine_folder(s);
+            ok = other && move_implicit(machine, other->manifest, machineNotes, error);
+            if (!other)
+                error = lang::tr(L"no other folder's registration was found");
+        }
+        if (!ok && !error.empty())
+            machineNotes.push_back(L"ERROR: " + error);
+        log_implicit(machine, machineNotes);
+        return ok ? std::wstring() : error;
+    }
     bool ok = true;
+    bool machineNeedsAdmin = false;
     if (what == ImplicitChange::Enable) {
-        ok = register_implicit(target, notes, error);
+        // Both hives at once when elevated (enable_implicit); this user's alone otherwise.
+        ok = enable_implicit(target, machine, elevated, notes, error);
     } else if (what == ImplicitChange::Disable) {
-        ok = unregister_implicit(target, notes);
+        // Both: this user's here; the machine-wide one this launcher added here when elevated, else by the elevated copy.
+        ok = disable_implicit(target, machine, elevated, notes, machineNeedsAdmin);
         if (!ok)
             error = lang::tr(L"the registration couldn't be taken out (logs\\openxr-implicit\\HKCU.log says why)");
     } else if (what == ImplicitChange::MoveHere) {
@@ -1133,10 +1183,21 @@ std::wstring change_implicit(HWND owner, ImplicitChange what) {
         ok = other && move_implicit(target, other->manifest, notes, error);
         if (!other)
             error = lang::tr(L"no other folder's registration was found");
+        if (ok && elevated)  // as Enable: the machine-wide one too, in the same step
+            ok = enable_implicit(target, machine, true, notes, error);
     }
     if (!ok && !error.empty())
         notes.push_back(L"ERROR: " + error);
     log_implicit(target, notes);
+    if (elevated && !notes.empty())
+        log_implicit(machine, notes);  // the same lines in HKLM.log: it may have changed too
+    if (ok && machineNeedsAdmin) {
+        const std::wstring machineError = machine_by_elevated_copy(owner, L"--unregister-implicit-machine");
+        if (!machineError.empty())
+            return lang::trf(L"your own registration was taken out, the one for programs run as administrator stays: "
+                             L"{error}",
+                             {{L"error", machineError}});
+    }
     return ok ? std::wstring() : error;
 }
 
@@ -1316,7 +1377,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (argv && argc == 2 &&
         (_wcsicmp(argv[1], L"--register-implicit") == 0 || _wcsicmp(argv[1], L"--unregister-implicit") == 0 ||
          _wcsicmp(argv[1], L"--implicit-status") == 0 || _wcsicmp(argv[1], L"--register-implicit-machine") == 0 ||
-         _wcsicmp(argv[1], L"--unregister-implicit-machine") == 0)) {  // nothing else either: no settings, no window
+         _wcsicmp(argv[1], L"--unregister-implicit-machine") == 0 ||
+         _wcsicmp(argv[1], L"--move-implicit-machine") == 0)) {  // nothing else either: no settings, no window
         const std::wstring verb = argv[1];
         LocalFree(argv);
         return implicit_command(verb);

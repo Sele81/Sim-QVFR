@@ -280,10 +280,22 @@ bool ac_starter_exe(const std::wstring& path) {
            file.find(L"contentmanager") != std::wstring::npos;
 }
 
-ElevationHints elevation_hints(HKEY user, HKEY machine, const std::wstring& subkey, bool processes) {
+ElevationHints elevation_hints(HKEY user, HKEY machine, const std::wstring& subkey, bool processes,
+                               const std::wstring& policySubkey) {
     ElevationHints h;
     compat_values(user, subkey, L"HKCU", h);
     compat_values(machine, subkey, L"HKLM", h);
+    // UAC off: an administrator's programs (Content Manager, acs.exe) all run elevated. Missing: on (Windows' default).
+    HKEY policy = nullptr;
+    if (machine && RegOpenKeyExW(machine, policySubkey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &policy) == ERROR_SUCCESS) {
+        DWORD type = 0, data = 1, size = sizeof(data);
+        if (RegQueryValueExW(policy, L"EnableLUA", nullptr, &type, reinterpret_cast<BYTE*>(&data), &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && data == 0) {
+            h.uacOff = true;
+            h.lines.push_back(L"User Account Control is off (EnableLUA=0): an administrator's programs run as administrator");
+        }
+        RegCloseKey(policy);
+    }
     if (!processes)
         return h;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -297,6 +309,64 @@ ElevationHints elevation_hints(HKEY user, HKEY machine, const std::wstring& subk
         }
     CloseHandle(snap);
     return h;
+}
+
+const ImplicitStatus::Other* implicit_other_machine_folder(const ImplicitStatus& m) {
+    for (const ImplicitStatus::Other& o : m.otherList)
+        if (o.machine && o.on && o.manifestFound)
+            return &o;
+    return nullptr;
+}
+
+MachineSection machine_section(bool launcherElevated, const ElevationHints& hints, const ImplicitStatus& machine) {
+    if (launcherElevated)
+        return MachineSection::Elevated;
+    // Anything of Sim-QVFR's there (ours, or another folder's that is on): shown, so it can be seen and taken out.
+    if (hints.any() || machine.registered || implicit_other_machine_folder(machine))
+        return MachineSection::OptIn;
+    return MachineSection::Hidden;
+}
+
+bool enable_implicit(const ImplicitTarget& user, const ImplicitTarget& machine, bool elevated, std::vector<std::wstring>& notes,
+                     std::wstring& error, bool* machineSkipped) {
+    if (machineSkipped)
+        *machineSkipped = false;
+    if (!register_implicit(user, notes, error))
+        return false;
+    if (!elevated)
+        return true;
+    const ImplicitStatus m = implicit_status(machine);
+    if (!m.registered) {
+        if (const ImplicitStatus::Other* o = implicit_other_machine_folder(m)) {
+            // As for this user's: two Sim-QVFR layers would both load; the card offers the move (by that folder's ledger).
+            notes.push_back(L"machine-wide: another Sim-QVFR folder's registration is on (" + o->manifest +
+                            L"); this folder's not added there");
+            if (machineSkipped)
+                *machineSkipped = true;
+            return true;
+        }
+    }
+    std::wstring machineError;
+    if (!register_implicit(machine, notes, machineError)) {
+        notes.push_back(L"machine-wide: " + machineError);
+        if (machineSkipped)
+            *machineSkipped = true;
+    }
+    return true;
+}
+
+bool disable_implicit(const ImplicitTarget& user, const ImplicitTarget& machine, bool elevated, std::vector<std::wstring>& notes,
+                      bool& machineNeedsAdmin) {
+    machineNeedsAdmin = false;
+    bool ok = unregister_implicit(user, notes);
+    const ImplicitStatus m = implicit_status(machine);
+    if (!m.registered || !m.listed)
+        return ok;  // nothing of this launcher's there (one it didn't add stays, as in this user's hive)
+    if (!elevated) {
+        machineNeedsAdmin = true;
+        return ok;
+    }
+    return unregister_implicit(machine, notes) && ok;
 }
 
 std::wstring external_start_refusal(const games::GameInfo& game) {

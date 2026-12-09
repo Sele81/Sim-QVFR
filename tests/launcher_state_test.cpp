@@ -2376,6 +2376,89 @@ void implicit_release_checks() {
     check(h.runAsAdminFlag && !h.runningElevated && h.lines.size() == 1 && has(h.lines, L"Content Manager.exe"),
           "implicit admin: Content Manager set to run as administrator: found, and named");
 
+    // UAC off (EnableLUA=0 under the machine root's policy key): an administrator's programs all run elevated.
+    {
+        HKEY policy = nullptr;
+        RegCreateKeyExW(base, L"Policy", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &policy, nullptr);
+        put(policy, L"EnableLUA", 1);
+        ElevationHints u = elevation_hints(nullptr, base, L"Compat", false, L"Policy");
+        check(!u.uacOff, "implicit admin: EnableLUA=1: UAC on, nothing found for it");
+        put(policy, L"EnableLUA", 0);
+        u = elevation_hints(nullptr, base, L"Compat", false, L"Policy");
+        check(u.uacOff && u.any() && has(u.lines, L"EnableLUA=0"), "implicit admin: EnableLUA=0: UAC off found, named");
+        RegCloseKey(policy);
+    }
+
+    // The machine-wide part of the card and Enable / Disable across both hives (scratch keys standing in for both).
+    {
+        const ImplicitTarget um = retarget(implicit_target(pkg.wstring(), (pkg / L"layer").wstring()), userRoot);
+        const ImplicitTarget mm = retarget(machineTarget, machineRoot);
+        RegDeleteValueW(user, (dir / L"Gone" / L"layer" / L"XR_APILAYER_SIM_qvfr.json").c_str());
+        const ElevationHints none, flagged = h;  // h: Content Manager flagged "Run as administrator" (above)
+        check(machine_section(false, none, implicit_status(mm)) == MachineSection::Hidden,
+              "implicit machine card: normal launcher, nothing flagged, nothing machine-wide: hidden");
+        check(machine_section(false, flagged, implicit_status(mm)) == MachineSection::OptIn,
+              "implicit machine card: normal launcher, Content Manager flagged: the opt-in row shows");
+        ElevationHints uac;
+        uac.uacOff = true;
+        check(machine_section(false, uac, implicit_status(mm)) == MachineSection::OptIn,
+              "implicit machine card: normal launcher on a PC with UAC off: the opt-in row shows");
+        check(machine_section(true, none, implicit_status(mm)) == MachineSection::Elevated,
+              "implicit machine card: launcher running as administrator: both hives in one click");
+
+        // A normal launcher's Enable: this user's only.
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        bool skipped = true, needsAdmin = false;
+        DWORD v = 1;
+        check(enable_implicit(um, mm, false, notes, error, &skipped) && value(user, um.manifest, v) && v == 0 &&
+                  !value(machine, mm.manifest, v) && !skipped,
+              "implicit enable, normal launcher: this user's registration only");
+        check(disable_implicit(um, mm, false, notes, needsAdmin) && !value(user, um.manifest, v) && !needsAdmin,
+              "implicit disable, normal launcher, nothing machine-wide: this user's out, no UAC hop");
+
+        // An elevated launcher's Enable: both written, each with its own ledger; the card shows both.
+        notes.clear();
+        check(enable_implicit(um, mm, true, notes, error, &skipped) && value(user, um.manifest, v) && v == 0 &&
+                  value(machine, mm.manifest, v) && v == 0 && fs::exists(um.ledger) && fs::exists(mm.ledger) && !skipped,
+              "implicit enable, elevated launcher: this user's and the machine-wide registration, both ledgers");
+        const ImplicitStatus ms = implicit_status(mm);
+        check(implicit_state(implicit_status(um)) == ImplicitState::Enabled && ms.registered && ms.on && ms.listed &&
+                  machine_section(false, none, ms) == MachineSection::OptIn,
+              "implicit enable, elevated: both enabled; a later normal launcher still shows the machine-wide row");
+        // A normal launcher's Disable: this user's here, the machine-wide one left for the elevated copy.
+        notes.clear();
+        check(disable_implicit(um, mm, false, notes, needsAdmin) && !value(user, um.manifest, v) &&
+                  value(machine, mm.manifest, v) && needsAdmin,
+              "implicit disable, normal launcher: this user's out, the machine-wide one through the elevated copy");
+        // An elevated launcher's Disable: both out, the vendor's value stays.
+        notes.clear();
+        check(enable_implicit(um, mm, true, notes, error) && disable_implicit(um, mm, true, notes, needsAdmin) &&
+                  !value(user, um.manifest, v) && !value(machine, mm.manifest, v) && !needsAdmin &&
+                  !fs::exists(um.ledger) && !fs::exists(mm.ledger) &&
+                  value(machine, L"C:\\Program Files\\Vendor\\vendor.json", v),
+              "implicit disable, elevated launcher: both out by their ledgers, someone else's value stays");
+
+        // Another Sim-QVFR folder's machine-wide registration (its own ledger lists it): as this user's other-folder
+        // case, Enable leaves it (two would both load) and the card's Use This Folder Instead moves it.
+        const ImplicitTarget oldMachine = retarget(implicit_machine_target(other.wstring(), (other / L"layer").wstring()), machineRoot);
+        notes.clear();
+        check(register_implicit(oldMachine, notes, error), "implicit machine: another folder registered machine-wide");
+        notes.clear();
+        check(enable_implicit(um, mm, true, notes, error, &skipped) && skipped && !value(machine, mm.manifest, v) &&
+                  value(machine, oldMachine.manifest, v) && implicit_other_machine_folder(implicit_status(mm)) &&
+                  machine_section(false, none, implicit_status(mm)) == MachineSection::OptIn,
+              "implicit enable, elevated, another folder machine-wide: this user's in, the machine-wide one left (shown)");
+        notes.clear();
+        check(move_implicit(mm, oldMachine.manifest, notes, error) && !value(machine, oldMachine.manifest, v) &&
+                  value(machine, mm.manifest, v) && !fs::exists(oldMachine.ledger),
+              "implicit machine: Use This Folder Instead moves the machine-wide one by the other folder's ledger");
+        notes.clear();
+        check(disable_implicit(um, mm, true, notes, needsAdmin) && !value(user, um.manifest, v) &&
+                  !value(machine, mm.manifest, v),
+              "implicit machine: both out again");
+    }
+
     // The command line's machine-wide verbs refuse without administrator rights, writing nothing (only checked when
     // this test isn't elevated itself: elevated it would really write HKLM).
     if (!launcher_elevated()) {

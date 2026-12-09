@@ -87,11 +87,20 @@ The game then runs as it would without Sim-QVFR, and the notice says why. For As
 
 ## Content Manager run as administrator
 
-If Content Manager runs as administrator (for example "Run this program as an administrator" in its properties),
-Assetto Corsa starts as administrator too, and Windows' OpenXR then ignores add-ons registered for your user only:
-Sim-QVFR wouldn't load. The launcher's card says when it finds this. The simplest fix is to run Content Manager
-normally. If you need it elevated, the card's **Programs run as administrator › Enable…** registers Sim-QVFR
-machine-wide too; Windows asks for administrator rights once. Disable it there when you no longer need it.
+If Content Manager runs as administrator (for example "Run this program as an administrator" in its properties, or on
+a PC with User Account Control turned off, where an administrator's programs all run that way), Assetto Corsa starts as
+administrator too, and Windows' OpenXR then ignores add-ons registered for your user only. Sim-QVFR is then registered
+machine-wide as well:
+
+- **Sim-QVFR's launcher running as administrator** (as it does on a PC with User Account Control off): **Enable for
+  Assetto Corsa** registers it for your user and machine-wide in the same click, with no extra question. The card shows
+  both, and **Disable** takes out both.
+- **The launcher running normally:** when it finds Content Manager or Assetto Corsa set to run as administrator (or
+  running that way), the card shows **Programs run as administrator › Enable…**, which registers Sim-QVFR machine-wide
+  too; Windows asks for administrator rights once. **Disable** takes out both (Windows asks again for the machine-wide
+  one).
+
+Otherwise the card doesn't show this part. Uninstalling Sim-QVFR takes out both registrations.
 
 ## Other OpenXR programs
 
