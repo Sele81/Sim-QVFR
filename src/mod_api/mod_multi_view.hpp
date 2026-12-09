@@ -261,6 +261,25 @@ struct MultiViewShaderResources {
 };
 static_assert(sizeof(MultiViewShaderResources) == 40, "size, reserved, two masks");
 
+// ---- Added 2026-12-08: an input layout made before the device was seen (SQVFR_MVS_INPUT_ECHO) ----
+
+// On every game ID3D11VertexShader whose creation the service examined, with
+// multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1) set before: what its input-echo probe needs. A layout made before
+// the service hooked or adopted the device carries no kMultiViewLayoutKind, and D3D11 can't say what it holds; whether a
+// doubled draw (twice its instances) reads per-instance data through it can be measured instead. kMultiViewInputEchoStride
+// (a UINT): the bytes one vertex of the echo streams out; 0: the shader reads nothing from its layout (only system values,
+// or no input), so any layout doubles as it is, no probe needed. With a stride: kMultiViewInputEcho (an
+// ID3D11VertexShader whose input signature is the shader's and which writes every input it reads from its layout, bit for
+// bit, to ECHO<k> in order) and kMultiViewInputEchoStreamOut (an ID3D11GeometryShader made from the echo with
+// CreateGeometryShaderWithStreamOutput: ECHO<0..n-1>, their components in order, one buffer, that stride, no rasterized
+// stream). Drawn with the game's layout, every vertex buffer slot reading a pattern, one point at StartInstanceLocation 0,
+// 1 and 65537: the three streamed vertices differ exactly when an input the shader reads is per-instance data (step rate
+// > 0) - under such a layout a doubled draw's second instance would read another instance's data. Not there: not
+// examined, or no echo could be made (a shader the probe can't serve: keep drawing as for a layout of unknown kind).
+inline constexpr GUID kMultiViewInputEcho = {0x6e2b91d4, 0x0f37, 0x4a6c, {0xb5, 0x18, 0x93, 0xd0, 0x4e, 0x7a, 0x21, 0xc6}};
+inline constexpr GUID kMultiViewInputEchoStreamOut = {0x1d74c3a8, 0x9b25, 0x4e0f, {0x8c, 0x61, 0x2a, 0xf7, 0x05, 0xbe, 0x93, 0x4d}};
+inline constexpr GUID kMultiViewInputEchoStride = {0xa38f0e61, 0x54d2, 0x4b97, {0x9e, 0x2c, 0x71, 0x0b, 0xd6, 0x48, 0xe5, 0x3a}};
+
 // The hash as the service's log and file names write it: 16 hex digits (the checksum's first two words, in order).
 inline void multi_view_shader_name(std::uint64_t hash, char (&out)[17]) {
     static const char digits[] = "0123456789abcdef";

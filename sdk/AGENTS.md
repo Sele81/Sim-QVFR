@@ -260,6 +260,16 @@ pass and switches them in. What each side does:
   `multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1)` before the game makes its shaders: every vertex and pixel
   shader the service examines carries `sqvfr::kMultiViewShaderResources` (its declared registers, and which of them are
   multisampled): a register a shader doesn't declare is never read, whatever is bound there.
+- **What a layout made before the service saw the device holds, measured** (appended 2026-12-08; off by default).
+  D3D11 can't describe a layout, and one made before the device was hooked or adopted carries no
+  `kMultiViewLayoutKind`. `multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1)` before the game makes its vertex shaders:
+  each vertex shader the service examines carries `sqvfr::kMultiViewInputEchoStride` (0: it reads nothing from its
+  layout, so any layout doubles as it is) and, with a stride, its input echo `kMultiViewInputEcho` and the echo's
+  stream-output shader `kMultiViewInputEchoStreamOut`. Bind the echo and that geometry shader with the game's layout,
+  every vertex buffer slot reading one pattern, stream out one point at `StartInstanceLocation` 0, 1 and 65537: three
+  identical vertices mean the shader reads no per-instance data through that layout (double it as it is); differing ones
+  mean it does (draw it for the eye alone, or again for the second view). Put the game's state back after; read the
+  result a frame later. Assetto Corsa's mod does this (`src/games/ac/mod_layout_probe.*`).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
@@ -268,8 +278,9 @@ pass and switches them in. What each side does:
     end. Draws go on as the game made them.
   - **Instancing:** make every draw with twice its instances (your `draw_replace` observer: a draw without instances
     becomes an instanced one with 2). Where the bound input layout's kind is `kMultiViewLayoutPerInstance`, bind its
-    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device), a
-    per-instance one with no twin, an indirect draw whose count the GPU writes: draw that draw for the eye alone.
+    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device:
+    measurable with `SQVFR_MVS_INPUT_ECHO`, above), a per-instance one with no twin, an indirect draw whose count the GPU
+    writes: draw that draw for the eye alone.
 - **A shader with no twin** (the log says why, at most eight times: `...: no instanced twin: <reason>`) draws in the
   eye alone: with the game's own shader, its draw lands in viewport 0 only. Count them; a few are normal (full-screen
   passes), many mean this game needs passes of your own.

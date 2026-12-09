@@ -194,6 +194,9 @@ std::unordered_map<uint64_t, SampleScaleEntry> sampleScaleByCode;
 // A mod's resource records (SQVFR_MVS_SHADER_RESOURCES): every shader examined carries the registers it declares.
 std::atomic<bool> shaderResources{false};
 std::atomic<uint64_t> resourcesGiven{0};
+// A mod's input echoes (SQVFR_MVS_INPUT_ECHO): every vertex shader examined carries what an input-echo probe needs.
+std::atomic<bool> inputEcho{false};
+std::atomic<uint64_t> inputEchoes{0};
 // A mod's seen marks (SQVFR_MVS_MARK_SEEN): every vertex and pixel shader whose creation the service examined carries
 // sqvfr::kMultiViewShaderSeen (a UINT 1), so the mod tells them from shaders made before it hooked or adopted the device.
 // Off (the default): nothing but this flag's load, no private data written.
@@ -270,6 +273,51 @@ void record_resources(ID3D11DeviceChild* shader, const void* code, size_t size) 
     std::memcpy(record.multisampled, r.multisampled, sizeof(record.multisampled));
     if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewShaderResources, sizeof(record), &record)))
         resourcesGiven.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The input echo (SQVFR_MVS_INPUT_ECHO): sqvfr::kMultiViewInputEchoStride on every vertex shader examined; with a stride
+// the echo and its stream-output shader, made with the device's originals inside the service (inProbe: never examined
+// themselves) and held by the game's shader alone (nothing of the device kept past it). Off (the default): nothing but
+// this flag's load.
+std::atomic<int> echoRefusalsSaid{0};
+void attach_input_echo(ID3D11Device* device, ID3D11VertexShader* shader, const void* code, size_t size) {
+    if (!device || !shader || !code || !inputEcho.load(std::memory_order_relaxed))
+        return;
+    const dxbc::InputEcho e = dxbc::make_input_echo(static_cast<const uint8_t*>(code), size);
+    if (e.bytecode.empty() && !e.readsNothing) {
+        if (echoRefusalsSaid.fetch_add(1) < 8)
+            simqvfr::logf("lmu mvr probe: a vertex shader's input echo not made (%s): a layout made before the device was "
+                          "seen stays of unknown kind for it",
+                          e.error.c_str());
+        return;
+    }
+    UINT stride = e.readsNothing ? 0 : e.stride;
+    if (!e.readsNothing) {
+        std::vector<D3D11_SO_DECLARATION_ENTRY> decl;
+        for (const dxbc::InputEchoField& f : e.fields)
+            decl.push_back({0, "ECHO", f.semanticIndex, f.startComponent, f.componentCount, 0});
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+        Microsoft::WRL::ComPtr<ID3D11GeometryShader> so;
+        const bool was = inProbe;
+        inProbe = true;
+        HRESULT h = vertex_original()(device, e.bytecode.data(), e.bytecode.size(), nullptr, &vs);
+        if (SUCCEEDED(h))
+            h = device->CreateGeometryShaderWithStreamOutput(e.bytecode.data(), e.bytecode.size(), decl.data(),
+                                                             static_cast<UINT>(decl.size()), &stride, 1,
+                                                             D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so);
+        inProbe = was;
+        if (FAILED(h) || !vs || !so) {
+            if (echoRefusalsSaid.fetch_add(1) < 8)
+                simqvfr::logf("lmu mvr probe: a vertex shader's input echo refused by D3D11 (0x%08lx, %zu inputs, %u bytes "
+                              "a vertex): a layout made before the device was seen stays of unknown kind for it",
+                              static_cast<unsigned long>(h), e.fields.size(), e.stride);
+            return;
+        }
+        shader->SetPrivateDataInterface(sqvfr::kMultiViewInputEcho, vs.Get());
+        shader->SetPrivateDataInterface(sqvfr::kMultiViewInputEchoStreamOut, so.Get());
+    }
+    if (SUCCEEDED(shader->SetPrivateData(sqvfr::kMultiViewInputEchoStride, sizeof(stride), &stride)))
+        inputEchoes.fetch_add(1, std::memory_order_relaxed);
 }
 
 dxbc::SecondViewOptions second_view_options() {
@@ -886,6 +934,7 @@ HRESULT STDMETHODCALLTYPE create_vertex_shader(ID3D11Device* device, const void*
     if (SUCCEEDED(hr) && !inProbe && shader) {
         mark_seen(*shader, code, size, false);
         record_resources(*shader, code, size);
+        attach_input_echo(device, *shader, code, size);
     }
     if (SUCCEEDED(hr))  // after its twin is attached: a lookup that sees the new count sees the twin too
         shaderGeneration.fetch_add(1, std::memory_order_release);
@@ -2177,6 +2226,8 @@ void mvr_probe_mark_seen(bool on) { markSeen.store(on, std::memory_order_relaxed
 uint64_t mvr_probe_seen_marked() { return seenMarked.load(std::memory_order_relaxed); }
 void mvr_probe_sample_scale_twins(bool on) { sampleScaleTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_resources(bool on) { shaderResources.store(on, std::memory_order_relaxed); }
+void mvr_probe_input_echo(bool on) { inputEcho.store(on, std::memory_order_relaxed); }
+uint64_t mvr_probe_input_echoes() { return inputEchoes.load(std::memory_order_relaxed); }
 uint64_t mvr_probe_shader_resources_given() { return resourcesGiven.load(std::memory_order_relaxed); }
 void mvr_probe_dump_shaders(bool on) { dumpShaders.store(on, std::memory_order_relaxed); }
 uint64_t mvr_probe_shaders_dumped() { return shadersDumped.load(std::memory_order_relaxed); }

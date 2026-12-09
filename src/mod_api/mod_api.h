@@ -405,7 +405,13 @@ enum {
     /* Appended 2026-12-08 (an older core ignores it: no record). Off by default. On (before the game makes its shaders):
      * every vertex and pixel shader whose creation the service examines carries the texture registers its bytecode
      * declares (mod_multi_view.hpp kMultiViewShaderResources). */
-    SQVFR_MVS_SHADER_RESOURCES = 11
+    SQVFR_MVS_SHADER_RESOURCES = 11,
+    /* Appended 2026-12-08 (an older core ignores it: no echo; SQVFR_MVS_COUNT_INPUT_ECHOES answers 0). Off by default.
+     * On (before the game makes its vertex shaders): every vertex shader whose creation the service examines carries
+     * what an input-echo probe needs (mod_multi_view.hpp kMultiViewInputEchoStride, kMultiViewInputEcho,
+     * kMultiViewInputEchoStreamOut): a mod can measure whether a draw through an input layout made before the device was
+     * seen (no kMultiViewLayoutKind) reads per-instance data. Two more small shader objects a vertex shader. */
+    SQVFR_MVS_INPUT_ECHO = 12
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -447,7 +453,9 @@ enum {
     /* Appended 2026-12-08 (an older core answers 0) */
     SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS = 26,     /* pixel shaders given a sample-scale twin (SQVFR_MVS_SAMPLE_SCALE_TWINS) */
     SQVFR_MVS_COUNT_SAMPLE_SCALE_SHADERS = 27,   /* pixel shaders seen sampling a Texture2D (kMultiViewSampleScaleRegisters) */
-    SQVFR_MVS_COUNT_SHADER_RESOURCES = 28        /* shaders given kMultiViewShaderResources (SQVFR_MVS_SHADER_RESOURCES) */
+    SQVFR_MVS_COUNT_SHADER_RESOURCES = 28,       /* shaders given kMultiViewShaderResources (SQVFR_MVS_SHADER_RESOURCES) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_INPUT_ECHOES = 29            /* vertex shaders given kMultiViewInputEchoStride (SQVFR_MVS_INPUT_ECHO) */
 };
 /* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
 enum {

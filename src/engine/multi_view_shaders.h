@@ -111,6 +111,11 @@ void mvr_probe_sample_scale_twins(bool on);
 // sqvfr::kMultiViewShaderResources (dxbc::shader_resources). Off by default; how many given it.
 void mvr_probe_shader_resources(bool on);
 uint64_t mvr_probe_shader_resources_given();
+// A mod (SQVFR_MVS_INPUT_ECHO): every vertex shader examined from now on carries sqvfr::kMultiViewInputEchoStride and,
+// when it reads its layout, its input echo and the echo's stream-output shader (dxbc::make_input_echo). Off by default;
+// how many given it.
+void mvr_probe_input_echo(bool on);
+uint64_t mvr_probe_input_echoes();
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and

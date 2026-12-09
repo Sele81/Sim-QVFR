@@ -3122,4 +3122,123 @@ uint32_t shader_facts(const uint8_t* data, size_t size) {
     return facts;
 }
 
+InputEcho make_input_echo(const uint8_t* data, size_t size) {
+    InputEcho r;
+    std::vector<Chunk> chunks;
+    if (!data || !read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    const Chunk* program = nullptr;
+    const Chunk* inputs = nullptr;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            inputs = &c;
+    }
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    uint32_t version = 0;
+    std::memcpy(&version, program->data.data(), 4);
+    if ((version >> 16) != 1) {
+        r.error = "not a vertex shader";
+        return r;
+    }
+    std::vector<Element> in;
+    if (!inputs) {  // (ISG1 not handled; a shader with no input signature reads nothing)
+        bool isg1 = false;
+        for (const Chunk& c : chunks)
+            isg1 = isg1 || c.fourcc == fourcc("ISG1");
+        if (isg1) {
+            r.error = "ISG1 not handled";
+            return r;
+        }
+        r.readsNothing = true;
+        return r;
+    }
+    if (!read_signature(inputs->data, in)) {
+        r.error = "the input signature couldn't be read";
+        return r;
+    }
+    std::vector<Element> echoed;
+    for (Element e : in)
+        if (e.systemValue == 0 && e.mask) {
+            e.neverWritten = e.mask;  // (an input signature's "used" mask: the echo reads every component it declares)
+            echoed.push_back(e);
+        }
+    if (echoed.empty()) {
+        r.readsNothing = true;
+        return r;
+    }
+    if (echoed.size() > 32) {
+        r.error = "more than 32 inputs";
+        return r;
+    }
+    std::vector<Element> out;
+    for (size_t k = 0; k < echoed.size(); ++k) {
+        const Element& e = echoed[k];
+        int first = -1, count = 0;
+        for (int c = 0; c < 4; ++c)
+            if (e.mask & (1u << c)) {
+                if (first < 0)
+                    first = c;
+                else if (!(e.mask & (1u << (c - 1)))) {
+                    r.error = "an input with gaps in its components";
+                    return r;
+                }
+                ++count;
+            }
+        if (e.reg >= 32) {
+            r.error = "an input register past 31";
+            return r;
+        }
+        Element o;
+        o.name = "ECHO";
+        o.index = static_cast<uint32_t>(k);
+        o.systemValue = 0;
+        o.componentType = e.componentType;
+        o.reg = static_cast<uint32_t>(k);
+        o.mask = e.mask;
+        o.neverWritten = 0;
+        out.push_back(o);
+        r.fields.push_back({static_cast<uint32_t>(k), static_cast<uint8_t>(first), static_cast<uint8_t>(count)});
+        r.stride += 4u * static_cast<uint32_t>(count);
+    }
+    // The program (vs_5_0): dcl_globalFlags refactoringAllowed; dcl_input v<r>.<mask> once per register (the union of
+    // its elements' masks); dcl_output o<k>.<mask>; mov o<k>.<mask>, v<r>.xyzw; ret.
+    std::vector<uint32_t> t = {0x00010050u, 0u, 0x0100086Au};
+    uint32_t regMask[32] = {};
+    for (const Element& e : echoed)
+        regMask[e.reg] |= e.mask;
+    for (uint32_t reg = 0; reg < 32; ++reg)
+        if (regMask[reg]) {
+            t.push_back(0x0300005Fu);
+            t.push_back(0x00101002u | (regMask[reg] << 4));
+            t.push_back(reg);
+        }
+    for (const Element& o : out) {
+        t.push_back(0x03000065u);
+        t.push_back(0x00102002u | (static_cast<uint32_t>(o.mask) << 4));
+        t.push_back(o.reg);
+    }
+    for (size_t k = 0; k < echoed.size(); ++k) {
+        t.push_back(0x05000036u);
+        t.push_back(0x00102002u | (static_cast<uint32_t>(echoed[k].mask) << 4));
+        t.push_back(static_cast<uint32_t>(k));
+        t.push_back(0x00101E46u);
+        t.push_back(echoed[k].reg);
+    }
+    t.push_back(0x0100003Eu);
+    t[1] = static_cast<uint32_t>(t.size());
+    Chunk isgn = {fourcc("ISGN"), write_signature(echoed)};
+    Chunk osgn = {fourcc("OSGN"), write_signature(out)};
+    Chunk shex = {fourcc("SHEX"), std::vector<uint8_t>(t.size() * 4)};
+    std::memcpy(shex.data.data(), t.data(), t.size() * 4);
+    r.bytecode = write_chunks({isgn, osgn, shex});
+    return r;
+}
+
 }  // namespace simqvfr::dxbc

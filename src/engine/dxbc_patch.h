@@ -349,4 +349,25 @@ PositionRemap add_position_remap(const uint8_t* data, size_t size, const Positio
 // shader). 0 when the bytecode can't be walked (not DXBC, no program, another stage); kMultiViewFactExamined otherwise.
 uint32_t shader_facts(const uint8_t* data, size_t size);
 
+// make_input_echo (appended 2026-12-08, Assetto Corsa's input layouts made before the layer loaded): a vertex shader
+// that writes every input the given vertex shader reads from its input layout (its input signature's elements that
+// aren't system values: SV_VertexID / SV_InstanceID come from no buffer) to an output of its own, bit for bit (`mov`),
+// element k to ECHO<k> in register k with the element's own components; for stream output (`fields`: the declaration's
+// entries in order, `stride` the bytes a vertex writes). Its input signature is the given shader's, so any input layout
+// the given shader can draw with links to it. D3D11 can't say what a layout made before its device was seen holds; drawn
+// with that layout, one vertex at instance offsets 0, 1 and 65537 and every vertex buffer slot reading a pattern, the
+// echo's three outputs differ exactly where the shader reads per-instance data (sqvfr::kMultiViewInputEcho*).
+struct InputEchoField {
+    uint32_t semanticIndex = 0;  // ECHO<semanticIndex>
+    uint8_t startComponent = 0, componentCount = 0;
+};
+struct InputEcho {
+    std::vector<uint8_t> bytecode;  // empty: nothing to echo (readsNothing) or refused (`error`)
+    std::string error;
+    bool readsNothing = false;      // a vertex shader that reads no input from its layout (only system values, or none)
+    std::vector<InputEchoField> fields;
+    uint32_t stride = 0;            // bytes per vertex streamed out
+};
+InputEcho make_input_echo(const uint8_t* data, size_t size);
+
 }  // namespace simqvfr::dxbc
