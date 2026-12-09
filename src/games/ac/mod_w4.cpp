@@ -359,7 +359,7 @@ ID3D11ShaderResourceView* W0::w4_view(W4Img& img, DXGI_FORMAT format) {
     for (int i = 0; i < 2; ++i)
         if (img.srv[i] && img.srvFormat[i] == format)
             return img.srv[i];
-    const int slot = img.srv[0] ? (img.srv[1] ? 1 : 1) : 0;
+    const int slot = img.srv[0] ? 1 : 0;  // (a third format replaces the second)
     drop(img.srv[slot]);
     D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
     sd.Format = format;
