@@ -169,6 +169,20 @@
     },
     {
       "type": "section",
+      "id": "w5",
+      "label": "QVFR test (stage W5)",
+      "help": "Sim-QVFR's own multi-view by instancing, for graphics cards without NVIDIA's multi-view rendering: every draw of the scene reaches the focus view, and the log names any that doesn't."
+    },
+    {
+      "key": "ac_w5",
+      "type": "toggle",
+      "label": "Instancing checks and redraws (stage W5)",
+      "help": "On: the few draws instancing can't double (the game's indirect draws, among them Custom Shaders Patch's) are drawn a second time for the focus view, and every draw of the scene is counted in the log, any left out of the focus view named. Needs stage W1. Takes effect at the next session.",
+      "default": false,
+      "enable_if": { "key": "ac_w1", "equals": true }
+    },
+    {
+      "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",
       "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."

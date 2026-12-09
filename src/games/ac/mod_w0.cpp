@@ -757,6 +757,7 @@ void W0::summary() {
                           u(s.measures)));
     }
     w1_summary(w1Since_, frames);
+    w5_summary(frames);
     w2_summary(frames);
     w1Since_ = W1Counts();
     sinceSummary_ = Counts();
@@ -1836,6 +1837,9 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
             note = replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
                                             format_name(format).c_str())
                             : why;
+            // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame.
+            if (replaced && srcRes == sceneResource_ && dst.samples == 1)
+                w4_note_resolve(dstRes, format);
         }
         copy_seen("ResolveSubresource", src, dst, plan, replaced, note);
     }

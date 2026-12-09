@@ -663,7 +663,8 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         std::memcpy(g.pixel, &r, sizeof(r));
         g.fitOk = w2_fit_rect(g.f, W, H, g.fit);
         g.valid = true;
-        g.compare = w1CompareFrame_;
+        // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then)
+        g.compare = w1CompareFrame_ || w4_wants_check();
         g.save = w1SaveFrame_;
     }
     if (w3Settings_.on && w2Frame_[0].valid && w2Frame_[1].valid) {  // the largest move of a box between two frames
@@ -1645,6 +1646,10 @@ void W0::w2_verdict_now() {
         bool w4Pass = false;
         log(w4_verdict(w4_tally(), w4Pass));
     }
+    if (w5Settings_.on && w1Settings_.on) {
+        bool w5Pass = false;
+        log(w5_verdict(w5_tally(), w5Pass));
+    }
 }
 
 // ---- W3: the measure, its reads, the tally ----
@@ -1812,6 +1817,7 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             if (r.kind == 2) {  // W4's replay check: its own rule
                 const bool ok = w4_check_pass(ms, &why);
                 w4Check_.add(ms, ok);
+                w4_prove(r.sig, r.known, ok, ms);
                 log(printf_string("W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
                                   "own scene over the focus rectangle vs the eye's final): %s -> %s",
                                   static_cast<unsigned long long>(r.frame), r.view, r.eye, w3_measure_text(true, ms).c_str(),
@@ -1822,6 +1828,7 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             } else {
             const bool ok = w3_measure_pass(r.focus, ms, &why);
             (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
+            w5_compare(r.frame, ok);  // (W5: per backend)
             log(printf_string("W3 compare (frame %llu, %s %d, %s): %s -> %s", static_cast<unsigned long long>(r.frame),
                               r.focus ? "view" : "eye", r.view,
                               r.focus ? "the focus picture vs the eye's final, as displayed"

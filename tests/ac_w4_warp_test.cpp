@@ -12,8 +12,16 @@
 //    (the whole eye drawn at twice the size, its own glare, cropped where the focus box is): within tight 8-bit bounds;
 //    the seam (W3's measure on the atlas: the focus picture's rim against the eye's final there) within W3's rule;
 //  - the log: the chain recognised, the replay checks PASS, W3's compares PASS, the split lines, the W4 verdict PASS;
-//  - a chain the mod doesn't know (a wrong tone hash): the fall-back said once, W3's transfer composed;
-//  - ac_w4=0: W3's transfer as before (no W4 line), its error against the same reference larger than W4's.
+//  - a chain the mod doesn't know (a wrong tone hash) with ac_w4_structure=0: the fall-back said, W3's transfer composed;
+//  - ac_w4=0: W3's transfer as before (no W4 line), its error against the same reference larger than W4's;
+// 0.8.0:
+//  - no shader named (the real game's hashes, none of which is WARP's): every pass recognised by its STRUCTURE, the chain
+//    shown only after a replay check proved it (W3's transfer before, the reason counted), then replayed;
+//  - the resolve by the game's ResolveSubresource (the W4 run's 49 frames): taken as the resolve, replayed by W4's box
+//    average, the replay checks PASS, counted;
+//  - W5 (ac_w5=1) with one scene plane drawn by DrawInstancedIndirect inside the focus box (instancing on WARP: it can't
+//    double it): redrawn for the focus view, W3's compares PASS, the W5 verdict PASS naming the kind; with ac_w5=0 the
+//    plane is missing from the focus view: W3's scene compare FAILS and the indirect draw is counted eye alone.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -223,7 +231,7 @@ struct Gpu {
     ComPtr<ID3D11VertexShader> planeVs, fullVs, uvFirstVs, vb5Vs, vb4Vs;
     ComPtr<ID3D11PixelShader> planePs, screenPs, resolvePs, brightPs, inputPs, downPs, blurPs, tonePs, finalPs;
     ComPtr<ID3D11InputLayout> layout5, layout4;
-    ComPtr<ID3D11Buffer> camera, obj, cbData[2], yebis, blur[2];
+    ComPtr<ID3D11Buffer> camera, obj, cbData[2], yebis, blur[2], args;
     ComPtr<ID3D11SamplerState> linClamp, pointClamp, pointWrap;
     ComPtr<ID3D11Texture2D> ui, exposure, dither, fadeColour, fadeAlpha;
     ComPtr<ID3D11ShaderResourceView> uiSrv, exposureSrv, ditherSrv, fadeColourSrv, fadeAlphaSrv;
@@ -301,6 +309,11 @@ struct Gpu {
             const D3D11_SUBRESOURCE_DATA sd2 = {px, w * 4, 0};
             return SUCCEEDED(d->CreateTexture2D(&td, &sd2, &t)) && SUCCEEDED(d->CreateShaderResourceView(t.Get(), nullptr, &v));
         };
+        // W5's indirect draw: a plane's six vertices, one instance (DrawInstancedIndirect's arguments).
+        const UINT argv[4] = {6, 1, 0, 0};
+        const D3D11_BUFFER_DESC ab = {sizeof(argv), D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0};
+        const D3D11_SUBRESOURCE_DATA ad = {argv, 0, 0};
+        ok = ok && SUCCEEDED(d->CreateBuffer(&ab, &ad, &args));
         ok = ok && tex(128, 64, uiPx.data(), ui, uiSrv) && tex(1, 1, &exposurePx, exposure, exposureSrv) &&
              tex(4, 4, ditherPx.data(), dither, ditherSrv) && tex(1, 1, &fadeColourPx, fadeColour, fadeColourSrv) &&
              tex(1, 1, &fadeAlphaPx, fadeAlpha, fadeAlphaSrv);
@@ -317,7 +330,7 @@ struct Gpu {
             c->Unmap(b, 0);
         }
     }
-    void planes(const float (&cam)[80]) {
+    void planes(const float (&cam)[80], bool indirect = false) {
         c->UpdateSubresource(camera.Get(), 0, nullptr, cam, 0, 0);
         ID3D11Buffer* cbs[2] = {camera.Get(), obj.Get()};
         c->VSSetConstantBuffers(0, 2, cbs);
@@ -330,7 +343,10 @@ struct Gpu {
         for (const auto& p : kPlanes) {
             c->UpdateSubresource(obj.Get(), 0, nullptr, p, 0, 0);
             c->PSSetShader(p[7] > 2.5f ? screenPs.Get() : planePs.Get(), nullptr, 0);
-            c->Draw(6, 0);
+            if (indirect && &p == &kPlanes[2])  // (W5: the plane inside the focus box, drawn indirectly)
+                c->DrawInstancedIndirect(args.Get(), 0);
+            else
+                c->Draw(6, 0);
         }
         ID3D11ShaderResourceView* none = nullptr;
         c->PSSetShaderResources(0, 1, &none);
@@ -374,6 +390,8 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resSrv, briSrv, yinSrv, glareSrv[2], toneSrv;
     ComPtr<ID3D11Buffer> vb5, vb4, ib;
     int frames = 0;
+    bool hwResolve = false;  // 0.8.0: the resolve by ResolveSubresource (no resolve pass)
+    bool indirect = false;   // W5: a scene plane by DrawInstancedIndirect
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -461,19 +479,23 @@ struct Game {
         viewport(W, H);
         c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         c->ClearRenderTargetView(sceneRtv.Get(), black);
-        g->planes(cam);
-        // The resolve (its weight in cbData at b10, a dynamic buffer the game maps for each draw).
+        g->planes(cam, indirect);
+        // The resolve (its weight in cbData at b10, a dynamic buffer the game maps for each draw), or ResolveSubresource.
         const float k[4] = {0.065f, 0, 0, 0}, bright[4] = {1.6f, 0, 0, 0};
         g->put(g->cbData[0].Get(), k, sizeof(k));
         ID3D11Buffer* cb10 = g->cbData[0].Get();
         c->PSSetConstantBuffers(10, 1, &cb10);
+        if (hwResolve)
+            c->ResolveSubresource(res.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
         target(resRtv.Get(), W, H);
         c->IASetInputLayout(nullptr);
         c->VSSetShader(g->fullVs.Get(), nullptr, 0);
-        c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
-        c->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
-        c->Draw(3, 0);
-        c->PSSetShaderResources(0, 4, none);
+        if (!hwResolve) {
+            c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
+            c->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
+            c->Draw(3, 0);
+            c->PSSetShaderResources(0, 4, none);
+        }
         // The brightness pass (its own cbData).
         g->put(g->cbData[1].Get(), bright, sizeof(bright));
         cb10 = g->cbData[1].Get();
@@ -777,7 +799,7 @@ int SIM_QVFR_TEST_MAIN() {
     a->session_destroyed();
     const std::string log1 = log_text().substr(logStart, log_text().size() - logStart);
     const auto has = [&](const std::string& log, const char* s) { return log.find(s) != std::string::npos; };
-    check(has(log1, "ac: W4: ac_w4 1, ac_w4_shaders resolve="), "W4's settings line");
+    check(has(log1, "ac: W4: ac_w4 1, ac_w4_structure 1, ac_w4_shaders resolve="), "W4's settings line");
     check(has(log1, "W4 on (ac_w4 1, session "), "W4 on");
     check(has(log1, "W4 chain (session ") && has(log1, "resolve ") && has(log1, " -> brightness ") &&
               has(log1, " -> input ") && has(log1, " -> tone ") && has(log1, " -> final "),
@@ -818,11 +840,13 @@ int SIM_QVFR_TEST_MAIN() {
     check(!has(log1, "an exception in"), "no exception in any observer");
     (void)logW4;
 
-    // 2. A chain the mod doesn't know (the tone pass's identity wrong): said once, W3's transfer composed.
+    // 2. A chain the mod doesn't know (the tone pass's identity wrong) with the structure off (0.7.0's way): said, W3's
+    // transfer composed.
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", (roles.substr(0, roles.find(L",tone=")) +
                                                              L",tone=0123456789abcdef" + roles.substr(roles.find(L",final=")))
                                                                 .c_str(),
                                ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_structure", L"0", ini.c_str());
     const size_t log2Start = log_text().size();
     Game game2;
     composed = refused = 0;
@@ -831,8 +855,9 @@ int SIM_QVFR_TEST_MAIN() {
     a->session_destroyed();
     const std::string log2 = log_text().substr(log2Start);
     check(composed >= 28, "session 2 composed (by W3's transfer)");
-    check(has(log2, "the post not replayed: no tone pass seen; W3's transfer instead (said once)"),
-          "an unknown chain: the fall-back said once");
+    check(has(log2, "the post not replayed: no tone pass seen; W3's transfer for this view"),
+          "an unknown chain (ac_w4_structure 0): the fall-back said");
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_structure", nullptr, ini.c_str());
 
     // 3. ac_w4=0: W3's transfer as before; its error against the same reference.
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4", L"0", ini.c_str());
@@ -859,6 +884,96 @@ int SIM_QVFR_TEST_MAIN() {
     std::printf("%s\n", what);
     check(composed >= 55 && tMean > w4Mean, what);
     check(!has(log3, "W4 "), "ac_w4=0: no W4 line");
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4", L"1", ini.c_str());
+    const auto line_of = [&](const std::string& log, const char* s) {
+        const size_t at = log.find(s);
+        return at == std::string::npos ? std::string("(none)") : log.substr(at, log.find('\n', at) - at);
+    };
+
+    // 4. (0.8.0) No shader named: the real game's hashes (none of them WARP's): every pass by its structure; W3's transfer
+    // until the first replay check (scene frame 75) proves the chain, then the replay.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", nullptr, ini.c_str());
+    const size_t log4Start = log_text().size();
+    Game game4;
+    composed = refused = 0;
+    check(session(game4), "session 4's targets");
+    run(game4, 160);
+    a->session_destroyed();
+    const std::string log4 = log_text().substr(log4Start);
+    std::printf("%s\n%s\n", line_of(log4, "W4 chain (session").c_str(), line_of(log4, "found by structure PROVEN").c_str());
+    check(has(log4, "a pass found by STRUCTURE: shown once a replay check") && has(log4, " by structure (input t"),
+          "no shader known: the chain recognised by structure");
+    check(has(log4, " x \"a chain found by structure, not proven by a replay check yet\""),
+          "W3's transfer until it is proven (the reason counted)");
+    check(has(log4, "found by structure PROVEN by its replay check"), "the replay check proves it");
+    {
+        const std::string v = line_of(log4, "W4: the focus picture by the game's own post replayed on the focus view (");
+        std::printf("%s\n", v.c_str());
+        const size_t at = v.find(" from a chain found by structure");
+        const size_t n = at == std::string::npos ? 0 : std::strtoull(v.c_str() + v.rfind(", ", at) + 2, nullptr, 10);
+        std::snprintf(what, sizeof(what), "replayed from the proven structural chain after it: %zu focus pictures", n);
+        check(n >= 100, what);
+    }
+
+    // 5. (0.8.0) The resolve by the game's ResolveSubresource (the known shaders for the rest): replayed with W4's box
+    // average, the replay checks exact.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+    const size_t log5Start = log_text().size();
+    Game game5;
+    game5.hwResolve = true;
+    composed = refused = 0;
+    check(session(game5), "session 5's targets");
+    run(game5, 160);
+    a->session_destroyed();
+    const std::string log5 = log_text().substr(log5Start);
+    std::printf("%s\n%s\n", line_of(log5, "W4 chain (session").c_str(), line_of(log5, "W4 replay check (frame").c_str());
+    check(has(log5, "resolve the game's ResolveSubresource (input t4) -> brightness "), "the hardware resolve in the chain");
+    check(has(log5, "W4 replay check (frame ") && !has(log5, "-> FAIL ("), "its replay checks and W3's compares PASS");
+    check(!has(log5, "the post not replayed: no resolve pass seen"), "no 'no resolve pass seen' any more");
+    {
+        const std::string v = line_of(log5, "W4: the focus picture by the game's own post replayed on the focus view (");
+        std::printf("%s\n", v.c_str());
+        const size_t at = v.find(" with the game's ResolveSubresource as the resolve");
+        const size_t n = at == std::string::npos ? 0 : std::strtoull(v.c_str() + v.rfind("; ", at) + 2, nullptr, 10);
+        std::snprintf(what, sizeof(what), "focus pictures replayed with the hardware resolve: %zu", n);
+        check(n >= 250, what);
+    }
+
+    // 6. W5 (ac_w5=1): a scene plane inside the focus box drawn by DrawInstancedIndirect (instancing on WARP can't double
+    // it): redrawn for the focus view; W3's compares PASS; the W5 verdict PASS.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"1", ini.c_str());
+    const size_t log6Start = log_text().size();
+    Game game6;
+    game6.indirect = true;
+    composed = refused = 0;
+    check(session(game6), "session 6's targets");
+    run(game6, 160);
+    a->session_destroyed();
+    const std::string log6 = log_text().substr(log6Start);
+    std::printf("%s\n%s\n%s\n", line_of(log6, "W5 on (ac_w5 1").c_str(), line_of(log6, "the first redrawn draw").c_str(),
+                line_of(log6, "W5: ").c_str());
+    check(has(log6, "W5 on (ac_w5 1, session ") && has(log6, "the backend instancing because"), "W5 on, its backend said");
+    check(has(log6, "the first redrawn draw: eye ") && has(log6, "DrawInstancedIndirect"), "the indirect draw redrawn");
+    check(has(log6, "W3 compare (frame ") && !has(log6, "-> FAIL ("), "W3's compares PASS with the indirect plane");
+    check(has(log6, "W5: instancing (") && has(log6, "; scene draws by kind: ") &&
+              has(log6, "DrawInstancedIndirect ") && has(log6, "-> PASS (every scene draw reaches the focus view"),
+          "the W5 verdict PASS, the indirect draw counted redrawn");
+
+    // 7. ac_w5=0: the same plane missing from the focus view: W3's scene compare FAILS (a hole is caught).
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
+    const size_t log7Start = log_text().size();
+    Game game7;
+    game7.indirect = true;
+    composed = refused = 0;
+    check(session(game7), "session 7's targets");
+    run(game7, 160);
+    a->session_destroyed();
+    const std::string log7 = log_text().substr(log7Start);
+    std::printf("%s\n", line_of(log7, "the room vs the eye's scene colour, tone mapped").c_str());
+    check(has(log7, "the room vs the eye's scene colour, tone mapped): ") && has(log7, "-> FAIL ("),
+          "ac_w5=0: the indirect plane missing from the focus view: W3's scene compare FAILS");
+    check(!has(log7, "W5 "), "ac_w5=0: no W5 line");
+    check(!has(log4 + log5 + log6 + log7, "an exception in"), "no exception in any observer (sessions 4-7)");
     DeleteFileW(ini.c_str());
     return test_result();
 }

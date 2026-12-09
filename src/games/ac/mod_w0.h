@@ -91,6 +91,7 @@
 #include "mod_w2_logic.h"
 #include "mod_w3_logic.h"
 #include "mod_w4_logic.h"
+#include "mod_w5_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -164,6 +165,10 @@ public:
     bool on_draw_replace(void* context, int32_t entry, const SqvfrDrawCall* call);
     // ExecuteCommandList (only observed with ac_w1): NVIDIA's two views off before the game's list runs.
     void on_execute(void* context);
+
+    // ---- W5 (mod_w5.cpp, mod_w5_logic.h): instancing ready for the headset (the redraw, the census, the A/B) ----
+    void configure_w5(const W5Settings& settings) { w5Settings_ = settings; }
+    const W5Settings& w5_settings() const { return w5Settings_; }
 
     // ---- W2 (mod_w2.cpp): the focus view in the room, its picture by a colour transfer, the four views composed ----
     void configure_w2(const W2Settings& settings) { w2Settings_ = settings; }
@@ -580,6 +585,7 @@ private:
         bool stamped[18] = {};
         uint64_t frame = 0;
         bool on = true;  // the second view drawn in that frame
+        int backend = 0; // W5: the backend that drew it (kW5Nvidia, kW5Instancing)
         bool ended = false;
         bool busy = false;  // begun, not read back yet
     };
@@ -658,6 +664,48 @@ private:
     W1Counts w1c_, w1Since_;
     bool w1VerdictSaid_ = false;
     bool w1SettingsSaid_ = false;
+
+    // ---- W5 (mod_w5.cpp) ----
+    // A scene draw instancing (or NVIDIA's) can't double, waiting for the game's own call to go on (draw_call_after): its
+    // second view drawn then by the game's own call again (w5_redraw).
+    struct W5Pending {
+        bool on = false;
+        int32_t entry = 0;
+        W1Skip why = W1Skip::None;
+        uint64_t vs = 0;
+        int backend = 0;
+    };
+    void w5_session_start(bool instancedTwins, int32_t serviceBackend);
+    void w5_frame(ID3D11DeviceContext* context);
+    // A scene draw counted (the census, the backend's, the left-out list for one drawn into the eye alone).
+    void w5_count(ID3D11DeviceContext* context, int32_t entry, W5Way way, W1Skip why);
+    uint64_t w5_vs_hash(ID3D11DeviceContext* context);
+    bool w5_redraw_wanted(W1Skip why) const;
+    void w5_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);
+    ID3D11RasterizerState* w5_scissor_state(ID3D11RasterizerState* game);
+    void w5_scene_cpu(bool start);
+    void w5_compare(uint64_t frame, bool ok);
+    void w5_summary(uint64_t frames);
+    void w5_release();
+    W5Tally w5_tally() const;
+    int w5_backend_of(uint64_t frame) const;
+
+    W5Settings w5Settings_;
+    W5Pending w5Pending_;
+    W5Backend w5b_[2];
+    W5Census w5Census_, w5CensusSince_;
+    W5LeftOut w5Left_;
+    std::string w5Why_;
+    bool w5NvidiaThere_ = false, w5Ab_ = false, w5RefusedTest_ = false, w5FirstRedrawSaid_ = false;
+    bool w5SwitchSaid_ = false, w5FailSaid_ = false;
+    uint64_t w5Switches_ = 0, w5FellBackFrame_ = 0, w5AfterFallBack_ = 0;
+    int w5FrameBackend_ = 0;      // the backend of the frame being drawn
+    double w5CpuMark_ = 0;        // w1c_.cpuMs at the frame's start
+    int64_t w5SceneStart_ = 0;    // QueryPerformanceCounter at an eye's scene part's start (0: none open)
+    double w5SceneCpuFrame_ = 0;  // this frame's scene parts' wall time so far
+    uint64_t w5FrameNo_[1024] = {};
+    uint8_t w5FrameBk_[1024] = {};
+    std::vector<std::pair<void*, ID3D11RasterizerState*>> w5Raster_;  // the game's state -> ours with the scissor on
     // ---- W2 (mod_w2.cpp) ----
     // One tracker eye's geometry this frame: the view it is, its edges and the focus box's (tangents), the focus picture's
     // rectangle on the eye, the focus viewport in the room, the twins' remap and the pixel remap, the fit's rectangle.
@@ -846,6 +894,8 @@ private:
         // the pair the measure compared (A over its region, B the focus picture), saved if it fails (kept until read).
         int kind = 0;
         int eye = -1;  // the game's eye the measured view is (W4's split)
+        uint64_t sig = 0;  // W4's replay check: the chain's signature (w4_chain_signature) it proves or refuses
+        bool known = true; // ... a chain of known shaders (else found by structure)
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
@@ -888,6 +938,14 @@ private:
         DXGI_FORMAT inputView = DXGI_FORMAT_UNKNOWN;  // the format the pass reads its input with
         void* target = nullptr;                        // its render target 0's texture (compared only)
         DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
+        bool box = false;  // 0.8.0: the resolve as the game's ResolveSubresource (W4's own box average of the samples)
+        W4By by = W4By::None;
+    };
+    // 0.8.0: a ResolveSubresource of the eye's widened scene colour this frame (before its post): the chain's resolve.
+    struct W4HwResolve {
+        uint64_t frame = UINT64_MAX;
+        void* dst = nullptr;  // compared only
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, texFormat = DXGI_FORMAT_UNKNOWN;
     };
     // A texture of W4's: a role's output at the focus view's size (or the check's), its views by format.
     struct W4Img {
@@ -920,6 +978,13 @@ private:
     void w4_after_tone(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
     void w4_after_final(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
     void w4_fall_back(int eye, const std::string& why);
+    // 0.8.0: the game's ResolveSubresource of the eye's scene colour (on_resolve_replace); a draw's facts for w4_match;
+    // the chain reset for an eye's post (the hardware resolve seeded); a replay check's verdict on a chain by structure.
+    void w4_note_resolve(void* dst, uint32_t format);
+    bool w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int eye, W4DrawFacts& d);
+    void w4_chain_reset(int eye);
+    void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m);
+    bool w4_wants_check() const;
     // w2_atlas's part: view `v`'s focus picture from eye `e`'s replay into W2's focus final (true), or not this frame.
     bool w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g);
     void w4_check_measure(ID3D11DeviceContext* d, int v, int e, const W2Eye& g, ID3D11ShaderResourceView* atlas,
@@ -959,6 +1024,10 @@ private:
     ID3D11PixelShader* w4Probe5Ps_ = nullptr;
     ID3D11PixelShader* w4Probe4Ps_ = nullptr;
     ID3D11PixelShader* w4CopyPs_ = nullptr;
+    ID3D11PixelShader* w4BoxPs_ = nullptr;          // 0.8.0: the box resolve (the hardware resolve's replay)
+    ID3D11ShaderResourceView* w4MsSrv_ = nullptr;   // ... its view of the eye's widened multisampled scene colour
+    void* w4MsSrvFor_ = nullptr;
+    DXGI_FORMAT w4MsSrvFormat_ = DXGI_FORMAT_UNKNOWN;
     ID3D11Buffer* w4VsCb_ = nullptr;
     ID3D11Buffer* w4RemapCb_ = nullptr;
     ID3D11RasterizerState* w4Raster_ = nullptr;
@@ -967,8 +1036,18 @@ private:
     bool w4ChainSaid_ = false, w4ProbeSaid_[2] = {};
     struct W4Counts {
         uint64_t views = 0, replayed = 0, fellBack = 0, checks = 0, gpuFrames = 0, frames = 0;
+        uint64_t hardwareResolves = 0, byStructure = 0;
         double gpuMs = 0, cpuMs = 0;
     } w4c_, w4Since_;
+    W4HwResolve w4Hw_[2];
+    int w4Latest_ = -1;                 // the last role seen in the current eye's post
+    W4Reasons w4Reasons_;               // why focus pictures took the transfer, counted (0.8.0)
+    std::string w4Why_[2];              // eye e's reason this frame (w4_fall_back), with its frame
+    uint64_t w4WhyFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    uint64_t w4DoneSig_[2] = {};        // the chain eye e's replay ran with (its signature), known shaders or not
+    bool w4DoneKnown_[2] = {true, true};
+    bool w4DoneHw_[2] = {};
+    std::vector<uint64_t> w4Proven_, w4Refused_;  // chains by structure a replay check proved / refused this session
     W3Compares w4Judge_, w4Check_;
     uint64_t w4SavedFails_ = 0;
     // The split: the latest measures by frame, view (and the scene's by eye), joined into one line when all are in.

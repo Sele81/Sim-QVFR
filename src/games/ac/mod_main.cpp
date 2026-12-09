@@ -23,6 +23,12 @@
 // replayed on the focus view (each eye's post passes recognised, their pixel shaders run again at the focus view's size
 // with the eye's glare, exposure and dither), W3's transfer only where the chain isn't the known one.
 //
+// 0.8.0: W4's passes recognised by their structure where the shaders aren't the known ones (proven by a replay check
+// before they're shown), the game's ResolveSubresource taken as the resolve, every fall-back reason counted; W3's focus
+// compare tells detail from look. Stage W5 (ac_w5, default 0; mod_w5_logic.h): instancing ready for the headset: what it
+// can't double redrawn for the second view, every scene draw counted by kind and way, the ones left to the eye alone
+// named, the backend A/B (ac_w5_ab_frames) and the same-session fallback test (ac_w5_refuse_after).
+//
 // Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
@@ -41,7 +47,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.7.0";
+constexpr const char* kVersion = "0.8.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -213,9 +219,14 @@ public:
                                      w3.follow ? 1 : 0, w3.roomCapMiB, w3.roomCapMiB ? "" : " (automatic)",
                                      w3.on && !w2.on ? " (ac_w2 is 0: W3 needs it, so W3 is off)" : ""));
             const acmod::W4Settings& w4 = w0_.w4_settings();
-            log(acmod::printf_string("ac: W4: ac_w4 %d%s%s", w4.on ? 1 : 0,
+            log(acmod::printf_string("ac: W4: ac_w4 %d, ac_w4_structure %d%s%s", w4.on ? 1 : 0, w4.structure ? 1 : 0,
                                      w4.shaders.empty() ? "" : (", ac_w4_shaders " + w4.shaders).c_str(),
                                      w4.on && !w2.on ? " (ac_w2 is 0: W4 needs it, so W4 is off)" : ""));
+            const acmod::W5Settings& w5 = w0_.w5_settings();
+            log(acmod::printf_string("ac: W5: ac_w5 %d, ac_w5_redraw %d, ac_w5_ab_frames %u, ac_w5_refuse_after %llu%s",
+                                     w5.on ? 1 : 0, w5.redraw ? 1 : 0, w5.abFrames,
+                                     static_cast<unsigned long long>(w5.refuseAfter),
+                                     w5.on && !w1.on ? " (ac_w1 is 0: W5 needs it, so W5 is off)" : ""));
         });
         return ok;
     }
@@ -306,7 +317,10 @@ private:
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
         std::string w4Shaders;
         sqvfr::setting(host_, "ac_w4_shaders", w4Shaders);
-        w0_.configure_w4(acmod::w4_settings(toggle("ac_w4"), w4Shaders));
+        w0_.configure_w4(acmod::w4_settings(toggle("ac_w4"), w4Shaders, toggle("ac_w4_structure")));
+        w0_.configure_w5(acmod::w5_settings(toggle("ac_w5"), toggle("ac_w5_redraw"),
+                                            sqvfr::setting_int(host_, "ac_w5_ab_frames", -1),
+                                            sqvfr::setting_int(host_, "ac_w5_refuse_after", -1)));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.

@@ -569,7 +569,7 @@ endif()
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
-  src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
+  src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1253,6 +1253,14 @@ target_link_libraries(ac_w3_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
 target_include_directories(ac_w4_test PRIVATE src src/mod_api)
 target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W5 (mod 0.8.0): W5's pure parts (tests/ac_w5_test.cpp): its settings, the A/B's blocks, the census and the
+# left-out draws, the second view's viewport for a redraw, the verdict (PASS, and CHECK on any draw left to the eye alone,
+# a failed compare per backend, an A/B or refusal test that didn't happen); W4's structural rule on synthetic chain
+# variants (another build of each pass, the hardware resolve, the DOF/extra-effect pass, post-processing off), and its
+# fall-back reasons counted.
+sim_qvfr_test(ac_w5_test tests/ac_w5_test.cpp)
+target_include_directories(ac_w5_test PRIVATE src src/mod_api)
+target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
 # Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a
 # brightness pass, YEBIS's input, a half-size glare, the tone pass from a vertex buffer, the final's fade) with the HUD
 # drawn in the scene: the focus picture by the replayed post against the chain run on a true focus-density render, W3's

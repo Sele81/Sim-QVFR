@@ -134,6 +134,7 @@ void W0::w1_session_start() {
         w1Settings_.viewsPerDraw ? "on and off around each doubled draw (ac_w1_views_per_draw 1)"
                                  : "kept on across a run of doubled draws",
         w1Settings_.ab ? "every 20th frame" : "none", w1Settings_.compareEvery));
+    w5_session_start(instancedTwins, backend);
 }
 
 void W0::w1_release() {
@@ -179,6 +180,11 @@ void W0::w1_session_end() {
     uint64_t skipped = 0;
     for (uint64_t k : w1c_.skips)
         skipped += k;
+    if (w5Settings_.on && w1Settings_.on && w1c_.frames) {
+        bool w5Pass = false;
+        log(w5_verdict(w5_tally(), w5Pass) + " [at the session's end]");
+    }
+    w5_release();
     if (w1Settings_.on && !w2Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
         bool pass = false;
         log(w1_verdict(w1_tally(), pass) + " [at the session's end]");
@@ -205,6 +211,7 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     if (!w1Timings_.empty())
         w1_read_timings(context);
     w1_collect(context);
+    w5_frame(context);  // (W5: the frame's backend, the A/B's switch, the last frame's CPU per backend)
     const uint64_t sceneFrame = counts_.sceneFrames + 1;  // the session's scene frame this one is (when it has eyes)
     const uint32_t every = std::max(1u, w1Settings_.compareEvery);
     w1CompareFrame_ = sceneFrame % every == every / 2;
@@ -248,6 +255,7 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     t->ended = false;
     t->frame = current_;
     t->on = !w1OffFrame_;
+    t->backend = w1Nvidia_ ? kW5Nvidia : kW5Instancing;
     std::memset(t->stamped, 0, sizeof(t->stamped));
     context->Begin(t->disjoint);
     w1Timing_ = t;
@@ -264,8 +272,10 @@ void W0::w1_eye_start(ID3D11DeviceContext* context) {
     if (!w1Settings_.on)
         return;
     const int e = tracker_.eye();
-    if (e == 0 || e == 1)
+    if (e == 0 || e == 1) {
         w1_stamp(context, e * 2);
+        w5_scene_cpu(true);
+    }
 }
 
 void W0::w1_read_timings(ID3D11DeviceContext* context) {
@@ -324,6 +334,10 @@ void W0::w1_read_timings(ID3D11DeviceContext* context) {
         if (all && ts[1] >= ts[0] && ts[3] >= ts[2]) {
             const double ms = static_cast<double>((ts[1] - ts[0]) + (ts[3] - ts[2])) * 1000.0 /
                               static_cast<double>(dj.Frequency);
+            if (t.on && (t.backend == kW5Nvidia || t.backend == kW5Instancing)) {
+                w5b_[t.backend].gpuMs += ms;
+                ++w5b_[t.backend].gpuFrames;
+            }
             for (W1Counts* c : {&w1c_, &w1Since_}) {
                 if (t.on) {
                     c->gpuOn += ms;
@@ -383,6 +397,11 @@ bool W0::w1_candidate() const {
 bool W0::w1_views_on(ID3D11DeviceContext* context) {
     if (w1ViewsOn_)
         return true;
+    // W5's fallback test (ac_w5_refuse_after): NVIDIA's two views "refused" at the first doubled draw past that frame.
+    if (w5Settings_.on && w5Settings_.refuseAfter && w1c_.frames > w5Settings_.refuseAfter) {
+        w5RefusedTest_ = true;
+        return false;
+    }
     if (!has_two_views(host_) || host_->nvapi_set_two_views(context, 1, 1, 0) != 0)
         return false;
     w1ViewsOn_ = true;
@@ -434,8 +453,11 @@ W1Skip W0::w1_vertex(ID3D11DeviceContext*, ID3D11VertexShader* vs, ID3D11VertexS
         char name[17] = "?";
         if (info.identified)
             sqvfr::multi_view_shader_name(info.hash, name);
-        log(printf_string("W1 (session %u): eye %d's scene draws with vertex shader %s (%p) go into the eye alone: %s",
+        log(printf_string("W1 (session %u): eye %d's scene draws with vertex shader %s (%p) have no twin (%s): %s",
                           sessions_, tracker_.eye(), name, static_cast<const void*>(vs),
+                          w5_redraw_wanted(unseen ? W1Skip::VsUnseen : W1Skip::VsRefused)
+                              ? "W5 redraws them for the second view"
+                              : "they go into the eye alone",
                           unseen ? "made before the service saw the device (no twin can exist)"
                           : instanced ? "no instanced twin (the service refused it: its \"lmu mvr probe: vertex shader "
                                         "<hash>\" line says why)"
@@ -540,6 +562,7 @@ void W0::w1_pixel(ID3D11DeviceContext* context, W1Saved& s) {
 }
 
 void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
+    w5Pending_ = W5Pending();
     if (!w1Settings_.on || !w1Widened_)
         return;
     if (!w1_candidate()) {
@@ -553,6 +576,21 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         ++w1c_.skips[static_cast<uint32_t>(why)];
         ++w1Since_.skips[static_cast<uint32_t>(why)];
         w1_views_off(context);
+        if (why != W1Skip::OffFrame)
+            w5_count(context, entry, W5Way::EyeAlone, why);
+        const double ms = since_ms(t0);
+        w1c_.cpuMs += ms;
+        w1Since_.cpuMs += ms;
+    };
+    // W5: a draw the backend can't double, drawn again for the second view alone once the game's own went on
+    // (draw_call_after: w5_redraw); NVIDIA's two views off for both. Counted there (redrawn, or eye alone if it can't).
+    const auto redraw = [&](W1Skip why) {
+        w1_views_off(context);
+        w5Pending_.on = true;
+        w5Pending_.entry = entry;
+        w5Pending_.why = why;
+        w5Pending_.vs = w5_vs_hash(context);
+        w5Pending_.backend = w1Nvidia_ ? kW5Nvidia : kW5Instancing;
         const double ms = since_ms(t0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
@@ -572,7 +610,9 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         return skipped(W1Skip::NoBackend);
     }
     const bool instanced = !w1Nvidia_;
-    if (instanced && !w1_instancing_doubles(entry))
+    // Instancing doubles the four direct draws only (an indirect draw's or DrawAuto's instance count isn't ours).
+    const bool notDoubled = instanced && !w1_instancing_doubles(entry);
+    if (notDoubled && !w5_redraw_wanted(W1Skip::Indirect))
         return skipped(W1Skip::Indirect);
     if (swapped_ || scaleDraw_ || stretchDraw_ || !unseenSwaps_.empty())
         return skipped(W1Skip::PixelSwapped);
@@ -589,14 +629,19 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         drop(gs);
         drop(hs);
         drop(ds);
-        if (stages)
+        if (stages) {
+            if (w5_redraw_wanted(W1Skip::Stages))
+                return redraw(W1Skip::Stages);
             return skipped(W1Skip::Stages);
+        }
     }
     D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
     UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetViewports(&nv, vps);
     if (nv != 1)
         return skipped(W1Skip::Viewports);
+    if (notDoubled)
+        return redraw(W1Skip::Indirect);
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
     const uint64_t vsGen = service_count(host_, SQVFR_MVS_COUNT_SHADER_GENERATION),
                    psGen = service_count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION);
@@ -627,11 +672,15 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
     ID3D11VertexShader* twin = nullptr;
     if (const W1Skip why = w1_vertex(context, s.vs, twin, instanced); why != W1Skip::None) {
         let_go();
+        if (w5_redraw_wanted(why))
+            return redraw(why);
         return skipped(why);
     }
     if (instanced) {
         if (const W1Skip why = w1_layout(context, s); why != W1Skip::None) {
             let_go();
+            if (w5_redraw_wanted(why))
+                return redraw(why);
             return skipped(why);
         }
     }
@@ -639,14 +688,27 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         let_go();
         return skipped(W1Skip::NoBackend);
     }
-    // NVIDIA's two views first (a refusal leaves the game's state untouched: instancing from the next draw on).
+    // NVIDIA's two views first. A refusal leaves the game's state untouched: instancing from this draw on (W5: the same
+    // draw by instancing, so no draw is lost to the eye alone; before W5, from the next draw on).
     if (!instanced && !w1_views_on(context)) {
         let_go();
         w1Nvidia_ = false;
         w1FellBack_ = true;
-        log(printf_string("W1 (session %u): NVIDIA's two views REFUSED at eye %d's scene draw: %s from the next draw on",
-                          sessions_, tracker_.eye(),
-                          instancedTwins ? "instancing" : "the eye alone (no instanced twins either)"));
+        w5FellBackFrame_ = current_;
+        log(printf_string("W1 (session %u, frame %llu): NVIDIA's two views REFUSED at eye %d's scene draw%s: %s",
+                          sessions_, static_cast<unsigned long long>(current_), tracker_.eye(),
+                          w5RefusedTest_ ? " (on purpose: ac_w5_refuse_after)" : "",
+                          instancedTwins ? (w5Settings_.on ? "instancing from this draw on (this draw too)"
+                                                           : "instancing from the next draw on")
+                                         : "the eye alone (no instanced twins either)"));
+        if (instancedTwins && w5Settings_.on) {
+            --w1c_.sceneDraws;
+            --w1Since_.sceneDraws;
+            const double ms = since_ms(t0);
+            w1c_.cpuMs += ms;
+            w1Since_.cpuMs += ms;
+            return w1_before(context, entry);  // (instancing now: no NVIDIA's again)
+        }
         return skipped(W1Skip::NvapiFailed);
     }
     // The game's state kept; the twin, two viewports (and scissors), the remap and the pixel twin bound.
@@ -690,6 +752,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
     w1Draw_ = true;
     ++w1c_.doubled;
     ++w1Since_.doubled;
+    w5_count(context, entry, W5Way::Doubled, W1Skip::None);
     if (!w1FirstSaid_) {
         w1FirstSaid_ = true;
         log(printf_string("W1 (session %u): the first doubled draw: eye %d, entry %d, %s; viewport %g,%g %gx%g -> and %g,%g "
@@ -779,8 +842,10 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
     if (!w1Settings_.on)
         return;
     const int e = tracker_.eye();
-    if (e == 0 || e == 1)
+    if (e == 0 || e == 1) {
         w1_stamp(context, e * 2 + 1);
+        w5_scene_cpu(false);
+    }
     if (!sceneWide_.widened || !sceneResource_ || w1OffFrame_)
         return;
     if (w2Settings_.on)

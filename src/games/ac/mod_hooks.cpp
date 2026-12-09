@@ -15,7 +15,7 @@ namespace {
 std::atomic<W0*> g_w0{nullptr};
 std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
-std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2): W0 takes draw_call_after too
+std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -159,7 +159,9 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.viewports = w0 ? t_viewports : nullptr;
     // W4 (ac_w4 with ac_w2): after each draw with all its arguments (its replay redraws the game's tone pass and final
     // once into a 2x2 probe). Off: as before.
-    const bool w4 = w0 && w0->w4_settings().on && w0->w2_settings().on;
+    // W5 (ac_w5 with ac_w1): the redraw of a scene draw the backend can't double, right after the game's own.
+    const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
+                           (w0->w5_settings().on && w0->w1_settings().on));
     g_w4.store(w4, std::memory_order_release);
     o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
     o.unmap = probe ? t_unmap : nullptr;

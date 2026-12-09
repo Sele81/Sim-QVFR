@@ -2,7 +2,8 @@
 // view. Built with the SDK alone.
 //
 // The frame, on the game's render thread (each eye's post, after each of its draws: draw_call_after):
-//  - a draw whose pixel shader is one of the chain's (by its identity, the service's hash): recorded (its shader, its
+//  - a draw whose pixel shader is one of the chain's (by its identity, the service's hash; 0.8.0: or by its structure,
+//    w4_match; the game's ResolveSubresource of the eye's scene colour before the post seeds the resolve): recorded (its shader, its
 //    constant buffers copied, its samplers and shader resources, the slot its input sits in: the output of the pass
 //    before; the resolve's: the eye's multisampled scene colour);
 //  - after the eye's tone pass: a 2x2 probe draw of the game's own vertex shader and vertices (its interpolants over
@@ -119,6 +120,19 @@ ProbeOut Probe4(linear float2 t0 : TEXCOORD0, noperspective float2 t1 : TEXCOORD
 }
 Texture2D<float4> src : register(t0);
 float4 Copy(float4 p : SV_Position) : SV_Target { return src.Load(int3(p.xy, 0)); }
+// 0.8.0: the resolve the game did with ResolveSubresource (a box average of the samples, as W0 does it for the eye's
+// part), over the focus view: the target's pixel p averages the samples of the eye's widened multisampled scene colour at
+// p + F.xy (the room's focus viewport; the eye's own pixels for the check).
+Texture2DMS<float4> msIn : register(t4);
+float4 BoxResolve(float4 p : SV_Position) : SV_Target {
+    uint w, h, n;
+    msIn.GetDimensions(w, h, n);
+    int2 q = int2(p.xy + F.xy);
+    float4 s = 0;
+    for (uint i = 0; i < n; ++i)
+        s += msIn.Load(q, i);
+    return s / max(n, 1);
+}
 )";
 
 bool w4_compile(const char* entry, const char* profile, ID3DBlob** out) {
@@ -181,9 +195,19 @@ void W0::w4_session_start() {
     w4ProbeSaid_[0] = w4ProbeSaid_[1] = false;
     w4ChainEye_ = -1;
     w4ChainFrame_ = UINT64_MAX;
+    w4Latest_ = -1;
+    w4Reasons_ = W4Reasons();
+    w4Proven_.clear();
+    w4Refused_.clear();
     for (int e = 0; e < 2; ++e) {
         w4ToneDone_[e] = false;
         w4Done_[e] = w4CheckDone_[e] = UINT64_MAX;
+        w4Hw_[e] = W4HwResolve();
+        w4Why_[e].clear();
+        w4WhyFrame_[e] = UINT64_MAX;
+        w4DoneSig_[e] = 0;
+        w4DoneKnown_[e] = true;
+        w4DoneHw_[e] = false;
     }
     if (!w4Settings_.on)
         return;
@@ -195,12 +219,19 @@ void W0::w4_session_start() {
         "post passes recognised by their pixel shaders (%s%s), each replayed at the focus view's size with the constants it "
         "had at the eye's draw, the tone pass reading the eye's own glare, exposure and dither where the eye reads them "
         "(its interpolants probed from the game's own vertex shader), the final with the game's fades; W3's compares "
-        "judge it, the replay on the eye's own scene checks it on the compare frames%s; an eye whose chain isn't the one "
-        "known takes W3's transfer that frame (said once a reason)",
+        "judge it, the replay on the eye's own scene checks it on the compare frames%s; %s; a game ResolveSubresource of "
+        "the eye's scene colour before its post taken as the resolve (W4's box average, as the game's); an eye whose "
+        "chain can't be replayed takes W3's transfer that frame (each reason counted, its first frame said)",
         sessions_, w4Live_.load() ? "" : ", off live now", table.c_str(),
         w4ShadersBad_ ? printf_string("; ac_w4_shaders refused: %s, the game's kept", w4ShadersWhy_.c_str()).c_str()
                       : (w4Settings_.shaders.empty() ? "" : "; from ac_w4_shaders"),
-        settings_.save ? "; ac_save 1: a failing compare's pictures saved (3 a session at most)" : ""));
+        settings_.save ? "; ac_save 1: a failing compare's pictures saved (3 a session at most)" : "",
+        w4Settings_.structure
+            ? "passes whose shader isn't a known one recognised by their structure (ac_w4_structure 1: the resolve reads "
+              "the eye's multisampled scene colour with ld2dms into a float target; then each full-screen pass of the "
+              "eye's size reading the chain's latest output: brightness, input, the tone pass into 8 bits, the final into "
+              "the eye's final), such a chain shown only once a replay check proves it"
+            : "the known shaders only (ac_w4_structure 0)"));
     if (!w2Settings_.on)
         log("W4 (session): ac_w2 is 0: W4 replays the post on W2's focus view, so it is off this session");
 }
@@ -250,6 +281,10 @@ void W0::w4_release() {
     drop(w4Probe5Ps_);
     drop(w4Probe4Ps_);
     drop(w4CopyPs_);
+    drop(w4BoxPs_);
+    drop(w4MsSrv_);
+    w4MsSrvFor_ = nullptr;
+    w4MsSrvFormat_ = DXGI_FORMAT_UNKNOWN;
     drop(w4VsCb_);
     drop(w4RemapCb_);
     drop(w4Raster_);
@@ -287,16 +322,17 @@ bool W0::w4_tools() {
     w4ToolsTried_ = true;
     if (!device_ || !make_check_tools() || !w2_tools())
         return false;
-    ID3DBlob *posUv = nullptr, *tex = nullptr, *p5 = nullptr, *p4 = nullptr, *copy = nullptr;
+    ID3DBlob *posUv = nullptr, *tex = nullptr, *p5 = nullptr, *p4 = nullptr, *copy = nullptr, *box = nullptr;
     bool ok = w4_compile("VsPosUv", "vs_5_0", &posUv) && w4_compile("VsTex", "vs_5_0", &tex) &&
               w4_compile("Probe5", "ps_5_0", &p5) && w4_compile("Probe4", "ps_5_0", &p4) &&
-              w4_compile("Copy", "ps_5_0", &copy);
+              w4_compile("Copy", "ps_5_0", &copy) && w4_compile("BoxResolve", "ps_5_0", &box);
     ok = ok && SUCCEEDED(device_->CreateVertexShader(posUv->GetBufferPointer(), posUv->GetBufferSize(), nullptr, &w4VsPosUv_)) &&
          SUCCEEDED(device_->CreateVertexShader(tex->GetBufferPointer(), tex->GetBufferSize(), nullptr, &w4VsTex_)) &&
          SUCCEEDED(device_->CreatePixelShader(p5->GetBufferPointer(), p5->GetBufferSize(), nullptr, &w4Probe5Ps_)) &&
          SUCCEEDED(device_->CreatePixelShader(p4->GetBufferPointer(), p4->GetBufferSize(), nullptr, &w4Probe4Ps_)) &&
-         SUCCEEDED(device_->CreatePixelShader(copy->GetBufferPointer(), copy->GetBufferSize(), nullptr, &w4CopyPs_));
-    for (ID3DBlob* b : {posUv, tex, p5, p4, copy})
+         SUCCEEDED(device_->CreatePixelShader(copy->GetBufferPointer(), copy->GetBufferSize(), nullptr, &w4CopyPs_)) &&
+         SUCCEEDED(device_->CreatePixelShader(box->GetBufferPointer(), box->GetBufferSize(), nullptr, &w4BoxPs_));
+    for (ID3DBlob* b : {posUv, tex, p5, p4, copy, box})
         if (b)
             b->Release();
     if (ok) {
@@ -376,6 +412,8 @@ ID3D11ShaderResourceView* W0::w4_view(W4Img& img, DXGI_FORMAT format) {
 // ---- The passes ----
 
 void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
+    if (w5Pending_.on)  // W5: the second view of a scene draw the backend couldn't double
+        w5_redraw(static_cast<ID3D11DeviceContext*>(c), call);
     if (!w4Settings_.on || !w2Settings_.on || !device_ || !w4Live_.load(std::memory_order_relaxed))
         return;
     if (tracker_.phase() != Phase::Post)
@@ -387,21 +425,36 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
-    if (w4ChainEye_ != e || w4ChainFrame_ != current_) {
-        w4_drop_passes();
-        w4ChainEye_ = e;
-        w4ChainFrame_ = current_;
-        w4PostDraws_ = 0;
-    }
+    if (w4ChainEye_ != e || w4ChainFrame_ != current_)
+        w4_chain_reset(e);
     const uint32_t order = w4PostDraws_++;
     ID3D11PixelShader* ps = nullptr;
     context->PSGetShader(&ps, nullptr, nullptr);
     if (ps) {
         const PsInfo& info = ps_info(ps);
-        const int role = info.identified ? w4_role_of(w4Shaders_, info.hash) : -1;
+        // The known shaders first (no state read); else, with ac_w4_structure, the pass's structure (w4_match).
+        int role = info.identified ? w4_role_of(w4Shaders_, info.hash) : -1;
+        W4By by = role >= 0 ? W4By::Hash : W4By::None;
+        if (role >= 0 && w4Chain_.seen[role])
+            role = -1;
+        else if (role < 0 && by == W4By::None && w4Settings_.structure &&
+                 !w4Chain_.seen[static_cast<int>(W4Role::Final)]) {  // (the chain complete: no state read after it)
+            W4DrawFacts d;
+            if (w4_facts(context, info, e, d)) {
+                const W4Match m = w4_match(w4Chain_, w4Latest_, d, w4Shaders_, true);
+                role = m.role;
+                by = m.by;
+                if (!m.miss.empty() && w4Chain_.miss.empty())
+                    w4Chain_.miss = m.miss;
+            }
+        }
         if (role >= 0 && !w4Chain_.seen[role]) {
             w4_record(context, static_cast<W4Role>(role), e, ps, info);
+            w4Pass_[role].by = by;
+            w4Chain_.by[role] = by;
+            w4Chain_.hash[role] = info.identified ? info.hash : reinterpret_cast<uintptr_t>(ps);
             w4Chain_.order[role] = static_cast<int>(order);
+            w4Latest_ = role;
             w4EyeChain_[e] = w4Chain_;
             if (role == static_cast<int>(W4Role::Tone))
                 w4_after_tone(context, e, call);
@@ -413,6 +466,144 @@ void W0::on_draw_call_after(void* c, const SqvfrDrawCall* call) {
     const double ms = w4_ms_since(t0);
     w4c_.cpuMs += ms;
     w4Since_.cpuMs += ms;
+}
+
+// An eye's post starts (its first draw seen this frame): the chain dropped; a ResolveSubresource of the eye's scene colour
+// this frame (before the post) seeds the resolve.
+void W0::w4_chain_reset(int e) {
+    w4_drop_passes();
+    w4ChainEye_ = e;
+    w4ChainFrame_ = current_;
+    w4PostDraws_ = 0;
+    w4Latest_ = -1;
+    w4EyeChain_[e] = W4ChainSeen();
+    const W4HwResolve& h = w4Hw_[e];
+    if (h.frame != current_ || !h.dst)
+        return;
+    const int r = static_cast<int>(W4Role::Resolve);
+    W4Pass& p = w4Pass_[r];
+    p = W4Pass();
+    p.seen = true;
+    p.eye = e;
+    p.frame = current_;
+    p.box = true;
+    p.by = W4By::HardwareResolve;
+    p.inputSlot = 4;  // (W4's box resolve reads the multisampled scene colour at t4)
+    p.target = h.dst;
+    p.targetFormat = h.texFormat;
+    p.rtvFormat = h.format;
+    w4Chain_.seen[r] = true;
+    w4Chain_.order[r] = -1;
+    w4Chain_.linked[r] = h.format != DXGI_FORMAT_UNKNOWN && h.texFormat != DXGI_FORMAT_UNKNOWN;
+    w4Chain_.by[r] = W4By::HardwareResolve;
+    w4Chain_.hash[r] = 0;
+    w4Latest_ = r;
+    w4EyeChain_[e] = w4Chain_;
+}
+
+// The game's ResolveSubresource of the eye's widened scene colour (W0 replaced it with its own resolve of the eye's part).
+void W0::w4_note_resolve(void* dst, uint32_t format) {
+    if (!w4Settings_.on || !w2Settings_.on || !dst)
+        return;
+    const int e = tracker_.eye();
+    if (e < 0 || e > 1)
+        return;
+    W4HwResolve& h = w4Hw_[e];
+    h.frame = current_;
+    h.dst = dst;
+    h.format = static_cast<DXGI_FORMAT>(format);
+    h.texFormat = DXGI_FORMAT_UNKNOWN;
+    auto* r = static_cast<ID3D11Resource*>(dst);
+    ID3D11Texture2D* t = nullptr;
+    if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t) {
+        D3D11_TEXTURE2D_DESC td = {};
+        t->GetDesc(&td);
+        if (td.SampleDesc.Count == 1)
+            h.texFormat = td.Format;
+        t->Release();
+    }
+}
+
+namespace {
+W4Target w4_target_kind(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT: return W4Target::Float;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return W4Target::Unorm8;
+        default: return W4Target::Other;
+    }
+}
+}  // namespace
+
+// What w4_match needs of the draw just made: false when the draw has no render target (nothing to recognise).
+bool W0::w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int e, W4DrawFacts& d) {
+    ID3D11RenderTargetView* rtv = nullptr;
+    context->OMGetRenderTargets(1, &rtv, nullptr);
+    if (!rtv)
+        return false;
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+    rtv->GetDesc(&rd);
+    ID3D11Resource* res = nullptr;
+    rtv->GetResource(&res);
+    rtv->Release();
+    D3D11_TEXTURE2D_DESC td = {};
+    ID3D11Texture2D* t = nullptr;
+    if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t) {
+        t->GetDesc(&td);
+        t->Release();
+    }
+    void* target = res;
+    drop(res);
+    if (!td.Width)
+        return false;
+    d.psKnown = info.identified;
+    d.psHash = info.hash;
+    d.facts = info.facts;
+    d.hasPosTwin = info.posTwin != nullptr;
+    const uint32_t W = offeredW_.load(), H = offeredH_.load();
+    d.targetEyeSize = td.Width == W && td.Height == H;
+    d.targetSingle = td.SampleDesc.Count == 1;
+    d.target = w4_target_kind(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
+    d.eyeFinalKnown = w2FinalOf_[e] != nullptr;
+    d.targetIsEyeFinal = d.eyeFinalKnown && target == w2FinalOf_[e];
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&nv, vps);
+    d.fullScreen = nv == 1 && vps[0].TopLeftX == 0 && vps[0].TopLeftY == 0 &&
+                   vps[0].Width == static_cast<float>(td.Width) && vps[0].Height == static_cast<float>(td.Height);
+    // The quick ones first: a pass that can't be a link reads no shader resource here.
+    if (!d.targetEyeSize || !d.targetSingle || !d.fullScreen)
+        return true;
+    const void* latest = w4Latest_ >= 0 ? w4Pass_[w4Latest_].target : nullptr;
+    ID3D11ShaderResourceView* srvs[16] = {};
+    context->PSGetShaderResources(0, 16, srvs);
+    for (int s = 0; s < 16; ++s) {
+        if (!srvs[s])
+            continue;
+        const bool declared = !info.resourcesKnown || (info.declared[s / 32] >> (s % 32) & 1u);
+        ID3D11Resource* r = nullptr;
+        srvs[s]->GetResource(&r);
+        if (declared && r) {
+            if (r == sceneResource_ && d.sceneMsSlot < 0)
+                d.sceneMsSlot = s;
+            if (latest && r == latest && d.chainSlot < 0)
+                d.chainSlot = s;
+        }
+        drop(r);
+        drop(srvs[s]);
+    }
+    return true;
 }
 
 void W0::w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11PixelShader* ps, const PsInfo& info) {
@@ -581,9 +772,48 @@ bool W0::w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* 
 
 bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe) {
     const W4RoleFacts f = w4_role_facts(role);
-    if (!p.seen || !p.ps || (role == W4Role::Resolve && !p.twin) || p.inputSlot < 0 ||
+    const bool box = role == W4Role::Resolve && p.box;
+    if (!p.seen || (!p.ps && !box) || (role == W4Role::Resolve && !p.twin && !box) || p.inputSlot < 0 ||
         !w4_image(out, geo.w, geo.h, p.targetFormat, p.rtvFormat))
         return false;
+    if (box) {
+        // The game's ResolveSubresource as W4's box average over the focus view (W0 resolved the eye's part alike).
+        if (!w4BoxPs_ || !sceneResource_)
+            return false;
+        if (!w4MsSrv_ || w4MsSrvFor_ != sceneResource_ || w4MsSrvFormat_ != p.rtvFormat) {
+            drop(w4MsSrv_);
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = p.rtvFormat;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+            if (FAILED(device_->CreateShaderResourceView(static_cast<ID3D11Resource*>(sceneResource_), &sd, &w4MsSrv_)))
+                w4MsSrv_ = nullptr;
+            w4MsSrvFor_ = sceneResource_;
+            w4MsSrvFormat_ = p.rtvFormat;
+        }
+        if (!w4MsSrv_)
+            return false;
+        ID3D11DeviceContext* d = deferred_;
+        const float vcb[8] = {geo.msOffset[0], geo.msOffset[1], 0, 0, 0, -1, 0, 0};
+        d->UpdateSubresource(w4VsCb_, 0, nullptr, vcb, 0, 0);
+        d->IASetInputLayout(nullptr);
+        d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d->VSSetShader(w4VsPosUv_, nullptr, 0);
+        d->RSSetState(w4Raster_);
+        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(geo.w), static_cast<float>(geo.h), 0, 1};
+        d->RSSetViewports(1, &vp);
+        d->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        d->OMSetDepthStencilState(nullptr, 0);
+        d->PSSetShader(w4BoxPs_, nullptr, 0);
+        d->PSSetConstantBuffers(0, 1, &w4VsCb_);
+        ID3D11ShaderResourceView* srvs[5] = {nullptr, nullptr, nullptr, nullptr, w4MsSrv_};
+        d->PSSetShaderResources(0, 5, srvs);
+        d->OMSetRenderTargets(1, &out.rtv, nullptr);
+        d->Draw(3, 0);
+        ID3D11ShaderResourceView* none[5] = {};
+        d->PSSetShaderResources(0, 5, none);
+        d->OMSetRenderTargets(0, nullptr, nullptr);
+        return true;
+    }
     ID3D11ShaderResourceView* input = nullptr;
     if (role != W4Role::Resolve) {
         input = in ? w4_view(*in, p.inputView) : nullptr;
@@ -641,16 +871,12 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     return true;
 }
 
+// Eye `eye`'s replay stopped this frame: why (counted and said at the atlas, w4_compose).
 void W0::w4_fall_back(int eye, const std::string& why) {
-    // Not in the session's first frames: the eye tracker learns the frame's shape there (an eye's post is known only at
-    // its hard stop, the 8-bit target, until then), so the chain's first passes look missing.
-    if (w2c_.frames <= kW4WarmUp)
+    if (eye < 0 || eye > 1)
         return;
-    if (std::find(w4Said_.begin(), w4Said_.end(), why) != w4Said_.end() || w4Said_.size() >= 24)
-        return;
-    w4Said_.push_back(why);
-    log(printf_string("W4 (session %u, frame %llu, eye %d): the post not replayed: %s; W3's transfer instead (said once)",
-                      sessions_, static_cast<unsigned long long>(current_), eye, why.c_str()));
+    w4Why_[eye] = why;
+    w4WhyFrame_[eye] = current_;
 }
 
 void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall* call) {
@@ -773,25 +999,69 @@ void W0::w4_after_final(ID3D11DeviceContext* context, int e, const SqvfrDrawCall
     w4DoneW_[e] = geo.w;
     w4DoneH_[e] = geo.h;
     w4CheckDone_[e] = check ? current_ : UINT64_MAX;
-    if (!w4ChainSaid_) {
-        w4ChainSaid_ = true;
+    const uint64_t sig = w4_chain_signature(w4Chain_);
+    w4DoneSig_[e] = sig;
+    w4DoneKnown_[e] = w4_chain_known(w4Chain_);
+    w4DoneHw_[e] = w4Chain_.by[static_cast<int>(W4Role::Resolve)] == W4By::HardwareResolve;
+    // Each distinct chain said once (the first one, the hardware resolve's, one found by structure), at most 8.
+    const std::string sigKey = printf_string("chain %016llx", static_cast<unsigned long long>(sig));
+    if (std::find(w4Said_.begin(), w4Said_.end(), sigKey) == w4Said_.end() && w4Said_.size() < 24) {
+        w4Said_.push_back(sigKey);
         std::string chain;
         for (int r = 0; r < kW4Roles; ++r) {
             const W4Pass& q = w4Pass_[r];
             if (!q.seen)
                 continue;
-            const PsInfo& info = ps_info(q.ps);
+            const std::string name = q.box ? std::string("the game's ResolveSubresource")
+                                           : w4_name_of(w4Chain_.hash[r]) + " " + w4_by_name(q.by);
             chain += printf_string("%s%s %s (input t%d)", chain.empty() ? "" : " -> ", w4_role_name(static_cast<W4Role>(r)),
-                                   w4_name_of(info.hash).c_str(), q.inputSlot);
+                                   name.c_str(), q.inputSlot);
         }
-        w4ChainText_ = chain;
-        log(printf_string("W4 chain (session %u, frame %llu, eye %d): %s; each pass's input the output of the one before "
-                          "(the resolve's the eye's widened multisampled scene colour, replayed by its pixel-position twin "
-                          "over the room); the focus view %ux%u over the eye's %.1f,%.1f %.1fx%.1f; the first focus picture "
-                          "by the game's own post",
-                          sessions_, static_cast<unsigned long long>(current_), e, chain.c_str(), geo.w, geo.h, g.f.x, g.f.y,
-                          g.f.w, g.f.h));
+        if (!w4ChainSaid_)
+            w4ChainText_ = chain;
+        w4ChainSaid_ = true;
+        log(printf_string("W4 chain (session %u, frame %llu, eye %d, %016llx): %s; each pass's input the output of the one "
+                          "before (the resolve's the eye's widened multisampled scene colour, replayed by its pixel-position "
+                          "twin over the room, or W4's box average where the game resolved it with ResolveSubresource); the "
+                          "focus view %ux%u over the eye's %.1f,%.1f %.1fx%.1f; %s",
+                          sessions_, static_cast<unsigned long long>(current_), e, static_cast<unsigned long long>(sig),
+                          chain.c_str(), geo.w, geo.h, g.f.x, g.f.y, g.f.w, g.f.h,
+                          w4DoneKnown_[e] ? "shown at once (known shaders)"
+                                          : "a pass found by STRUCTURE: shown once a replay check (the next compare frame) "
+                                            "proves it, W3's transfer until then"));
     }
+}
+
+// A chain found by structure ran and is neither proven nor refused yet: a check frame every 30 frames until it is.
+bool W0::w4_wants_check() const {
+    if (!w4Settings_.on || !w2Settings_.on || !w3Settings_.on || current_ % 30 != 15)
+        return false;
+    for (int e = 0; e < 2; ++e) {
+        if (w4DoneKnown_[e] || w4Done_[e] == UINT64_MAX || w4Done_[e] + 60 < current_)
+            continue;
+        const uint64_t sig = w4DoneSig_[e];
+        if (std::find(w4Proven_.begin(), w4Proven_.end(), sig) == w4Proven_.end() &&
+            std::find(w4Refused_.begin(), w4Refused_.end(), sig) == w4Refused_.end())
+            return true;
+    }
+    return false;
+}
+
+// A replay check came back for a chain (w3_read): one found by structure is proven by a PASS (shown from then on) or
+// refused by a FAIL before any PASS (W3's transfer for the session).
+void W0::w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m) {
+    if (known || !sig)
+        return;
+    const bool proven = std::find(w4Proven_.begin(), w4Proven_.end(), sig) != w4Proven_.end();
+    const bool refused = std::find(w4Refused_.begin(), w4Refused_.end(), sig) != w4Refused_.end();
+    if (proven || refused)
+        return;
+    (ok ? w4Proven_ : w4Refused_).push_back(sig);
+    log(printf_string("W4: the chain %016llx found by structure %s by its replay check (mean %.2f, 95th percentile %.2f): "
+                      "%s",
+                      static_cast<unsigned long long>(sig), ok ? "PROVEN" : "REFUSED", m.mean, m.p95,
+                      ok ? "its focus pictures shown from now on"
+                         : "W3's transfer for it this session (a pass's input layout or role not the one assumed)"));
 }
 
 // ---- xrEndFrame (w2_atlas) ----
@@ -802,22 +1072,62 @@ bool W0::w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g) {
     ++w4c_.views;
     ++w4Since_.views;
     const bool live = w4Live_.load(std::memory_order_relaxed);
-    if (!live || w4Done_[e] != w2Snap_[e].frame || w4DoneW_[e] != g.fw || w4DoneH_[e] != g.fh || !w4ToolsOk_) {
+    const uint64_t frame = w2Snap_[e].frame;
+    // Why this view takes W3's transfer, if it does: each reason counted (w4Reasons_), its first frame said with what the
+    // eye's post showed that frame.
+    std::string why;
+    const bool warmUp = w2c_.frames <= kW4WarmUp;
+    if (!live)
+        why = "ac_w4 off live";
+    else if (w4Done_[e] != frame && warmUp)
+        why = "the session's first frames (the tracker learning the frame's shape: an eye's post known at its hard stop)";
+    else if (w4Done_[e] != frame && w4WhyFrame_[e] == frame && !w4Why_[e].empty())
+        why = w4Why_[e];
+    else if (w4Done_[e] != frame) {
+        if (w4_chain_ok(w4EyeChain_[e], W4Role::Final, &why))  // (else the chain's own why)
+            why = "the eye's post wasn't replayed this frame";
+    }
+    else if (w4DoneW_[e] != g.fw || w4DoneH_[e] != g.fh)
+        why = "the focus view's size changed after the replay";
+    else if (!w4ToolsOk_)
+        why = "W4's shaders or buffers couldn't be made";
+    else if (!w4DoneKnown_[e]) {
+        if (std::find(w4Refused_.begin(), w4Refused_.end(), w4DoneSig_[e]) != w4Refused_.end())
+            why = "a chain found by structure that its replay check refused";
+        else if (std::find(w4Proven_.begin(), w4Proven_.end(), w4DoneSig_[e]) == w4Proven_.end())
+            why = "a chain found by structure, not proven by a replay check yet";
+    }
+    ID3D11ShaderResourceView* src = why.empty() ? w4_view(w4Final_[e], w4_unorm(w4Final_[e].format)) : nullptr;
+    if (why.empty() && (!src || !w2FocusFinal_[v].rtv))
+        why = "the replayed final can't be read as 8-bit UNORM";
+    if (!why.empty()) {
         ++w4c_.fellBack;
         ++w4Since_.fellBack;
-        // Why, said once a reason (a chain that ran is said where it stopped). Not in the session's first frames: the eye
-        // tracker learns the frame's shape there, and an eye's post is known only at its hard stop (its 8-bit target).
-        std::string why;
-        if (live && !w4_chain_ok(w4EyeChain_[e], W4Role::Final, &why))
-            w4_fall_back(e, why);
+        if (w4Reasons_.add(why, frame) && !warmUp) {  // (the first frames' reason counted, not said)
+            const W4ChainSeen& c = w4EyeChain_[e];
+            std::string seen;
+            for (int r = 0; r < kW4Roles; ++r)
+                if (c.seen[r])
+                    seen += printf_string("%s%s (%s, draw %d%s)", seen.empty() ? "" : ", ",
+                                          w4_role_name(static_cast<W4Role>(r)), w4_by_name(c.by[r]), c.order[r],
+                                          c.linked[r] ? "" : ", NOT linked");
+            log(printf_string("W4 (session %u, frame %llu, view %d = eye %d): the post not replayed: %s; W3's transfer for "
+                              "this view (the first of this reason: each counted in the summaries); that frame the eye's "
+                              "post showed: %s; a ResolveSubresource of the eye's scene colour %s; draws in its post %u%s",
+                              sessions_, static_cast<unsigned long long>(frame), v, e, why.c_str(),
+                              seen.empty() ? "no pass of the chain" : seen.c_str(),
+                              w4Hw_[e].frame == frame ? "yes" : "no", w4ChainEye_ == e ? w4PostDraws_ : 0u,
+                              c.miss.empty() ? "" : ("; near miss: " + c.miss).c_str()));
+        }
         return false;
     }
-    ID3D11ShaderResourceView* src = w4_view(w4Final_[e], w4_unorm(w4Final_[e].format));
-    if (!src || !w2FocusFinal_[v].rtv) {
-        ++w4c_.fellBack;
-        ++w4Since_.fellBack;
-        w4_fall_back(e, "the replayed final can't be read as 8-bit UNORM");
-        return false;
+    if (w4DoneHw_[e]) {
+        ++w4c_.hardwareResolves;
+        ++w4Since_.hardwareResolves;
+    }
+    if (!w4DoneKnown_[e]) {
+        ++w4c_.byStructure;
+        ++w4Since_.byStructure;
     }
     d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     d->IASetInputLayout(nullptr);
@@ -855,8 +1165,11 @@ void W0::w4_check_measure(ID3D11DeviceContext* d, int v, int e, const W2Eye& g, 
     const int32_t region[4] = {static_cast<int32_t>(g.fit[0]) - kW4Margin, static_cast<int32_t>(g.fit[1]) - kW4Margin,
                                static_cast<int32_t>(g.fit[2]) + 2 * kW4Margin + 1,
                                static_cast<int32_t>(g.fit[3]) + 2 * kW4Margin + 1};
-    if (W3Read* r = w3_measure(d, true, v, atlas, shift, bounds, chk, cg, region, 2))
+    if (W3Read* r = w3_measure(d, true, v, atlas, shift, bounds, chk, cg, region, 2)) {
         r->eye = e;
+        r->sig = w4DoneSig_[e];
+        r->known = w4DoneKnown_[e];
+    }
     ++w4c_.checks;
 }
 
@@ -918,10 +1231,13 @@ void W0::w4_summary(uint64_t frames) {
     const W4Counts& s = w4Since_;
     const double f = frames ? static_cast<double>(frames) : 1.0;
     log(printf_string("summary frame %llu: W4: %llu of %llu focus pictures by the game's own post replayed (%llu by W3's "
-                      "transfer)%s; W4's GPU %s; its CPU %.3f ms a frame; replay checks so far: %s; the judge so far: %s",
+                      "transfer; %llu with the game's ResolveSubresource as the resolve, %llu from a chain found by "
+                      "structure)%s; the transfer's reasons this session: %s; W4's GPU %s; its CPU %.3f ms a frame; replay "
+                      "checks so far: %s; the judge so far: %s",
                       static_cast<unsigned long long>(current_), static_cast<unsigned long long>(s.replayed),
                       static_cast<unsigned long long>(s.views), static_cast<unsigned long long>(s.fellBack),
-                      w4Live_.load() ? "" : " (ac_w4 off live)",
+                      static_cast<unsigned long long>(s.hardwareResolves), static_cast<unsigned long long>(s.byStructure),
+                      w4Live_.load() ? "" : " (ac_w4 off live)", w4Reasons_.text().c_str(),
                       s.gpuFrames ? printf_string("%.3f ms a frame (%llu timed)", s.gpuMs / static_cast<double>(s.gpuFrames),
                                                   static_cast<unsigned long long>(s.gpuFrames))
                                         .c_str()
@@ -944,6 +1260,11 @@ W4Tally W0::w4_tally() const {
     t.gpuMs = w4c_.gpuFrames ? w4c_.gpuMs / static_cast<double>(w4c_.gpuFrames) : 0;
     t.cpuMs = w4c_.frames ? w4c_.cpuMs / static_cast<double>(w4c_.frames) : 0;
     t.savedFails = w4SavedFails_;
+    t.reasons = w4Reasons_;
+    t.hardwareResolves = w4c_.hardwareResolves;
+    t.byStructure = w4c_.byStructure;
+    t.proven = static_cast<uint32_t>(w4Proven_.size());
+    t.refused = static_cast<uint32_t>(w4Refused_.size());
     return t;
 }
 
