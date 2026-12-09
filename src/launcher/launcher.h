@@ -51,6 +51,12 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build);
 // the launcher (--apply-system-layers), then HKCU here (not at all if HKLM was declined or failed), each hive backed up
 // into logs first. Empty on success, else why.
 std::wstring apply_system_layers(HWND owner, const std::vector<SystemLayer>& want);
+// The implicit registration (implicit_layer.h) from the Game tab's card of a game another program starts (Assetto Corsa):
+// this user's (HKCU) on or off, moved here from another Sim-QVFR folder, or, through an elevated copy of the launcher
+// (one UAC prompt), the one for programs run as administrator (HKLM). Logged in logs\openxr-implicit. Empty when done,
+// else why.
+enum class ImplicitChange { Enable, Disable, MoveHere, EnableMachine, DisableMachine };
+std::wstring change_implicit(HWND owner, ImplicitChange what);
 // The settings window; returns the process exit code.
 int run_window(HINSTANCE instance, int show);
 

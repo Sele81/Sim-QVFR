@@ -2218,6 +2218,191 @@ void implicit_layer_checks() {
     fs::remove_all(dir, ec);
 }
 
+// Release preparation for Assetto Corsa (implicit_layer.h): the machine-wide registration's target and its whole
+// register/unregister on a scratch key standing in for HKLM (nothing is ever written to HKLM: its target is only
+// inspected, and the command line refuses it unelevated), moving the registration from another Sim-QVFR folder by that
+// folder's own ledger (refused for one no ledger lists), the card's states, and the "run as administrator" hints from
+// scratch compatibility keys.
+void implicit_release_checks() {
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path() / L"simqvfr-implicit-release-test";
+    fs::remove_all(dir, ec);
+    const fs::path pkg = dir / L"Sim-QVFR", other = dir / L"Old Sim-QVFR", foreign = dir / L"Copied";
+    for (const fs::path& p : {pkg, other, foreign}) {
+        fs::create_directories(p / L"layer");
+        write_file((p / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring(), "{}");
+    }
+    const std::wstring scratch = L"Software\\simqvfr-launcher-test-implicit2-" + std::to_wstring(GetCurrentProcessId());
+    RegDeleteTreeW(HKEY_CURRENT_USER, scratch.c_str());
+    HKEY base = nullptr, user = nullptr, machine = nullptr, compat = nullptr;
+    RegCreateKeyExW(HKEY_CURRENT_USER, scratch.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &base, nullptr);
+    RegCreateKeyExW(base, L"User\\Implicit", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &user, nullptr);
+    RegCreateKeyExW(base, L"Machine\\Implicit", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &machine, nullptr);
+    RegCreateKeyExW(base, L"Compat", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &compat, nullptr);
+    HKEY userRoot = nullptr, machineRoot = nullptr;
+    RegOpenKeyExW(base, L"User", 0, KEY_ALL_ACCESS, &userRoot);
+    RegOpenKeyExW(base, L"Machine", 0, KEY_ALL_ACCESS, &machineRoot);
+    const auto put = [](HKEY k, const std::wstring& name, DWORD v) {
+        RegSetValueExW(k, name.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+    };
+    const auto value = [](HKEY k, const std::wstring& name, DWORD& v) {
+        DWORD type = 0, size = sizeof(v);
+        return RegQueryValueExW(k, name.c_str(), nullptr, &type, reinterpret_cast<BYTE*>(&v), &size) == ERROR_SUCCESS &&
+               type == REG_DWORD;
+    };
+    const auto count = [](HKEY k) {
+        DWORD n = 0;
+        RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &n, nullptr, nullptr, nullptr, nullptr);
+        return n;
+    };
+    const auto has = [](const std::vector<std::wstring>& lines, const wchar_t* text) {
+        return std::any_of(lines.begin(), lines.end(), [&](const std::wstring& n) { return n.find(text) != std::wstring::npos; });
+    };
+    const auto retarget = [&](ImplicitTarget t, HKEY root) {
+        t.root = root;
+        t.subkey = L"Implicit";
+        t.machineRoot = nullptr;
+        return t;
+    };
+
+    // The machine-wide target: HKLM, the same manifest, its own ledger. Only inspected.
+    const ImplicitTarget machineTarget = implicit_machine_target(pkg.wstring(), (pkg / L"layer").wstring());
+    check(machineTarget.root == HKEY_LOCAL_MACHINE && machineTarget.machine && machineTarget.subkey == kImplicitLayersKey &&
+              machineTarget.manifest == (pkg / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring() &&
+              machineTarget.ledger == (pkg / L"logs" / L"openxr-implicit" / L"HKLM.txt").wstring() &&
+              !implicit_target(pkg.wstring(), (pkg / L"layer").wstring()).machine,
+          "implicit HKLM: its target is HKLM's implicit key, this install's manifest, its ledger HKLM.txt");
+    check(install_of_manifest(L"D:\\Sim-QVFR\\layer\\XR_APILAYER_SIM_qvfr.json") == L"D:\\Sim-QVFR" &&
+              install_of_manifest(L"E:\\repo\\build\\Release\\XR_APILAYER_SIM_qvfr.json") == L"E:\\repo\\build\\Release" &&
+              ledger_of_manifest(L"D:\\Sim-QVFR\\layer\\XR_APILAYER_SIM_qvfr.json", true) ==
+                  L"D:\\Sim-QVFR\\logs\\openxr-implicit\\HKLM.txt" &&
+              ledger_of_manifest(L"D:\\Sim-QVFR\\layer\\XR_APILAYER_SIM_qvfr.json", false) ==
+                  L"D:\\Sim-QVFR\\logs\\openxr-implicit\\HKCU.txt",
+          "implicit: a manifest's install and ledgers (a package's layer\\ folder's parent, a build folder itself)");
+
+    // Its register and unregister, on the scratch key standing in for HKLM.
+    {
+        const ImplicitTarget m = retarget(machineTarget, machineRoot);
+        put(machine, L"C:\\Program Files\\Vendor\\vendor.json", 0);
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        DWORD v = 1;
+        check(register_implicit(m, notes, error) && value(machine, m.manifest, v) && v == 0 && fs::exists(m.ledger),
+              "implicit HKLM: registered on its key, its ledger HKLM.txt written");
+        bool backup = false;
+        for (const auto& e : fs::directory_iterator(fs::path(m.ledger).parent_path(), ec))
+            backup |= e.path().filename().wstring().rfind(L"HKLM-", 0) == 0 && e.path().extension() == L".reg";
+        check(backup && !fs::exists(fs::path(m.ledger).parent_path() / L"HKCU.txt"), "implicit HKLM: its backup is HKLM-<stamp>.reg");
+        const ImplicitStatus s = implicit_status(m);
+        check(s.registered && s.on && s.listed && implicit_status_lines(m, s).front().find(L"(HKLM\\") != std::wstring::npos,
+              "implicit HKLM: its status says HKLM");
+        notes.clear();
+        check(unregister_implicit(m, notes) && !value(machine, m.manifest, v) && value(machine, L"C:\\Program Files\\Vendor\\vendor.json", v) &&
+                  v == 0 && count(machine) == 1 && !fs::exists(m.ledger),
+              "implicit HKLM: unregistered: only its value out, the vendor's stays");
+    }
+
+    // The card's states, and moving the registration from another folder.
+    const ImplicitTarget t = retarget(implicit_target(pkg.wstring(), (pkg / L"layer").wstring()), userRoot);
+    const ImplicitTarget old = retarget(implicit_target(other.wstring(), (other / L"layer").wstring()), userRoot);
+    check(implicit_state(implicit_status(t)) == ImplicitState::NotEnabled, "implicit card: nothing registered: Not enabled");
+    {
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        check(register_implicit(old, notes, error), "implicit card: another folder registered by its own launcher");
+    }
+    ImplicitStatus s = implicit_status(t);
+    check(implicit_state(s) == ImplicitState::OtherFolder && implicit_other_folder(s) &&
+              install_of_manifest(implicit_other_folder(s)->manifest) == other.wstring(),
+          "implicit card: another folder's, its ledger listing it: Other folder (it may move here), named");
+    {
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        DWORD v = 1;
+        check(move_implicit(t, old.manifest, notes, error) && !value(user, old.manifest, v) && value(user, t.manifest, v) &&
+                  v == 0 && !fs::exists(old.ledger) && fs::exists(t.ledger) && count(user) == 1,
+              "implicit move: the other folder's value out by its own ledger, this one's in (one Sim-QVFR registered)");
+    }
+    check(implicit_state(implicit_status(t)) == ImplicitState::Enabled, "implicit card: Enabled");
+    put(user, t.manifest, 1);
+    check(implicit_state(implicit_status(t)) == ImplicitState::SwitchedOff, "implicit card: switched off in Windows' list");
+    put(user, t.manifest, 0);
+    {
+        std::vector<std::wstring> notes;
+        check(unregister_implicit(t, notes) && count(user) == 0, "implicit card: disabled again");
+    }
+    // A Sim-QVFR folder's value no ledger lists (copied by hand): named, never touched.
+    const std::wstring copied = (foreign / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring();
+    put(user, copied, 0);
+    s = implicit_status(t);
+    {
+        std::vector<std::wstring> notes;
+        std::wstring error;
+        DWORD v = 1;
+        check(implicit_state(s) == ImplicitState::OtherFolderForeign && !move_implicit(t, copied, notes, error) &&
+                  !error.empty() && value(user, copied, v) && v == 0 && count(user) == 1 && !fs::exists(t.ledger),
+              "implicit move: refused for a value no ledger lists: nothing changed");
+    }
+    RegDeleteValueW(user, copied.c_str());
+    // A folder gone (its manifest missing): its value is ignored, this one may be enabled.
+    put(user, (dir / L"Gone" / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring(), 0);
+    check(implicit_state(implicit_status(t)) == ImplicitState::NotEnabled, "implicit card: a gone folder's value doesn't block");
+    {
+        ImplicitTarget missing = t;
+        missing.manifest = (dir / L"nowhere" / L"layer" / L"XR_APILAYER_SIM_qvfr.json").wstring();
+        check(implicit_state(implicit_status(missing)) == ImplicitState::ManifestMissing, "implicit card: this folder's manifest missing");
+    }
+
+    // Run as administrator: Windows' compatibility flag on Content Manager or acs.exe.
+    check(compat_runs_as_admin(L"~ RUNASADMIN") && compat_runs_as_admin(L"~ HIGHDPIAWARE RUNASADMIN WIN8RTM") &&
+              !compat_runs_as_admin(L"~ HIGHDPIAWARE") && !compat_runs_as_admin(L"~ RUNASADMINX") && !compat_runs_as_admin(L""),
+          "implicit admin: RUNASADMIN as a word of the compatibility value");
+    check(ac_starter_exe(L"C:\\CM\\Content Manager.exe") && ac_starter_exe(L"C:\\CM\\Content Manager Safe.exe") &&
+              ac_starter_exe(L"K:\\steam\\assettocorsa\\ACS.EXE") && !ac_starter_exe(L"C:\\Games\\other.exe") &&
+              !ac_starter_exe(L"C:\\Content Manager\\readme.txt"),
+          "implicit admin: Content Manager (any name with it) and acs.exe start Assetto Corsa");
+    const auto put_text = [](HKEY k, const std::wstring& name, const std::wstring& text) {
+        RegSetValueExW(k, name.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(text.c_str()),
+                       static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t)));
+    };
+    ElevationHints h = elevation_hints(base, nullptr, L"Compat", false);
+    check(!h.any() && h.lines.empty(), "implicit admin: no compatibility values: nothing found");
+    put_text(compat, L"C:\\Tools\\other.exe", L"~ RUNASADMIN");
+    put_text(compat, L"K:\\assettocorsa\\acs.exe", L"~ HIGHDPIAWARE");
+    h = elevation_hints(base, nullptr, L"Compat", false);
+    check(!h.any(), "implicit admin: another program's flag, or acs.exe without RUNASADMIN: nothing found");
+    put_text(compat, L"C:\\CM\\Content Manager.exe", L"~ RUNASADMIN");
+    h = elevation_hints(base, nullptr, L"Compat", false);
+    check(h.runAsAdminFlag && !h.runningElevated && h.lines.size() == 1 && has(h.lines, L"Content Manager.exe"),
+          "implicit admin: Content Manager set to run as administrator: found, and named");
+
+    // The command line's machine-wide verbs refuse without administrator rights, writing nothing (only checked when
+    // this test isn't elevated itself: elevated it would really write HKLM).
+    if (!launcher_elevated()) {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const fs::path launcher = fs::path(self).parent_path() / L"sim-qvfr-launcher.exe";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        std::wstring command = L"\"" + launcher.wstring() + L"\" --register-implicit-machine";
+        DWORD code = 0;
+        const bool started = CreateProcessW(launcher.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                            nullptr, nullptr, &si, &pi) != FALSE;
+        if (started) {
+            WaitForSingleObject(pi.hProcess, 30000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        check(started && code == 3, "implicit HKLM: --register-implicit-machine refuses without administrator rights (exit 3)");
+    }
+
+    for (HKEY k : {user, machine, compat, userRoot, machineRoot, base})
+        RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, scratch.c_str());
+    fs::remove_all(dir, ec);
+}
+
 // The layer DLL's signature before an anti-cheat launch (signature_check.h): the words for each outcome, then the
 // live check on this unsigned test program, a missing file, and a signed program where this PC has one.
 void signature_checks() {
@@ -2280,6 +2465,7 @@ int SIM_QVFR_TEST_MAIN() {
     log_retention_strict_checks();
     explicit_layers_checks();
     implicit_layer_checks();
+    implicit_release_checks();
     leftovers_checks();
     return test_result();
 }

@@ -966,33 +966,46 @@ void attach_cli_out() {
     }
 }
 
+// What changed the registry, kept in the ledger's folder (HKCU.log / HKLM.log), a stamped line a note.
+void log_implicit(const ImplicitTarget& target, const std::vector<std::wstring>& notes) {
+    if (notes.empty())
+        return;
+    const fs::path log = fs::path(target.ledger).parent_path() / (target.machine ? L"HKLM.log" : L"HKCU.log");
+    std::error_code ec;
+    fs::create_directories(log.parent_path(), ec);
+    std::string text;
+    read_file(log.wstring(), text, 0);
+    for (const std::wstring& note : notes)
+        text += narrow(stamp_now() + L"  " + note) + "\r\n";
+    write_file(log.wstring(), text);
+}
+
 // --register-implicit, --unregister-implicit, --implicit-status (implicit_layer.h): what was done, then the status, on
-// the console. What changed the registry is also kept in the ledger's folder, HKCU.log; the status alone writes nothing.
+// the console; --register-implicit-machine / --unregister-implicit-machine the same in HKLM, as administrator only
+// (exit 3 otherwise: the window starts this copy elevated when the player asks). The status alone writes nothing.
 int implicit_command(const std::wstring& verb) {
     attach_cli_out();
-    const ImplicitTarget target = implicit_target(exe_folder(), layer_folder());
+    const bool machine = verb.find(L"-machine") != std::wstring::npos;
+    const ImplicitTarget target = machine ? implicit_machine_target(exe_folder(), layer_folder())
+                                          : implicit_target(exe_folder(), layer_folder());
     std::vector<std::wstring> notes;
     bool ok = true;
-    if (_wcsicmp(verb.c_str(), L"--register-implicit") == 0) {
+    if (machine && !launcher_elevated()) {
+        say(L"ERROR: " + verb + L" needs administrator rights (run it from an elevated prompt); nothing was changed");
+        return 3;
+    }
+    if (_wcsicmp(verb.c_str(), L"--register-implicit") == 0 || _wcsicmp(verb.c_str(), L"--register-implicit-machine") == 0) {
         std::wstring error;
         ok = register_implicit(target, notes, error);
         if (!ok)
             notes.push_back(L"ERROR: " + error);
-    } else if (_wcsicmp(verb.c_str(), L"--unregister-implicit") == 0) {
+    } else if (_wcsicmp(verb.c_str(), L"--unregister-implicit") == 0 ||
+               _wcsicmp(verb.c_str(), L"--unregister-implicit-machine") == 0) {
         ok = unregister_implicit(target, notes);
     }
     for (const std::wstring& note : notes)
         say(note);
-    if (!notes.empty()) {
-        const fs::path log = fs::path(target.ledger).parent_path() / L"HKCU.log";
-        std::error_code ec;
-        fs::create_directories(log.parent_path(), ec);
-        std::string text;
-        read_file(log.wstring(), text, 0);
-        for (const std::wstring& note : notes)
-            text += narrow(stamp_now() + L"  " + note) + "\r\n";
-        write_file(log.wstring(), text);
-    }
+    log_implicit(target, notes);
     for (const std::wstring& line : implicit_status_lines(target, implicit_status(target)))
         say(line);
     return ok ? 0 : 1;
@@ -1075,6 +1088,56 @@ std::wstring apply_system_layers(HWND owner, const std::vector<SystemLayer>& wan
                                {{L"error", error}})
                    : error;
     return {};
+}
+
+std::wstring change_implicit(HWND owner, ImplicitChange what) {
+    std::vector<std::wstring> notes;
+    std::wstring error;
+    if (what == ImplicitChange::EnableMachine || what == ImplicitChange::DisableMachine) {
+        // HKLM through an elevated copy of this launcher (one UAC prompt, only now that the player asked): it registers
+        // its own folder's manifest, from nothing this process hands it but the verb.
+        const std::wstring exe = module_path();
+        const std::wstring parameters =
+            what == ImplicitChange::EnableMachine ? L"--register-implicit-machine" : L"--unregister-implicit-machine";
+        SHELLEXECUTEINFOW info{sizeof(info)};
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.hwnd = owner;
+        info.lpVerb = L"runas";
+        info.lpFile = exe.c_str();
+        info.lpParameters = parameters.c_str();
+        info.nShow = SW_HIDE;
+        if (exe.empty() || !ShellExecuteExW(&info) || !info.hProcess)
+            return GetLastError() == ERROR_CANCELLED ? lang::tr(L"administrator rights were declined; nothing was changed")
+                                                     : lang::tr(L"the elevated launcher did not start; nothing was changed");
+        const DWORD waited = WaitForSingleObject(info.hProcess, 60000);
+        DWORD code = 1;
+        GetExitCodeProcess(info.hProcess, &code);
+        CloseHandle(info.hProcess);
+        if (waited != WAIT_OBJECT_0)
+            return lang::tr(L"the elevated launcher did not finish within a minute");
+        return code == 0 ? std::wstring()
+                         : lang::tr(L"the change for programs run as administrator failed (logs\\openxr-implicit\\HKLM.log "
+                                    L"says why)");
+    }
+    const ImplicitTarget target = implicit_target(exe_folder(), layer_folder());
+    bool ok = true;
+    if (what == ImplicitChange::Enable) {
+        ok = register_implicit(target, notes, error);
+    } else if (what == ImplicitChange::Disable) {
+        ok = unregister_implicit(target, notes);
+        if (!ok)
+            error = lang::tr(L"the registration couldn't be taken out (logs\\openxr-implicit\\HKCU.log says why)");
+    } else if (what == ImplicitChange::MoveHere) {
+        const ImplicitStatus s = implicit_status(target);
+        const ImplicitStatus::Other* other = implicit_other_folder(s);
+        ok = other && move_implicit(target, other->manifest, notes, error);
+        if (!other)
+            error = lang::tr(L"no other folder's registration was found");
+    }
+    if (!ok && !error.empty())
+        notes.push_back(L"ERROR: " + error);
+    log_implicit(target, notes);
+    return ok ? std::wstring() : error;
 }
 
 std::wstring launcher_game_exe() {
@@ -1252,7 +1315,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     if (argv && argc == 2 &&
         (_wcsicmp(argv[1], L"--register-implicit") == 0 || _wcsicmp(argv[1], L"--unregister-implicit") == 0 ||
-         _wcsicmp(argv[1], L"--implicit-status") == 0)) {  // nothing else either: no settings, no window
+         _wcsicmp(argv[1], L"--implicit-status") == 0 || _wcsicmp(argv[1], L"--register-implicit-machine") == 0 ||
+         _wcsicmp(argv[1], L"--unregister-implicit-machine") == 0)) {  // nothing else either: no settings, no window
         const std::wstring verb = argv[1];
         LocalFree(argv);
         return implicit_command(verb);

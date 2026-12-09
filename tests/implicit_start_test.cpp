@@ -4,6 +4,7 @@
 // this program named acs.exe (set up: run folder, settings, launch.txt, session log) and AssettoCorsaEVO.exe (nothing
 // made anywhere).
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cstring>
@@ -67,6 +68,76 @@ int run_copy(const fs::path& exe, const std::wstring& arguments) {
     return static_cast<int>(code);
 }
 
+
+// This process's threads now.
+int thread_count() {
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return -1;
+    THREADENTRY32 e{sizeof(e)};
+    for (BOOL more = Thread32First(snap, &e); more; more = Thread32Next(snap, &e))
+        n += e.th32OwnerProcessID == GetCurrentProcessId() ? 1 : 0;
+    CloseHandle(snap);
+    return n;
+}
+
+// The runtime below the layer, faked: every function it hands out is this one, an instance is made.
+XrResult XRAPI_CALL fake_function() { return XR_SUCCESS; }
+XrResult XRAPI_CALL fake_get_proc(XrInstance, const char*, PFN_xrVoidFunction* function) {
+    *function = reinterpret_cast<PFN_xrVoidFunction>(&fake_function);
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fake_create(const XrInstanceCreateInfo*, const XrApiLayerCreateInfo*, XrInstance* instance) {
+    *instance = reinterpret_cast<XrInstance>(static_cast<uintptr_t>(0x5157));
+    return XR_SUCCESS;
+}
+
+// The child for another OpenXR program (no game, no launcher): the layer negotiated and an instance made through it
+// over a fake runtime. Exit code: 0 inert; bits set for what wasn't: 1 not loaded, 2 no instance, 4 a frame function
+// not passed straight to the runtime, 8 a thread started, 16 d3d11's code changed (a hook).
+int other_program(const char* folder) {
+    HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
+    const BYTE* entry = d3d11 ? reinterpret_cast<const BYTE*>(GetProcAddress(d3d11, "D3D11CreateDevice")) : nullptr;
+    BYTE before[16] = {};
+    if (entry)
+        std::memcpy(before, entry, sizeof(before));
+    const int threads = thread_count();
+    chain::Layer layer;
+    std::string why;
+    if (!chain::load(fs::path(folder).wstring(), "XR_APILAYER_SIM_qvfr", layer, why))
+        return 1;
+    int result = 0;
+    XrApiLayerNextInfo next{};
+    next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+    next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+    next.structSize = sizeof(next);
+    strcpy_s(next.layerName, "XR_APILAYER_SIM_qvfr");
+    next.nextGetInstanceProcAddr = &fake_get_proc;
+    next.nextCreateApiLayerInstance = &fake_create;
+    XrApiLayerCreateInfo info{};
+    info.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+    info.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+    info.structSize = sizeof(info);
+    info.nextInfo = &next;
+    XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+    XrInstance instance = XR_NULL_HANDLE;
+    if (XR_FAILED(layer.createApiLayerInstance(&create, &info, &instance)) || instance == XR_NULL_HANDLE)
+        result |= 2;
+    for (const char* name : {"xrEndFrame", "xrBeginFrame", "xrWaitFrame", "xrCreateSession", "xrLocateViews",
+                             "xrCreateSwapchain", "xrPollEvent"}) {
+        PFN_xrVoidFunction f = nullptr;
+        if (XR_FAILED(layer.getInstanceProcAddr(instance, name, &f)) || f != reinterpret_cast<PFN_xrVoidFunction>(&fake_function))
+            result |= 4;
+    }
+    Sleep(200);  // a thread it might start would show by now
+    if (thread_count() != threads)
+        result |= 8;
+    if (entry && std::memcmp(before, entry, sizeof(before)) != 0)
+        result |= 16;
+    return result;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
@@ -76,6 +147,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         std::string why;
         return chain::load(fs::path(argv[2]).wstring(), "XR_APILAYER_SIM_qvfr", layer, why) ? 0 : 3;
     }
+    if (argc > 2 && std::strcmp(argv[1], "--other-program") == 0)
+        return other_program(argv[2]);
 
     // The package's root: a package's layer\ folder's parent, a build folder itself.
     check(implicit::package_root(L"C:\\Sim-QVFR\\layer") == L"C:\\Sim-QVFR" &&
@@ -165,6 +238,23 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     const std::vector<std::wstring> before = listing(dir);
     check(run_copy(games / L"AssettoCorsaEVO.exe", arguments) == 0 && listing(dir) == before,
           "inert: ACE started without the launcher negotiates the layer and nothing is made anywhere");
+
+    // Any other OpenXR program (registered implicitly, the layer loads in all of them): an instance made through the
+    // layer, every frame function handed straight to the runtime, no thread, no hook, nothing written anywhere.
+    for (const wchar_t* program : {L"SomeOpenXrApp.exe", L"AssettoCorsaEVO.exe", L"acs_x86.exe", L"Content Manager.exe"}) {
+        fs::copy_file(self, games / program, fs::copy_options::overwrite_existing, ec);
+        const int code = run_copy(games / program, L"--other-program \"" + layerDir.wstring() + L"\"");
+        const std::string what = "inert: " + fs::path(program).string() + " (not the game) passes straight through: code " +
+                                 std::to_string(code) + " (0: loaded, instance made, frame functions the runtime's, no thread, no hook)";
+        check(code == 0, what.c_str());
+    }
+    check(listing(dir) == [&] {
+        std::vector<std::wstring> l = before;
+        for (const wchar_t* program : {L"SomeOpenXrApp.exe", L"acs_x86.exe", L"Content Manager.exe"})
+            l.push_back((fs::path(L"game") / program).wstring());
+        std::sort(l.begin(), l.end());
+        return l;
+    }(), "inert: nothing written anywhere by those programs (only the test's own copies of itself)");
 
     check(run_copy(games / L"acs.exe", arguments) == 0, "implicit: acs.exe negotiates the layer");
     const fs::path logs = pkg / L"games" / L"ac" / L"logs";
