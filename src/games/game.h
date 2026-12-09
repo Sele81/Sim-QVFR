@@ -64,6 +64,11 @@ struct GameFeatures {
     // quad views itself when the runtime offers XR_VARJO_quad_views (ACE since 0.10) gets them on any runtime: the launcher
     // lists the extension in the launch's layer manifest, the layer runs the game's quad view session over a stereo one.
     bool quadViewsOffer = false;
+    // With liveResolution: the focus views' sizes are live, the periphery's resolution applies at the game's next start
+    // (a game that makes its eye images once per start: Assetto Corsa, a new acs.exe per race; its mod answers
+    // qvfr_periphery_next_start 1). The launcher then says so for the periphery, as the headset menu's note does,
+    // instead of "live up to the launch's". Appended 2026-12-09: false for every other game.
+    bool peripheryNextStart = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;

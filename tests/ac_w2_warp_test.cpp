@@ -30,10 +30,13 @@
 #include <vector>
 
 #include "games/ac/game.h"
+#include "layer/views4_internal.h"
 #include "log.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod_loader.h"
 #include "mod_api/plugin_adapter.h"
+#include "quad/d3d11_compositor.h"
+#include "quad/helmet.h"
 #include "quad/views4_layout.h"
 #include "test_util.h"
 
@@ -390,6 +393,86 @@ int SIM_QVFR_TEST_MAIN() {
         check(atlas && close_to(uv[1][0], 0.5, 1e-6) && close_to(uv[2][1], 0.5, 1e-6) && close_to(uv[2][2], 280.0 / 800, 1e-6) &&
                   close_to(uv[3][3], 224.0 / 640, 1e-6),
               "the atlas's regions: the eyes on top, each focus picture (280x224) under its eye");
+    }
+    // GameFeatures (2026-12-09): the core's composition of this atlas as the layer composes Assetto Corsa's frames
+    // (views4_d3d11.cpp v4d3d11_compose: separate views, each view's region from qvfr_views_atlas_rects, views4_eye from
+    // the live settings, views4_helmet_eye): [quad] sharpen_percent reaches the compose shader (the focus box changes,
+    // the periphery outside it doesn't), and the helmet's built-in look is drawn (the eye's corners change, the box
+    // doesn't).
+    {
+        namespace layer = simqvfr::layer;
+        host.d3d11_hooks_bypass(1);  // (the layer composes inside one)
+        simqvfr::D3D11Compositor compositor;
+        const UINT OW = 800, OH = 640;  // the native eye (the periphery at 50%: the eyes 400x320)
+        ComPtr<ID3D11Texture2D> out;
+        D3D11_TEXTURE2D_DESC od = {2 * OW, OH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        check(compositor.initialize(device.Get(), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) &&
+                  SUCCEEDED(device->CreateTexture2D(&od, nullptr, &out)),
+              "composition: the core's D3D11 compositor and an output of two native eyes");
+        const auto source = [&](int view, float (&r)[4]) { std::memcpy(r, uv[view], sizeof(r)); };
+        const uint32_t nativeW = layer::quad.nativeW, nativeH = layer::quad.nativeH;
+        layer::quad.nativeW = OW;
+        layer::quad.nativeH = OH;
+        const auto compose = [&](int sharpen, bool helmetOn) {
+            layer::experiment.sharpen = sharpen;
+            simqvfr::HelmetSettings helmet;
+            helmet.on = helmetOn;
+            layer::V4Helmet h = layer::views4_helmet_start(helmet);
+            layer::OutputDensity density;
+            simqvfr::EyeComposition eyes[2] = {};
+            for (int e = 0; e < 2; ++e) {
+                layer::views4_eye(record, e, source, eyes[e]);
+                XrFovf fov;
+                XrExtent2Di extent;
+                layer::views4_helmet_eye(helmet, h, e, eyes[e], fov, extent, density, 0.0);
+            }
+            UINT w = 0, hh = 0;
+            std::vector<uint8_t> px;
+            if (compositor.compose(atlas, out.Get(), eyes))
+                px = gpu.read(out.Get(), 4, w, hh);
+            return std::make_pair(px, eyes[0].sharpness);
+        };
+        const auto plain = compose(0, false), sharp = compose(100, false), helmeted = compose(0, true);
+        layer::experiment.sharpen = 0;
+        layer::quad.nativeW = nativeW;
+        layer::quad.nativeH = nativeH;
+        host.d3d11_hooks_bypass(0);
+        // Each eye's focus box, inside its feather (the box centred on the view's axis, 0.35 of its tangents), and the
+        // periphery: its top rows, well outside the box and the helmet's rim.
+        double boxDiff = 0, outsideDiff = 0, cornerDiff = 0, boxHelmetDiff = 0;
+        const size_t expected = static_cast<size_t>(2 * OW) * OH * 4;
+        const bool read = plain.first.size() == expected && sharp.first.size() == expected && helmeted.first.size() == expected;
+        for (int e = 0; read && e < 2; ++e) {
+            const float* t = kEye[e];
+            const int cx = static_cast<int>(e * OW + (0 - t[0]) / (t[1] - t[0]) * OW), cy = static_cast<int>(t[2] / (t[2] - t[3]) * OH);
+            const int hw = static_cast<int>(0.3675f / (t[1] - t[0]) * OW * 0.7f), hh = static_cast<int>(0.3675f / (t[2] - t[3]) * OH * 0.7f);
+            for (int y = 0; y < static_cast<int>(OH); ++y)
+                for (int x = static_cast<int>(e * OW); x < static_cast<int>((e + 1) * OW); ++x) {
+                    const size_t i = (static_cast<size_t>(y) * 2 * OW + x) * 4;
+                    int d = 0, dh = 0;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        d += std::abs(int(sharp.first[i + ch]) - int(plain.first[i + ch]));
+                        dh += std::abs(int(helmeted.first[i + ch]) - int(plain.first[i + ch]));
+                    }
+                    const bool inBox = std::abs(x - cx) < hw && std::abs(y - cy) < hh;
+                    if (inBox) {
+                        boxDiff += d;
+                        boxHelmetDiff += dh;
+                    } else if (y < static_cast<int>(OH) / 8 && std::abs(x - cx) < static_cast<int>(OW) / 4) {
+                        outsideDiff += d;
+                    }
+                    if (y < 24 && (x - static_cast<int>(e * OW) < 24 || static_cast<int>((e + 1) * OW) - x <= 24))
+                        cornerDiff += dh;
+                }
+        }
+        std::snprintf(what, sizeof(what),
+                      "composition: sharpening 100%% (sharpness %.2f) changes the focus box (%.0f) and not the periphery "
+                      "(%.0f); the helmet changes the eye's corners (%.0f), not the box (%.0f)",
+                      sharp.second, boxDiff, outsideDiff, cornerDiff, boxHelmetDiff);
+        check(read && sharp.second == 1.0f && plain.second == 0.0f && boxDiff > 1000 && outsideDiff == 0 &&
+                  cornerDiff > 1000 && boxHelmetDiff == 0,
+              what);
     }
     // The focus picture's geometry and look, view 0 (the game's eye 1, drawn last: the room holds it now).
     UINT aw = 0, ah = 0;

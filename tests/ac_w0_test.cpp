@@ -431,10 +431,11 @@ int SIM_QVFR_TEST_MAIN() {
               ("rescaled and not-read candidates: PASS, counted: " + line).c_str());
     }
     // ---- Its identity on this path ----
-    check(!ac::kGame.features.multiView && !ac::kGame.features.multiViewSwitch &&
+    check(!ac::kGame.features.multiView && ac::kGame.features.multiViewSwitch &&
               ac::kGame.qvfrImage == simqvfr::games::QvfrImage::SeparateViews,
           "Assetto Corsa: separate views, no features.multiView (the layer's room beside the eye doesn't apply: the mod "
-          "offers the periphery's size, qvfr_focus_own_targets), no multi-view badge yet");
+          "offers the periphery's size, qvfr_focus_own_targets), the multi-view Rendering card (multiViewSwitch: the "
+          "focus view drawn with each eye since 0.9.0)");
     // ---- W1 (0.4.0) ----
     {
         const W1Settings d = w1_settings(-1);

@@ -252,8 +252,9 @@ struct LaunchSizes {
 std::wstring crop_key(const Settings& settings);
 LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo);
 // Whether `settings` applies live in full to a game launched with `launch`: no view larger than at launch (live
-// sizes can only shrink; the FOV crop shapes the outer views).
-bool fits_launch(const Settings& settings, const LaunchSizes& launch);
+// sizes can only shrink; the FOV crop shapes the outer views). `peripheryLive` false (GameFeatures::peripheryNextStart:
+// Assetto Corsa): the outer views keep their launch size, so any change to them waits for the game's next start.
+bool fits_launch(const Settings& settings, const LaunchSizes& launch, bool peripheryLive = true);
 
 // A size in pixels.
 struct Size {

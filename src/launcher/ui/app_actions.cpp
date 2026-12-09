@@ -187,8 +187,12 @@ void push_live() {
     const std::wstring running = running_live_ini(runtime_info_path());
     if (running.empty() || !save_live_settings(running, app.s))
         return;
-    // QVFR resolution applies live up to the launch size; more at the next launch.
-    app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path())) ? Live::Applied : Live::NextLaunch;
+    // QVFR resolution applies live up to the launch size; more at the next launch (and the periphery's at the next start
+    // for a game that makes its eye images once per start: GameFeatures::peripheryNextStart).
+    app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path()),
+                           !games::launcher_game().features.peripheryNextStart)
+                   ? Live::Applied
+                   : Live::NextLaunch;
 }
 
 // The ini's bytes: follow_ini compares them, not the write time, which can miss a change (a read between
