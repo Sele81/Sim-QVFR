@@ -48,6 +48,7 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | **Assetto Corsa Competizione** (ACC) | Beta | Steam, version 1.10.4 only (on another version Sim-QVFR stays off until an update). Needs a one-time VR setup first, and DLSS on in ACC's video settings for Sim-QVFR's DLSS. [ACC guide](docs/guides/assetto-corsa-competizione.md) |
 | **X-Plane 12** | Beta | Steam, version 12.4.3-r2. [X-Plane guide](docs/guides/x-plane-12.md) |
 | **American Truck Simulator** (1.62.2.2), **Euro Truck Simulator 2** (1.62.3.3) | Experimental | Steam. [Truck sims guide](docs/guides/truck-simulators.md) |
+| **Assetto Corsa** (AC) | Experimental | Steam, with Custom Shaders Patch (single-pass stereo off) and OpenComposite; races started from Content Manager as usual, after a one-time Enable in the launcher. [AC guide](docs/guides/assetto-corsa.md) |
 | **rFactor 2** (rF2) | Experimental | Steam, in VR through OpenComposite. Tell us how it runs, with a report from the launcher. |
 
 ### What each game gets
@@ -188,6 +189,7 @@ with an update shows it in **Settings › Mods**. Your settings are kept either 
 - [Assetto Corsa EVO](docs/guides/assetto-corsa-evo.md)
 - [Assetto Corsa Competizione](docs/guides/assetto-corsa-competizione.md), and its one-time
   [VR setup through OpenComposite](docs/acc-opencomposite.md)
+- [Assetto Corsa](docs/guides/assetto-corsa.md) (experimental: Content Manager, CSP and OpenComposite)
 - [X-Plane 12](docs/guides/x-plane-12.md)
 - [American Truck Simulator and Euro Truck Simulator 2](docs/guides/truck-simulators.md)
 

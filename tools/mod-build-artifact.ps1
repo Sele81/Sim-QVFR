@@ -11,7 +11,7 @@ param([Parameter(Mandatory = $true)][string]$Dist,
       [Parameter(Mandatory = $true)][string]$Commit,
       [string]$RunId = '')
 $ErrorActionPreference = 'Stop'
-if ($Mod -notmatch '^(scs|xplane|ace|lmu|rf2|acc)$') { throw "Not a first-party mod: $Mod" }
+if ($Mod -notmatch '^(scs|xplane|ace|lmu|rf2|acc|ac)$') { throw "Not a first-party mod: $Mod" }
 if ($Commit -notmatch '^[0-9a-f]{40}$') { throw "Not a full commit hash: $Commit" }
 $stage = Get-ChildItem -LiteralPath $Dist -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
 if (-not $stage) { throw "No sqvfr-nightly-* folder in ${Dist}: the package made none" }
