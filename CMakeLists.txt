@@ -914,11 +914,30 @@ sqvfr_add_mod(abi1compat ID abi1compat VERSION 0.1.0 SOURCES tests/sdk_abi1_comp
 set(SQVFR_SDK_INCLUDE ${_sqvfr_sdk_include})
 sim_qvfr_test(sdk_abi1_compat_test tests/sdk_abi1_compat_test.cpp)
 target_compile_definitions(sdk_abi1_compat_test PRIVATE "SQVFR_ABI1_COMPAT_DLL=L\"$<TARGET_FILE:sqvfr_mod_abi1compat>\""
+  "SQVFR_ABI1_COMPAT_ID=\"abi1compat\"" "SQVFR_ABI1_COMPAT_SDK=\"2026-12-06 (2.0.0's ABI)\""
   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 add_dependencies(sdk_abi1_compat_test sqvfr_mod_abi1compat)
 target_include_directories(sdk_abi1_compat_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_options(sdk_abi1_compat_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sdk_abi1_compat_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# The same mod and checks against the SDK headers exactly as the v2.0.1 release shipped them
+# (tests/sdk_abi1_snapshot_v2.0.1, the tag's src/mod_api files byte for byte, never edited): 2.0.1 appended to ABI 1
+# (SqvfrLiveView's sharpness and grade), so the 2026-12-06 copy, identical in its ABI to 2.0.0's, no longer stands for
+# every release. One more copy per release whose public headers change.
+set(_sqvfr_sdk_include ${SQVFR_SDK_INCLUDE})
+set(SQVFR_SDK_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_snapshot_v2.0.1)
+sqvfr_add_mod(abi1compat201 ID abi1compat201 VERSION 0.1.0 SOURCES tests/sdk_abi1_compat_mod.cpp
+  MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_compat_mod_v2.0.1.json)
+target_compile_definitions(sqvfr_mod_abi1compat201 PRIVATE "SQVFR_ABI1_COMPAT_MOD_ID=\"abi1compat201\"")
+set(SQVFR_SDK_INCLUDE ${_sqvfr_sdk_include})
+sim_qvfr_test(sdk_abi1_compat_v2_0_1_test tests/sdk_abi1_compat_test.cpp)
+target_compile_definitions(sdk_abi1_compat_v2_0_1_test PRIVATE
+  "SQVFR_ABI1_COMPAT_DLL=L\"$<TARGET_FILE:sqvfr_mod_abi1compat201>\"" "SQVFR_ABI1_COMPAT_ID=\"abi1compat201\""
+  "SQVFR_ABI1_COMPAT_SDK=\"v2.0.1\"" UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(sdk_abi1_compat_v2_0_1_test sqvfr_mod_abi1compat201)
+target_include_directories(sdk_abi1_compat_v2_0_1_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_options(sdk_abi1_compat_v2_0_1_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sdk_abi1_compat_v2_0_1_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # The multi-view twins' remap slots (tests/multi_view_slots_test.cpp): the defaults byte for byte as before, a chosen slot
 # drawn on WARP.
@@ -1900,7 +1919,7 @@ set(SIM_QVFR_GPU_TESTS
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
-  sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
+  sdk_abi1_compat_test sdk_abi1_compat_v2_0_1_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test

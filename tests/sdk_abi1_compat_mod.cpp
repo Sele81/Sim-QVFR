@@ -3,7 +3,11 @@
 // core and checks that a mod built then still loads, is called and works without a rebuild. It uses what a mod of that
 // SDK could: the host entries of its SqvfrHost (and no further: its sizeof ends there), the multi-view shader service and
 // the twins' private-data GUIDs of its mod_multi_view.hpp. The checks it makes from inside are exported for the test.
-// Not in any package: its folder is beside the build (sqvfr_add_mod's mods\<config>\abi1compat).
+// Not in any package: its folder is beside the build (sqvfr_add_mod's mods\<config>\abi1compat). Built a second time
+// against tests/sdk_abi1_snapshot_v2.0.1 as abi1compat201 (SQVFR_ABI1_COMPAT_MOD_ID, CMakeLists.txt).
+#ifndef SQVFR_ABI1_COMPAT_MOD_ID
+#define SQVFR_ABI1_COMPAT_MOD_ID "abi1compat"
+#endif
 #include <windows.h>
 #include <d3d11.h>
 
@@ -79,7 +83,7 @@ extern "C" __declspec(dllexport) int32_t compat_host_checks(char* out, uint32_t 
         call(host->abi == SQVFR_ABI_VERSION, "abi");
         call(host->size >= sizeof(SqvfrHost), "the host table covers every entry this SDK has");
         call(host->gameId && std::strcmp(host->gameId, "ats") == 0, "gameId");
-        call(host->modId && std::strcmp(host->modId, "abi1compat") == 0, "modId");
+        call(host->modId && std::strcmp(host->modId, SQVFR_ABI1_COMPAT_MOD_ID) == 0, "modId");
         host->log(SQVFR_LOG_INFO, "abi1compat: host checks (a mod built with the 2026-12-06 SDK)");
         host->log(SQVFR_LOG_DEBUG, "abi1compat: a debug line");
         call(host->log_debug_on() == 0 || host->log_debug_on() == 1, "log_debug_on");

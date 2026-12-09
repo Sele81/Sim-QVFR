@@ -1,6 +1,8 @@
 // ABI 1's promise to mods already built, checked with one: tests/sdk_abi1_compat_mod.cpp, compiled against the SDK's
-// headers frozen as feature/mod-manager had them on 2026-12-06 (tests/sdk_abi1_snapshot_2026-12-06, never edited
-// again), loaded by the current core as the loader loads any mod. Whatever the core appends to its tables later, such a
+// headers frozen as feature/mod-manager had them on 2026-12-06 (tests/sdk_abi1_snapshot_2026-12-06, 2.0.0's ABI; this
+// file as sdk_abi1_compat_test) and as the v2.0.1 release shipped them (tests/sdk_abi1_snapshot_v2.0.1, as
+// sdk_abi1_compat_v2_0_1_test; CMakeLists.txt names the DLL, its id and its SDK), never edited again, loaded by the
+// current core as the loader loads any mod. Whatever the core appends to its tables later, such a
 // mod must load, be called, find the host entries it was built with doing what its SDK said, find the multi-view
 // twins under its SDK's GUIDs reading their remap where its SDK said (drawn on a WARP device), and get the core's
 // defaults for every entry its table doesn't reach.
@@ -40,8 +42,14 @@ int SIM_QVFR_TEST_MAIN() {
         if (c == L'/')
             c = L'\\';
     std::string why;
-    auto a = simqvfr::mod_api::load_mod_dll(path, &::ats::kGame, why, "abi1compat");
-    check(a != nullptr, ("the mod built with the 2026-12-06 SDK loads" + (why.empty() ? std::string() : ": " + why)).c_str());
+#ifndef SQVFR_ABI1_COMPAT_ID
+#define SQVFR_ABI1_COMPAT_ID "abi1compat"
+#define SQVFR_ABI1_COMPAT_SDK "2026-12-06"
+#endif
+    auto a = simqvfr::mod_api::load_mod_dll(path, &::ats::kGame, why, SQVFR_ABI1_COMPAT_ID);
+    check(a != nullptr, (std::string("the mod built with the ") + SQVFR_ABI1_COMPAT_SDK + " SDK loads" +
+                         (why.empty() ? std::string() : ": " + why))
+                            .c_str());
     if (!a)
         return test_result();
     HMODULE module = GetModuleHandleW(path.c_str());
