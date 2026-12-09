@@ -49,12 +49,13 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- Settings ----
     {
         const W3Settings d = w3_settings(-1);
-        check(!d.on && d.follow && d.roomCapMiB == 0, "unset: off, the box following, the VRAM cap automatic");
+        check(d.on && d.follow && d.roomCapMiB == 0, "unset (0.9.0): on, the box following, the VRAM cap automatic");
         const W3Settings s = w3_settings(1, 0, 99999);
         check(s.on && !s.follow && s.roomCapMiB == W3Settings::kMaxCapMiB, "set: as given, the cap clamped to 4096 MiB");
         check(w3_settings(1, 1, 10).roomCapMiB == W3Settings::kMinCapMiB, "a tiny cap raised to 64 MiB");
-        check(!d.boxAtEye && w3_settings(1, -1, -1, 1).boxAtEye,
-              "ac_w3_box_at_eye (0.8.1): off by default (the box at the frame's start, as 0.8.0), 1 turns it on");
+        check(d.boxAtEye && !w3_settings(1, -1, -1, 0).boxAtEye,
+              "ac_w3_box_at_eye: on by default (0.9.0: the 0.8.1 run's box 16.9 ms old at the eye, the latest locate 0.73 "
+              "ms), 0 takes the box at the frame's start (0.8.0)");
         W3Latency l;
         check(w3_latency_text(l) == "the box's latency: no frame timed yet", "the latency line before a frame");
         l.frames = l.timed = 10;
@@ -249,6 +250,48 @@ int SIM_QVFR_TEST_MAIN() {
         const W3Measure n = q.measure();
         check(!w3_measure_pass(true, n, &why) && why.find("rim") != std::string::npos,
               ("an 8-step exposure jump on a textured box still FAILS: " + why).c_str());
+    }
+    {
+        // 0.9.0, the focus picture "a few steps darker" on high-contrast views (the 0.8.1 run's frame 2175): the whole box
+        // and its rim textured with bright specks (a fifth of the cells 0.85, the rest 0.3: 140 steps of local contrast),
+        // the focus picture's specks 25 steps darker (the post's concave curve on the detail resolved at twice the
+        // density), everything else exact. The 0.8.1 rule FAILED it (the mean signed -5 over 4, the raw rim 5 over 4, the
+        // rim's mean offset -5 over 3); it is the same look: the middle half of the cells exact, the rim beyond detail 0.
+        Pictures p;
+        for (uint32_t y = 0; y < p.gh; ++y)
+            for (uint32_t x = 0; x < p.gw; ++x) {
+                const bool speck = (x * 3 + y * 7) % 5 == 0;
+                const float v = speck ? 0.85f : 0.3f;
+                for (int ch = 0; ch < 3; ++ch) {
+                    p.at(x, y).a[ch] = v;
+                    if (p.inside(x, y))
+                        p.at(x, y).b[ch] = speck ? v - 25.0f / 255.0f : v;
+                }
+            }
+        const W3Measure m = p.measure();
+        std::string why;
+        const bool ok = w3_measure_pass(true, m, &why);
+        std::snprintf(what, sizeof(what), "darker detail at twice the density: %s -> %s", w3_measure_text(true, m).c_str(),
+                      why.c_str());
+        check(ok && m.offset < -kW3InteriorOffset && m.rimDiff > kW3Seam && m.rimOffset < -kW3RimOffset &&
+                  std::fabs(m.lookOffset) < 0.01 && m.rimDetail < 0.01 && std::fabs(m.rimLook) < 0.01 &&
+                  m.detailShare > 0.99,
+              what);
+        // The same box with an exposure fault on top (the focus picture 6 steps darker everywhere): FAILS on the look's
+        // offset inside and at the rim.
+        Pictures q = p;
+        for (uint32_t y = 0; y < q.gh; ++y)
+            for (uint32_t x = 0; x < q.gw; ++x)
+                if (q.inside(x, y))
+                    for (int ch = 0; ch < 3; ++ch)
+                        q.at(x, y).b[ch] -= 6.0f / 255.0f;
+        const W3Measure n = q.measure();
+        check(!w3_measure_pass(true, n, &why) && why.find("interior -6.00") != std::string::npos &&
+                  why.find("the rim -6.00") != std::string::npos,
+              ("an exposure fault on that box still FAILS (inside and at the rim): " + why).c_str());
+        // The linear-light ratio: B / A of the interior's luminance (the cells are sRGB-encoded 8-bit pictures).
+        check(m.linearRatio > 0.5 && m.linearRatio < 1.0 && n.linearRatio < m.linearRatio,
+              "the linear-light ratio: the darker specks under 1, the exposure fault further under");
     }
     {
         // Something drawn in the wrong place inside the box (a block of 8x8 cells 60 steps off): the 95th percentile FAILS.

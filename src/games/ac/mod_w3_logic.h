@@ -30,11 +30,12 @@ namespace acmod {
 // ---- Settings ----
 
 struct W3Settings {
-    bool on = false;         // ac_w3 (settings.json default 0): W2 with the box following, live sizes, W3's compares
+    bool on = true;          // ac_w3 (0.9.0: on by default; 0 ini only): W2 with the box following, live sizes
     bool follow = true;      // ac_w3_follow (live): the box where the core puts it; 0: fixed on each eye's view axis
     uint32_t roomCapMiB = 0; // ac_w3_room_mb (ini only): the room's VRAM cap; 0: automatic (w3_auto_cap_mib)
-    bool boxAtEye = false;   // ac_w3_box_at_eye (ini only, 0.8.1): a locate newer than the frame's box at the first eye's
-                             // scene start takes the box again there (both eyes still one box); 0: as 0.8.0
+    bool boxAtEye = true;    // ac_w3_box_at_eye (ini only, 0.8.1; 0.9.0 default 1): a locate newer than the frame's box
+                             // at the first eye's scene start takes the box again there (both eyes still one box; the
+                             // 0.8.1 run: the box's locate 16.9 ms old there, the latest 0.73 ms); 0: as 0.8.0
     static constexpr uint32_t kMinCapMiB = 64, kMaxCapMiB = 4096;
 };
 
@@ -240,6 +241,28 @@ inline constexpr double kW3Seam = 4.0, kW3RimOffset = 3.0;
 // the W4 run's fence frame 2325: -2.81 at worst), a look fault (exposure, tone, a colour cast) one way.
 inline constexpr double kW3DetailShare = 0.2;
 inline constexpr double kW3InteriorOffset = 4.0;
+// 0.9.0, the focus picture "a few steps darker" on high-contrast views (the 0.8.1 run's frame 2175: the interior's
+// offset -2.10, the rim 4.24 off the periphery with its offset -2.95 -> a SEAM; frame 2325 of the W4 run: -2.81). Measured
+// (reports\ac-focus-darker.md): the scene itself is NOT darker (the room vs the eye's scene colour in linear light, the
+// W2 compares of that run: median x1.004, x1.018 at frame 2175); the replay is exact (0.00); the focus picture is darker in
+// linear light (median x0.989, x0.977 at 2175) only through the post's non-linearity (the tone-weighted resolve, sRGB, the
+// tone curve, gamma: all concave) acting on the detail the focus view resolves inside an eye pixel; the saved pairs: the
+// cells under 10 steps of the eye's local contrast (27-33% of the box) +0.03 / -0.04 / -0.06 / +0.31 off, the median
+// cell -0.02 / -0.05 / -0.08 / +0.02, 87-100% of the signed sum from the cells over the median contrast; averaging the
+// cells in display values instead of linear light moves it by -0.5 to +0.5 only. So it is the same physical picture at a
+// higher density (as a native-resolution render would show), not a look fault. The judge now measures it so:
+//  - each cell averaged in LINEAR light (the 8-bit pictures decoded, averaged, re-encoded: what the eye integrates);
+//  - the interior's offset judged is the look's: the interquartile mean (the middle half) of the cells' signed
+//    differences, largest channel (a look fault, an exposure, tone or colour cast, moves every cell: the middle half moves
+//    with it; detail at the focus density moves the high-contrast tail only), the mean signed kept in the line;
+//  - the seam judged beyond detail, as the interior's mean and 95th percentile already are (each rim cell's difference
+//    less kW3DetailShare x the eye's local contrast there), its offset the rim pairs' interquartile mean; the raw rim and
+//    its mean offset kept in the line.
+// The limits are unchanged (4.0 / 4.0 / 3.0). The saved pairs re-scored (2175, 2325 x2, 4875): look offsets -0.15 / -0.27
+// / -0.35 / +0.09, rim beyond detail 0.90 / 0.33 / 0.17 / 0.69, rim look offsets -0.06 / -0.02 / -0.13 / +0.01: PASS; the
+// same pairs with the focus picture made 3-5% darker or brighter (an exposure fault) still FAIL in 11 of 16 (the mean
+// offset rule before: 11 of 16).
+inline constexpr double kW3Quartile = 0.25;  // the interquartile mean drops this share each side
 // The room's scene colour against the eye's, before any post (both tone mapped simply, x / (1 + x), sRGB-encoded): the
 // same camera at another density, so tighter.
 inline constexpr double kW3SceneMean = 3.0, kW3SceneP95 = 12.0;
@@ -256,8 +279,36 @@ struct W3Measure {
     // focus compare's p95 rule), and the median of that contrast (8-bit steps).
     double p95Detail = 0, contrastP50 = 0;
     double meanDetail = 0;  // 0.8.1: the mean of those differences (the focus compare's mean rule)
-    double offset = 0;      // 0.8.1: the interior cells' mean signed difference (B - A), the largest channel's
+    double offset = 0;      // 0.8.1: the interior cells' mean signed difference (B - A), the largest channel's (logged)
+    // 0.9.0 (kW3Quartile's note): the look's offsets, judged; the seam beyond detail, judged; and for the log, the share of
+    // the signed sum from the cells over the median contrast and B / A of the linear-light luminance over the interior.
+    double lookOffset = 0;  // the interior cells' interquartile mean signed difference, the largest channel's
+    double rimDetail = 0;   // the rim against the eye at the same place less kW3DetailShare x the eye's local contrast
+    double rimLook = 0;     // the rim pairs' interquartile mean signed difference (channels averaged)
+    double detailShare = 0; // of the interior's signed sum, the part from cells at or over the median contrast (0..1+)
+    double linearRatio = 0; // B / A, the interior's linear-light luminance (0: not measured)
 };
+
+// The interquartile mean: the mean of the middle half (kW3Quartile each side dropped) of `v` (sorted here).
+inline double w3_iqm(std::vector<double>& v) {
+    if (v.empty())
+        return 0;
+    std::sort(v.begin(), v.end());
+    const size_t drop = static_cast<size_t>(static_cast<double>(v.size()) * kW3Quartile);
+    double s = 0;
+    size_t n = 0;
+    for (size_t i = drop; i + drop < v.size(); ++i, ++n)
+        s += v[i];
+    return n ? s / static_cast<double>(n) : 0;
+}
+
+// A cell's value back to linear light: the 8-bit pictures' cells are sRGB-encoded (`hdr` false); the scene colour's are
+// tone mapped x / (1 + x) and sRGB-encoded (`hdr` true).
+inline double w3_linear(float v, bool hdr) {
+    const double c = std::clamp(static_cast<double>(v), 0.0, 1.0);
+    const double y = c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    return hdr ? (y < 0.999999 ? y / (1.0 - y) : 1e6) : y;
+}
 
 // The eye picture's local contrast at cell (x, y): the range of A over its valid 3 x 3 cells, largest channel, 8-bit steps.
 inline double w3_local_contrast(const W3Cell* g, uint32_t gw, uint32_t gh, int x, int y) {
@@ -294,11 +345,13 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                                                                                          : &g[static_cast<size_t>(y) * gw + x];
     };
     const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-    std::vector<double> d, detail, contrast;
+    std::vector<double> d, detail, contrast, signedCh[3], rimSigned;
     d.reserve(static_cast<size_t>(gw) * gh);
     detail.reserve(static_cast<size_t>(gw) * gh);
     contrast.reserve(static_cast<size_t>(gw) * gh);
-    double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0, signedSum[3] = {0, 0, 0};
+    double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0, rimDetailSum = 0, signedSum[3] = {0, 0, 0};
+    double linA = 0, linB = 0;
+    const bool hdr = !seam;  // the scene compare's cells are tone mapped HDR; the focus compares' 8-bit pictures
     for (int y = 0; y < static_cast<int>(gh); ++y)
         for (int x = 0; x < static_cast<int>(gw); ++x) {
             const W3Cell& c = *at(x, y);
@@ -312,8 +365,12 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                     if (seam && n && n->av > 0.5f) {  // the periphery just outside the box
                         seamSum += w3_max_diff(c.b, n->a);
                         eyeSum += w3_max_diff(c.a, n->a);
-                        rimSum += w3_max_diff(c.b, c.a);
-                        offSum += 255.0 * ((c.b[0] - c.a[0]) + (c.b[1] - c.a[1]) + (c.b[2] - c.a[2])) / 3.0;
+                        const double rd = w3_max_diff(c.b, c.a);
+                        rimSum += rd;
+                        rimDetailSum += std::max(0.0, rd - kW3DetailShare * w3_local_contrast(g, gw, gh, x, y));
+                        const double so = 255.0 * ((c.b[0] - c.a[0]) + (c.b[1] - c.a[1]) + (c.b[2] - c.a[2])) / 3.0;
+                        offSum += so;
+                        rimSigned.push_back(so);
                         ++m.rimPairs;
                     }
                 }
@@ -324,10 +381,16 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
                 d.push_back(diff);
                 contrast.push_back(local);
                 detail.push_back(std::max(0.0, diff - kW3DetailShare * local));
-                for (int k = 0; k < 3; ++k)
+                for (int k = 0; k < 3; ++k) {
                     signedSum[k] += 255.0 * (c.b[k] - c.a[k]);
+                    signedCh[k].push_back(255.0 * (c.b[k] - c.a[k]));
+                }
+                linA += 0.2126 * w3_linear(c.a[0], hdr) + 0.7152 * w3_linear(c.a[1], hdr) + 0.0722 * w3_linear(c.a[2], hdr);
+                linB += 0.2126 * w3_linear(c.b[0], hdr) + 0.7152 * w3_linear(c.b[1], hdr) + 0.0722 * w3_linear(c.b[2], hdr);
             }
         }
+    if (linA > 0)
+        m.linearRatio = linB / linA;
     m.cells = d.size();
     if (!d.empty()) {
         double s = 0;
@@ -348,8 +411,28 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
         }
         std::sort(detail.begin(), detail.end());
         m.p95Detail = detail[std::min(detail.size() - 1, detail.size() * 95 / 100)];
-        std::sort(contrast.begin(), contrast.end());
-        m.contrastP50 = contrast[contrast.size() / 2];
+        std::vector<double> sortedContrast = contrast;
+        std::sort(sortedContrast.begin(), sortedContrast.end());
+        m.contrastP50 = sortedContrast[sortedContrast.size() / 2];
+        // How much of the mean signed difference (its largest channel's) comes from the cells over the median contrast
+        // (before the interquartile mean sorts the channels' lists).
+        int big = 0;
+        for (int k = 1; k < 3; ++k)
+            if (std::fabs(signedSum[k]) > std::fabs(signedSum[big]))
+                big = k;
+        double all = 0, high = 0;
+        for (size_t i = 0; i < contrast.size() && i < signedCh[big].size(); ++i) {
+            all += signedCh[big][i];
+            if (contrast[i] >= m.contrastP50)
+                high += signedCh[big][i];
+        }
+        m.detailShare = std::fabs(all) > 1e-9 ? high / all : 0.0;
+        // The look's offset (0.9.0): each channel's interquartile mean, the largest kept.
+        for (int k = 0; k < 3; ++k) {
+            const double o = w3_iqm(signedCh[k]);
+            if (std::fabs(o) > std::fabs(m.lookOffset))
+                m.lookOffset = o;
+        }
     }
     if (seam && m.rimPairs) {
         m.seamMeasured = true;
@@ -358,6 +441,8 @@ inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam
         m.seamExcess = m.seam - m.eyeStep;
         m.rimOffset = offSum / static_cast<double>(m.rimPairs);
         m.rimDiff = rimSum / static_cast<double>(m.rimPairs);
+        m.rimDetail = rimDetailSum / static_cast<double>(m.rimPairs);
+        m.rimLook = w3_iqm(rimSigned);
     }
     return m;
 }
@@ -373,9 +458,11 @@ inline bool w3_measure_pass(bool focus, const W3Measure& m, std::string* why = n
     if (focus ? !(m.meanDetail <= meanMax) : !(m.mean <= meanMax))
         fail(focus ? printf_string("mean beyond detail %.2f over %.1f (raw %.2f)", m.meanDetail, meanMax, m.mean)
                    : printf_string("mean %.2f over %.1f", m.mean, meanMax));
-    if (focus && !(std::fabs(m.offset) <= kW3InteriorOffset))
-        fail(printf_string("the interior %+.2f off the eye (mean signed, largest channel; over %.1f)", m.offset,
-                           kW3InteriorOffset));
+    // 0.9.0: the look's offset (the middle half of the cells), not the mean (which the detail at the focus density moves).
+    if (focus && !(std::fabs(m.lookOffset) <= kW3InteriorOffset))
+        fail(printf_string("the interior %+.2f off the eye (the middle half of the cells' signed differences, largest "
+                           "channel; over %.1f)",
+                           m.lookOffset, kW3InteriorOffset));
     // The focus picture's p95: detail-aware (kW3DetailShare); the scene compare's: raw, as before.
     if (focus ? !(m.p95Detail <= p95Max) : !(m.p95 <= p95Max))
         fail(focus ? printf_string("95th percentile beyond detail %.2f over %.1f (raw %.2f; less %.1f x the eye's local "
@@ -386,12 +473,14 @@ inline bool w3_measure_pass(bool focus, const W3Measure& m, std::string* why = n
         if (!m.seamMeasured || m.rimPairs < kW3MinRimPairs)
             fail(printf_string("the box's edge not measured (%zu pairs, %zu wanted)", m.rimPairs, kW3MinRimPairs));
         else {
-            if (!(m.rimDiff <= kW3Seam))
-                fail(printf_string("a SEAM: the focus picture's rim %.2f off the periphery at the same place (over %.1f; the "
-                                   "step to the periphery outside %.2f, the eye's own there %.2f)",
-                                   m.rimDiff, kW3Seam, m.seam, m.eyeStep));
-            if (!(std::fabs(m.rimOffset) <= kW3RimOffset))
-                fail(printf_string("the rim %+.2f off the eye (over %.1f)", m.rimOffset, kW3RimOffset));
+            // 0.9.0: the seam beyond detail (as the interior's mean and 95th percentile), its offset the look's.
+            if (!(m.rimDetail <= kW3Seam))
+                fail(printf_string("a SEAM: the focus picture's rim %.2f off the periphery at the same place beyond detail "
+                                   "(raw %.2f; over %.1f; the step to the periphery outside %.2f, the eye's own there %.2f)",
+                                   m.rimDetail, m.rimDiff, kW3Seam, m.seam, m.eyeStep));
+            if (!(std::fabs(m.rimLook) <= kW3RimOffset))
+                fail(printf_string("the rim %+.2f off the eye (the middle half of its pairs; mean %+.2f; over %.1f)", m.rimLook,
+                                   m.rimOffset, kW3RimOffset));
         }
     }
     if (why)
@@ -404,14 +493,21 @@ inline std::string w3_measure_text(bool focus, const W3Measure& m) {
                                   m.cells, kW3Cell, kW3Cell, m.mean, m.p95, m.worst);
     if (focus)
         s += printf_string("; beyond detail (less %.1f x the eye's local contrast, median %.1f): mean %.2f, 95th percentile "
-                           "%.2f; the interior's offset %+.2f",
-                           kW3DetailShare, m.contrastP50, m.meanDetail, m.p95Detail, m.offset);
+                           "%.2f; the interior's offset %+.2f (the look's: the middle half of the cells; the mean %+.2f, "
+                           "%.0f%% of it from the cells at or over the median contrast)",
+                           kW3DetailShare, m.contrastP50, m.meanDetail, m.p95Detail, m.lookOffset, m.offset,
+                           100.0 * m.detailShare);
     if (focus)
-        s += m.seamMeasured ? printf_string("; the box's edge (%zu pairs): the rim against the periphery there %.2f, rim offset "
-                                            "%+.2f; the step to the periphery outside %.2f, the eye's own there %.2f (excess "
-                                            "%+.2f)",
-                                            m.rimPairs, m.rimDiff, m.rimOffset, m.seam, m.eyeStep, m.seamExcess)
+        s += m.seamMeasured ? printf_string("; the box's edge (%zu pairs): the rim against the periphery there %.2f beyond "
+                                            "detail (raw %.2f), rim offset %+.2f (the look's; the mean %+.2f); the step to the "
+                                            "periphery outside %.2f, the eye's own there %.2f (excess %+.2f)",
+                                            m.rimPairs, m.rimDetail, m.rimDiff, m.rimLook, m.rimOffset, m.seam, m.eyeStep,
+                                            m.seamExcess)
                             : std::string("; the box's edge not measured");
+    // 0.9.0: the brightness in linear light (cells averaged in linear light: the focus compares' 8-bit pictures decoded;
+    // the scene compare's tone mapping undone): B / A over the interior.
+    if (m.linearRatio > 0)
+        s += printf_string("; in linear light B / A x%.4f", m.linearRatio);
     return s;
 }
 
@@ -424,10 +520,10 @@ struct W3Compares {
         worstMeanDetail = std::max(worstMeanDetail, m.meanDetail);
         worstP95 = std::max(worstP95, m.p95);
         worstP95Detail = std::max(worstP95Detail, m.p95Detail);
-        if (m.seamMeasured) {
-            worstSeam = std::max(worstSeam, m.rimDiff);
-            if (std::fabs(m.rimOffset) > std::fabs(worstOffset))
-                worstOffset = m.rimOffset;
+        if (m.seamMeasured) {  // (0.9.0: the judged seam and rim offset)
+            worstSeam = std::max(worstSeam, m.rimDetail);
+            if (std::fabs(m.rimLook) > std::fabs(worstOffset))
+                worstOffset = m.rimLook;
         }
     }
     std::string text(const char* what, bool focus) const {
@@ -437,7 +533,7 @@ struct W3Compares {
                                       static_cast<unsigned long long>(pass), static_cast<unsigned long long>(pass + fail),
                                       worstMean, worstP95);
         if (focus)
-            s += printf_string(" (beyond detail: mean %.2f, 95th percentile %.2f), seam %.2f, rim offset %+.2f",
+            s += printf_string(" (beyond detail: mean %.2f, 95th percentile %.2f), seam %.2f beyond detail, rim offset %+.2f",
                                worstMeanDetail, worstP95Detail, worstSeam, worstOffset);
         return s + " 8-bit steps)";
     }

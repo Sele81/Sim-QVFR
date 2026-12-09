@@ -39,7 +39,8 @@ namespace acmod {
 // ---- Settings ----
 
 struct W4Settings {
-    bool on = false;      // ac_w4 (settings.json default 0): the focus picture by the game's own post, replayed
+    bool on = true;       // ac_w4 (0.9.0: on by default; 0 ini only): the focus picture by the game's own post, replayed
+                          // (W3's transfer the fallback where the chain isn't recognised)
     std::string shaders;  // ac_w4_shaders (ini only, a developer's): the passes' pixel shaders by role, replacing the
                           // game's known ones ("resolve=<16 hex>,tone=<16 hex>,..."; empty: the game's)
     bool structure = true;  // ac_w4_structure (ini only, 0.8.0): passes whose shader isn't a known one recognised by
@@ -544,6 +545,18 @@ inline std::string w4_split_text(const W4Split& s) {
                                                                                      : "the post at the other density";
         t += printf_string("; the rest (the post at the focus density) about %.2f; the largest part: %s", rest, largest);
     }
+    // 0.9.0: the brightness in linear light, before the post (the room's scene colour against the eye's) and as displayed
+    // (the focus picture against the eye's final), and the look's offset: a scene at x1.00 and a picture under it with the
+    // look's offset near 0 is the post's non-linearity on the detail the focus view resolves (the same picture at a higher
+    // density), a picture off with the look's offset is a look fault (exposure, tone, a colour cast).
+    if (s.judge && s.scene && s.judgeM.linearRatio > 0 && s.sceneM.linearRatio > 0)
+        t += printf_string("; in linear light: the scene before the post x%.4f, the picture as displayed x%.4f (the look's "
+                           "offset %+.2f, the mean's %+.2f with %.0f%% of it from the high-contrast half) -> %s",
+                           s.sceneM.linearRatio, s.judgeM.linearRatio, s.judgeM.lookOffset, s.judgeM.offset,
+                           100.0 * s.judgeM.detailShare,
+                           std::fabs(s.judgeM.lookOffset) <= 1.0 && std::fabs(s.sceneM.linearRatio - 1.0) <= 0.03
+                               ? "the scene as bright as the eye's; any darker picture is the post on finer detail"
+                               : "a difference in the look or the scene: see the compares");
     return t;
 }
 
