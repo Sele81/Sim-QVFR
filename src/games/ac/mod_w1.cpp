@@ -254,7 +254,7 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
 }
 
 void W0::w1_stamp(ID3D11DeviceContext* context, int slot) {
-    if (!w1Timing_ || slot < 0 || slot > 9 || w1Timing_->stamped[slot])
+    if (!w1Timing_ || slot < 0 || slot > 17 || w1Timing_->stamped[slot])
         return;
     context->End(w1Timing_->ts[slot]);
     w1Timing_->stamped[slot] = true;
@@ -298,6 +298,27 @@ void W0::w1_read_timings(ID3D11DeviceContext* context) {
                 ++w2c_.gpuTransferFrames;
                 w2Since_.gpuTransfer += ms;
                 ++w2Since_.gpuTransferFrames;
+            }
+        }
+        // W4: each eye's tone pass's probe and replays (10 + 4e, 11 + 4e) and its final's (12 + 4e, 13 + 4e), where stamped.
+        if (hr == S_OK && !dj.Disjoint && dj.Frequency) {
+            uint64_t sum = 0;
+            bool any = false;
+            for (int i = 10; i < 18; i += 2) {
+                uint64_t a = 0, b = 0;
+                if (t.stamped[i] && t.stamped[i + 1] &&
+                    context->GetData(t.ts[i], &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    context->GetData(t.ts[i + 1], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && b >= a) {
+                    sum += b - a;
+                    any = true;
+                }
+            }
+            if (any) {
+                const double ms = static_cast<double>(sum) * 1000.0 / static_cast<double>(dj.Frequency);
+                w4c_.gpuMs += ms;
+                ++w4c_.gpuFrames;
+                w4Since_.gpuMs += ms;
+                ++w4Since_.gpuFrames;
             }
         }
         if (all && ts[1] >= ts[0] && ts[3] >= ts[2]) {

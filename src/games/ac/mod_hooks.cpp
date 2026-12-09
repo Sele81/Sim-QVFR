@@ -15,6 +15,7 @@ namespace {
 std::atomic<W0*> g_w0{nullptr};
 std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2): W0 takes draw_call_after too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -70,6 +71,8 @@ void t_draw_after(void* c, int32_t entry, uint32_t count, uint32_t, uint32_t sta
 }
 void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
     to_probe("draw", [&](Probe& p) { p.on_draw(c, call); });
+    if (g_w4.load(std::memory_order_acquire))
+        to_w0("draw_call_after", [&](W0& x) { x.on_draw_call_after(c, call); });
 }
 // The probe reads W0's tracker (its pass notes, its frame's eyes): W0's frame moves on first, at any call.
 void w0_first(void* c) {
@@ -154,7 +157,11 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     o.draw = w0 ? t_draw : nullptr;
     o.draw_after = w0 ? t_draw_after : nullptr;
     o.viewports = w0 ? t_viewports : nullptr;
-    o.draw_call_after = probe ? t_draw_call_after : nullptr;
+    // W4 (ac_w4 with ac_w2): after each draw with all its arguments (its replay redraws the game's tone pass and final
+    // once into a 2x2 probe). Off: as before.
+    const bool w4 = w0 && w0->w4_settings().on && w0->w2_settings().on;
+    g_w4.store(w4, std::memory_order_release);
+    o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
     o.unmap = probe ? t_unmap : nullptr;
     o.update = probe ? t_update : nullptr;
     o.resolve = t_resolve;
@@ -170,6 +177,7 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1), &o) != 1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
+        g_w4.store(false);
         return false;
     }
     g_installed.store(true);
@@ -180,6 +188,7 @@ void hooks_uninstall(const SqvfrHost* host) {
     if (!g_installed.exchange(false))
         return;
     host->d3d11_hooks_uninstall();  // the observers waited out: the parts may be let go after this
+    g_w4.store(false);
     g_w0.store(nullptr);
     g_probe.store(nullptr);
 }

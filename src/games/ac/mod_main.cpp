@@ -19,6 +19,10 @@
 // convergence), the focus view's size follows the headset menu live (qvfr_live_resolution 1) inside a room sized once,
 // and W3's compares judge what the player sees.
 //
+// Stage W4 (0.7.0, ac_w4 with ac_w2, default 0; mod_w4_logic.h): the focus picture by the game's own post-processing
+// replayed on the focus view (each eye's post passes recognised, their pixel shaders run again at the focus view's size
+// with the eye's glare, exposure and dither), W3's transfer only where the chain isn't the known one.
+//
 // Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
@@ -37,7 +41,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.6.0";
+constexpr const char* kVersion = "0.7.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -133,6 +137,7 @@ public:
             w0_.w3_set_box(focusFraction, focusFractionY);
             // The mod's live switches (its page in the headset menu writes them; the core calls here after each change).
             w0_.w3_set_live_switches(toggle("ac_w3_follow"), sqvfr::setting_int(host_, "ac_w2_residual", -1));
+            w0_.w4_set_live(toggle("ac_w4"));
         });
     }
     // OpenComposite games destroy swapchains off the frame thread in some runtimes (ACC); AC's measured runs did it on
@@ -204,6 +209,10 @@ public:
             log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s%s", w3.on ? 1 : 0,
                                      w3.follow ? 1 : 0, w3.roomCapMiB, w3.roomCapMiB ? "" : " (automatic)",
                                      w3.on && !w2.on ? " (ac_w2 is 0: W3 needs it, so W3 is off)" : ""));
+            const acmod::W4Settings& w4 = w0_.w4_settings();
+            log(acmod::printf_string("ac: W4: ac_w4 %d%s%s", w4.on ? 1 : 0,
+                                     w4.shaders.empty() ? "" : (", ac_w4_shaders " + w4.shaders).c_str(),
+                                     w4.on && !w2.on ? " (ac_w2 is 0: W4 needs it, so W4 is off)" : ""));
         });
         return ok;
     }
@@ -292,6 +301,10 @@ private:
         w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
                                             sqvfr::setting_int(host_, "ac_w3_room_mb", -1)));
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
+        std::string w4Shaders;
+        sqvfr::setting(host_, "ac_w4_shaders", w4Shaders);
+        w0_.configure_w4(acmod::w4_settings(toggle("ac_w4"), w4Shaders));
+        w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
         const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");

@@ -410,6 +410,8 @@ void W0::w2_session_start() {
     w2CensusSince_ = W2Census();
     w2Pass_ = W2Pass();
     w2PassesSaid_.clear();
+    if (!w2Settings_.on)
+        w4_session_start();  // (says nothing with ac_w4 off; with it on, that W2 is off)
     w3c_ = W3Counts();
     w3FocusC_ = w3SceneC_ = W3Compares();
     w3HavePrev_ = false;
@@ -472,6 +474,7 @@ void W0::w2_session_start() {
             w3Room_.maxFocusH, w2Settings_.compareEvery, kW3Cell, kW3Cell, kW3FocusMean, kW3FocusP95, kW3Seam,
             kW3RimOffset, kW3SceneMean, kW3SceneP95));
     }
+    w4_session_start();
 }
 
 void W0::w2_release() {
@@ -521,6 +524,7 @@ void W0::w2_release() {
     w2Pending_ = w2Reuse_ = false;
     drop(w3MeasureCs_);
     drop(w3K_);
+    w4_release();  // (before W3's reads: it drops their saves' copies)
     for (W3Read& r : w3Reads_) {
         drop(r.out);
         drop(r.staging);
@@ -539,6 +543,7 @@ void W0::w2_session_end() {
         bool pass = false;
         log((w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass)) + " [at the session's end]");
     }
+    w4_session_end();
     w2_release();
 }
 
@@ -551,6 +556,7 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
     QueryPerformanceCounter(&t0);
     w2_pass_done();
     w2_collect(context);
+    w4_frame_begin();
     if (w2Settings_.follow || w3Settings_.on)
         w2Fixation_.frame_end();
     ++w2c_.frames;
@@ -1290,9 +1296,12 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             k.grid[2] = (g.f.x - static_cast<float>(g.fit[0])) / static_cast<float>(g.fit[2]) * kW2Grid - 0.5f;
             k.grid[3] = (g.f.y - static_cast<float>(g.fit[1])) / static_cast<float>(g.fit[3]) * kW2Grid - 0.5f;
             k.misc[0] = strength;
-            d->UpdateSubresource(w2K_, 0, nullptr, &k, 0, 0);
+            // W4: the focus picture by the game's own post, replayed in the eye's post this frame (else the transfer).
+            const bool replayed = w4_compose(d, v, e, g);
             ID3D11ShaderResourceView* none[4] = {};
             ID3D11UnorderedAccessView* noUav = nullptr;
+            if (!replayed) {
+            d->UpdateSubresource(w2K_, 0, nullptr, &k, 0, 0);
             // The fit: the eye's "before" against its final over the focus rectangle.
             d->ClearUnorderedAccessViewUint(w2AccUav_, zeros);
             d->CSSetShader(w2FitCs_, nullptr, 0);
@@ -1335,6 +1344,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->Draw(3, 0);
             d->OMSetRenderTargets(0, nullptr, nullptr);
             d->PSSetShaderResources(0, 4, none);
+            }
             d->CopySubresourceRegion(w2Atlas_, 0, v * layout.cw, layout.ch, 0, w2FocusFinal_[v].tex, 0, nullptr);
             // The eye's final over the focus rectangle, for the check and the pictures.
             if ((g.compare || g.save) && w2_texture(w2EyeCrop_[v], g.fit[2], g.fit[3], unorm, false)) {
@@ -1351,7 +1361,10 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
                               y0 = static_cast<int32_t>(std::floor(g.f.y)) - kW3Margin;
                 const int32_t region[4] = {x0, y0, static_cast<int32_t>(std::ceil(g.f.w)) + 2 * kW3Margin + 1,
                                            static_cast<int32_t>(std::ceil(g.f.h)) + 2 * kW3Margin + 1};
-                w3_measure(d, true, v, w2AtlasPostSrv_, shift, bounds, w2FocusFinal_[v].srv, g, region);
+                if (W3Read* r = w3_measure(d, true, v, w2AtlasPostSrv_, shift, bounds, w2FocusFinal_[v].srv, g, region))
+                    r->eye = e;
+                // W4's replay check: the post replayed on the eye's own scene over the focus rectangle vs its final.
+                w4_check_measure(d, v, e, g, w2AtlasPostSrv_, v * layout.cw);
             }
         }
     }
@@ -1605,6 +1618,7 @@ void W0::w2_summary(uint64_t frames) {
                           : "not timed yet",
                       w2Focus_.text("focus picture").c_str(), w2Scene_.text("room vs eye").c_str()));
     log(w2_census_text(w2CensusSince_, frames, "since the last summary"));
+    w4_summary(frames);
     if (w3Settings_.on)
         log(printf_string("summary frame %llu: W3: the focus view %ux%u, %llu frames following (%llu from a gaze sample), "
                           "largest move in a frame %.2f deg, stale %llu, late %llu, live size changes %llu, clamped frames "
@@ -1627,6 +1641,10 @@ void W0::w2_verdict_now() {
     log(w2_census_text(w2Census_, w2c_.frames, "the session so far"));
     bool pass = false;
     log(w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass));
+    if (w4Settings_.on) {
+        bool w4Pass = false;
+        log(w4_verdict(w4_tally(), w4Pass));
+    }
 }
 
 // ---- W3: the measure, its reads, the tally ----
@@ -1650,10 +1668,11 @@ bool W0::w3_tools() {
     return w3ToolsOk_;
 }
 
-void W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
-                    const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4]) {
+W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
+                           const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
+                           const W2Eye& g, const int32_t (&region)[4], int kind) {
     if (!a || !b || !w3_tools() || w3Reads_.size() >= 8 || region[2] < 16 || region[3] < 16)
-        return;
+        return nullptr;
     const uint32_t gw = static_cast<uint32_t>(region[2]) / kW3Cell, gh = static_cast<uint32_t>(region[3]) / kW3Cell;
     W3Read r;
     r.gw = gw;
@@ -1661,13 +1680,14 @@ void W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderRe
     r.frame = current_;
     r.focus = focus;
     r.view = view;
+    r.kind = kind >= 0 ? kind : focus ? 1 : 0;
     D3D11_TEXTURE2D_DESC td = {2 * gw, gh, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_UNORDERED_ACCESS, 0, 0};
     ID3D11UnorderedAccessView* uav = nullptr;
     if (FAILED(device_->CreateTexture2D(&td, nullptr, &r.out)) ||
         FAILED(device_->CreateUnorderedAccessView(r.out, nullptr, &uav))) {
         drop(r.out);
-        return;
+        return nullptr;
     }
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
@@ -1675,7 +1695,7 @@ void W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderRe
     if (FAILED(device_->CreateTexture2D(&td, nullptr, &r.staging))) {
         drop(uav);
         drop(r.out);
-        return;
+        return nullptr;
     }
     // B's taps a side: about one bilinear tap per two focus texels of the cell, 2 to 16.
     const float sx = g.f.w > 0 ? static_cast<float>(g.fw) / g.f.w : 1.0f;
@@ -1710,7 +1730,54 @@ void W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderRe
     d->CSSetShader(nullptr, nullptr, 0);
     d->CopyResource(r.staging, r.out);
     drop(uav);
+    // W4 with ac_save: the pair this measure compares (A over its region, B whole), kept until its result, saved if it
+    // fails (kW4SaveFailMax a session).
+    if (w4Settings_.on && settings_.save && r.kind != 0 && w4SavedFails_ < 3)
+        w3_keep_pair(d, r, a, aShift, aBounds, b, region);
     w3Reads_.push_back(r);
+    return &w3Reads_.back();
+}
+
+void W0::w3_keep_pair(ID3D11DeviceContext* d, W3Read& r, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
+                      const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const int32_t (&region)[4]) {
+    const auto copy_of = [&](ID3D11ShaderResourceView* v, const int32_t (&box)[4], ID3D11Texture2D*& out) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        v->GetDesc(&sd);
+        ID3D11Resource* res = nullptr;
+        v->GetResource(&res);
+        const bool ok8 = sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM || sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (res && ok8 && box[2] > 0 && box[3] > 0) {
+            D3D11_TEXTURE2D_DESC td = {static_cast<UINT>(box[2]), static_cast<UINT>(box[3]), 1, 1, sd.Format, {1, 0},
+                                       D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+            if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &out))) {
+                const D3D11_BOX bx = {static_cast<UINT>(box[0]), static_cast<UINT>(box[1]), 0,
+                                      static_cast<UINT>(box[0] + box[2]), static_cast<UINT>(box[1] + box[3]), 1};
+                d->CopySubresourceRegion(out, 0, 0, 0, 0, res, 0, &bx);
+            }
+        }
+        drop(res);
+    };
+    // A: the region (eye pixels) inside A's bounds, at its texels (+ the shift).
+    const int32_t x0 = std::max(region[0], aBounds[0]), y0 = std::max(region[1], aBounds[1]);
+    const int32_t x1 = std::min(region[0] + region[2], aBounds[2]), y1 = std::min(region[1] + region[3], aBounds[3]);
+    const int32_t abox[4] = {x0 + aShift[0], y0 + aShift[1], x1 - x0, y1 - y0};
+    copy_of(a, abox, r.saveA);
+    r.saveARect[0] = r.saveARect[1] = 0;
+    r.saveARect[2] = abox[2];
+    r.saveARect[3] = abox[3];
+    ID3D11Resource* bres = nullptr;
+    b->GetResource(&bres);
+    ID3D11Texture2D* bt = nullptr;
+    if (bres && SUCCEEDED(bres->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bt))) && bt) {
+        D3D11_TEXTURE2D_DESC bd = {};
+        bt->GetDesc(&bd);
+        const int32_t bbox[4] = {0, 0, static_cast<int32_t>(bd.Width), static_cast<int32_t>(bd.Height)};
+        copy_of(b, bbox, r.saveB);
+        r.saveBRect[2] = bbox[2];
+        r.saveBRect[3] = bbox[3];
+        bt->Release();
+    }
+    drop(bres);
 }
 
 // The measures that came back (never waiting on the GPU; `all` false): their numbers, the verdict on each, a line.
@@ -1742,6 +1809,17 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             context->Unmap(r.staging, 0);
             const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
             std::string why;
+            if (r.kind == 2) {  // W4's replay check: its own rule
+                const bool ok = w4_check_pass(ms, &why);
+                w4Check_.add(ms, ok);
+                log(printf_string("W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
+                                  "own scene over the focus rectangle vs the eye's final): %s -> %s",
+                                  static_cast<unsigned long long>(r.frame), r.view, r.eye, w3_measure_text(true, ms).c_str(),
+                                  ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+                w4_result(r, ms, ok);
+                if (!ok)
+                    w3_save_pair(context, r, "W4-replay-check");
+            } else {
             const bool ok = w3_measure_pass(r.focus, ms, &why);
             (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
             log(printf_string("W3 compare (frame %llu, %s %d, %s): %s -> %s", static_cast<unsigned long long>(r.frame),
@@ -1750,11 +1828,17 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
                                       : "the room vs the eye's scene colour, tone mapped",
                               w3_measure_text(r.focus, ms).c_str(),
                               ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+            w4_result(r, ms, ok);
+            if (!ok && r.focus)
+                w3_save_pair(context, r, "focus-picture");
+            }
         } else {
             log(printf_string("W3 compare (frame %llu): couldn't be read back", static_cast<unsigned long long>(r.frame)));
         }
         drop(r.staging);
         drop(r.out);
+        drop(r.saveA);
+        drop(r.saveB);
         it = w3Reads_.erase(it);
     }
 }

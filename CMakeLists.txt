@@ -568,8 +568,8 @@ endif()
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
-  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_hooks.cpp
-  src/games/ac/mod_asked_copy.cpp)
+  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
+  src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -1248,6 +1248,22 @@ add_dependencies(ac_w3_warp_test sim_qvfr_ac)
 target_include_directories(ac_w3_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w3_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w3_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
+# chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
+sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
+target_include_directories(ac_w4_test PRIVATE src src/mod_api)
+target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a
+# brightness pass, YEBIS's input, a half-size glare, the tone pass from a vertex buffer, the final's fade) with the HUD
+# drawn in the scene: the focus picture by the replayed post against the chain run on a true focus-density render, W3's
+# seam measure, the replay checks and the verdict PASS; an unknown chain falls back to W3's transfer; ac_w4=0 unchanged.
+sim_qvfr_test(ac_w4_warp_test tests/ac_w4_warp_test.cpp)
+target_compile_definitions(ac_w4_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w4_warp_test sim_qvfr_ac)
+target_include_directories(ac_w4_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w4_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w4_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # The same with the game's device made before the layer loads (as Assetto Corsa's is): adopted at its first call
 # (SQVFR_MVS_ADOPT_EXISTING_DEVICE), the eye targets widened, the verdict PASS.
 sim_qvfr_test(ac_w0_adopt_warp_test tests/ac_w0_warp_test.cpp)

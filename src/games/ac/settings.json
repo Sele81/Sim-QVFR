@@ -123,7 +123,7 @@
       "key": "ac_w2_residual",
       "type": "number",
       "label": "Glare and vignette carried over",
-      "help": "How much of the eye's large-scale glow, glare and vignette the focus view takes over, on top of its colours (0: the colours alone). With stage W3 it changes at once.",
+      "help": "With the colour match (stage W2 and W3, or where stage W4 can't run the game's own post-processing): how much of the eye's large-scale glow, glare and vignette the focus view takes over, on top of its colours (0: the colours alone). With stage W3 it changes at once.",
       "min": 0,
       "max": 200,
       "integer": true,
@@ -155,6 +155,20 @@
     },
     {
       "type": "section",
+      "id": "w4",
+      "label": "QVFR test (stage W4)",
+      "help": "The focus view's look made by the game's own post-processing (its tone mapping, colours, glare, vignette and fades), run again on the focus view, instead of a colour match."
+    },
+    {
+      "key": "ac_w4",
+      "type": "toggle",
+      "label": "The game's own post-processing on the focus view (stage W4)",
+      "help": "On: the focus view gets the game's own tone mapping, colours and fades and the eye's own glare, so it matches the picture around it with no edge. Off: the colour match of stage W2 and W3 (Glare and vignette carried over applies to it). Needs stage W2; switching it in the headset menu works when it was on at the session's start.",
+      "default": false,
+      "enable_if": { "key": "ac_w2", "equals": true }
+    },
+    {
+      "type": "section",
       "id": "diagnostics",
       "label": "Diagnostics",
       "help": "A log-only probe of how Assetto Corsa draws each frame, for Sim-QVFR's development. It changes nothing in the game's picture."
@@ -167,7 +181,7 @@
       "key": "ac_save",
       "type": "toggle",
       "label": "Save the left eye's picture",
-      "help": "At the two described frames, the left eye's final picture is saved as an image in the captures folder; at four later frames (the 1800th to the 3600th with the eyes drawn) also the left eye's depth and the game's copy of it, as grey images.",
+      "help": "At the two described frames, the left eye's final picture is saved as an image in the captures folder; at four later frames (the 1800th to the 3600th with the eyes drawn) also the left eye's depth and the game's copy of it, as grey images; with stage W4, a focus-view check that fails saves its two pictures (three times a session at most).",
       "default": false
     },
     {

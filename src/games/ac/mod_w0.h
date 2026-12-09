@@ -90,6 +90,7 @@
 #include "mod_w1_logic.h"
 #include "mod_w2_logic.h"
 #include "mod_w3_logic.h"
+#include "mod_w4_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -188,6 +189,16 @@ public:
     void w3_set_box(double focusFraction, double focusFractionY);
     void w3_set_focus_scales(double focus, double focusHeight);
     void w3_set_live_switches(int follow, long long residualPercent);
+
+    // ---- W4 (mod_w4.cpp, mod_w4_logic.h): the focus picture by the game's own post, replayed ----
+    void configure_w4(const W4Settings& settings);
+    const W4Settings& w4_settings() const { return w4Settings_; }
+    // After any draw went on (SqvfrD3D11Observers::draw_call_after, installed with ac_w4): an eye post's pass of a known
+    // role recorded; after the tone pass and the final, the focus view's replay.
+    void on_draw_call_after(void* context, const SqvfrDrawCall* call);
+    // Live (the mod's page in the headset menu, after xrEndFrame): ac_w4 off shows W3's transfer again, on the replay
+    // (only where the session started with ac_w4 1: the observer it needs goes in at the session's start). -1: as is.
+    void w4_set_live(int on);
 
 private:
     struct PsInfo {
@@ -563,9 +574,10 @@ private:
     // first draw), read back frames later.
     struct W1Timing {
         ID3D11Query* disjoint = nullptr;
-        // eye 0 start, end, eye 1 start, end; W2: eye 0's snapshot start, end, eye 1's, the atlas's start, end
-        ID3D11Query* ts[10] = {};
-        bool stamped[10] = {};
+        // eye 0 start, end, eye 1 start, end; W2: eye 0's snapshot start, end, eye 1's, the atlas's start, end; W4 (10-17):
+        // per tracker eye e at 10 + 4e: its tone pass's probe and replays start, end, its final's start, end
+        ID3D11Query* ts[18] = {};
+        bool stamped[18] = {};
         uint64_t frame = 0;
         bool on = true;  // the second view drawn in that frame
         bool ended = false;
@@ -830,20 +842,143 @@ private:
         uint64_t frame = 0;
         bool focus = true;
         int view = 0;
+        // W4: kind 0 the scene (W3's room vs eye), 1 the focus picture (W3's judge), 2 W4's replay check; with ac_save,
+        // the pair the measure compared (A over its region, B the focus picture), saved if it fails (kept until read).
+        int kind = 0;
+        int eye = -1;  // the game's eye the measured view is (W4's split)
+        ID3D11Texture2D* saveA = nullptr;
+        ID3D11Texture2D* saveB = nullptr;
+        int32_t saveARect[4] = {}, saveBRect[4] = {};
     };
     std::vector<W3Read> w3Reads_;
     bool w3_tools();
     // Records W3's measure on the deferred context `d` (executed with W2's list): A `a` (texel = eye pixel + aShift, valid
     // inside aBounds x0, y0, x1, y1 in eye pixels), B `b` (the focus view's texture over g's focus rectangle), over
     // `region` (eye pixels x, y, width, height).
-    void w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
-                    const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4]);
+    // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check. Returns the read queued (null: none).
+    W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
+                       const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4],
+                       int kind = -1);
     void w3_read(ID3D11DeviceContext* context, bool all);
+    // ac_save with W4: a measure's pair copied (A over its region, B whole) on the deferred context, kept in its read.
+    void w3_keep_pair(ID3D11DeviceContext* d, W3Read& r, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
+                      const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const int32_t (&region)[4]);
+    // ... saved when its compare failed (3 failures a session at most); `what` names B.
+    void w3_save_pair(ID3D11DeviceContext* context, const W3Read& r, const char* what);
     W3Tally w3_tally() const;
     void w3_frame_geometry(double& fx, double& fy, bool& follow, uint32_t& fw, uint32_t& fh);
     // cbCamera's projection (+64.., the first eight floats), read with the camera.
     float cameraProj_[8] = {};
     bool cameraProjRead_ = false;
+
+    // ---- W4 (mod_w4.cpp) ----
+    // An eye post's pass of a known role, recorded at its draw (draw_call_after): the game's pixel shader (and the
+    // resolve's pixel-position twin), its constant buffers copied (W4's own buffers, by role and slot), its samplers and
+    // shader resources (references), the slot its input sits in, its target's formats.
+    struct W4Pass {
+        bool seen = false;
+        int eye = -1;
+        uint64_t frame = UINT64_MAX;
+        ID3D11PixelShader* ps = nullptr;
+        ID3D11PixelShader* twin = nullptr;
+        ID3D11Buffer* cb[14] = {};  // W4's snapshots (not references: w4Cb_ owns them)
+        ID3D11SamplerState* samplers[16] = {};
+        ID3D11ShaderResourceView* srvs[16] = {};
+        int inputSlot = -1;
+        DXGI_FORMAT inputView = DXGI_FORMAT_UNKNOWN;  // the format the pass reads its input with
+        void* target = nullptr;                        // its render target 0's texture (compared only)
+        DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    // A texture of W4's: a role's output at the focus view's size (or the check's), its views by format.
+    struct W4Img {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv[2] = {};
+        DXGI_FORMAT srvFormat[2] = {};
+        uint32_t w = 0, h = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    // Where a replay draws: the part of the eye it shows (eye UV x0, y0, w, h), its size, and where the resolve reads (the
+    // room's focus viewport, or the eye's own pixels for the check).
+    struct W4Geometry {
+        float eyeUv[4] = {};
+        uint32_t w = 0, h = 0;
+        float msOffset[2] = {};
+    };
+    void w4_session_start();
+    void w4_session_end();
+    void w4_release();
+    void w4_frame_begin();
+    void w4_drop_passes();
+    bool w4_tools();
+    bool w4_image(W4Img& img, uint32_t w, uint32_t h, DXGI_FORMAT format, DXGI_FORMAT rtvFormat);
+    ID3D11ShaderResourceView* w4_view(W4Img& img, DXGI_FORMAT format);
+    void w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11PixelShader* ps, const PsInfo& info);
+    bool w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* call, uint32_t texcoords);
+    // Records `role`'s replay on the deferred context into `out` from `in` (null: the resolve's multisampled source).
+    bool w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe);
+    void w4_after_tone(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
+    void w4_after_final(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
+    void w4_fall_back(int eye, const std::string& why);
+    // w2_atlas's part: view `v`'s focus picture from eye `e`'s replay into W2's focus final (true), or not this frame.
+    bool w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g);
+    void w4_check_measure(ID3D11DeviceContext* d, int v, int e, const W2Eye& g, ID3D11ShaderResourceView* atlas,
+                          uint32_t cellX);
+    void w4_result(const W3Read& r, const W3Measure& m, bool ok);
+    void w4_summary(uint64_t frames);
+    W4Tally w4_tally() const;
+
+    W4Settings w4Settings_;
+    std::atomic<bool> w4Live_{true};
+    std::vector<W4Shader> w4Shaders_;
+    bool w4ShadersBad_ = false;
+    std::string w4ShadersWhy_;
+    W4Pass w4Pass_[kW4Roles];       // the current eye's (the eyes run one after the other)
+    W4ChainSeen w4Chain_;
+    W4ChainSeen w4EyeChain_[2];     // each eye's this frame (why an eye wasn't replayed, said at the atlas)
+    int w4ChainEye_ = -1;
+    uint64_t w4ChainFrame_ = UINT64_MAX;
+    uint32_t w4PostDraws_ = 0;      // draws seen in the current eye's post (the chain's order)
+    bool w4ToneDone_[2] = {};       // this frame: eye e's tone pass replayed (the final may follow)
+    uint64_t w4Done_[2] = {UINT64_MAX, UINT64_MAX};  // the frame eye e's focus picture was replayed in
+    uint64_t w4CheckDone_[2] = {UINT64_MAX, UINT64_MAX};  // ... and its replay check
+    uint32_t w4DoneW_[2] = {}, w4DoneH_[2] = {};
+    W4Geometry w4CheckGeo_[2];
+    ID3D11Buffer* w4Cb_[kW4Roles][14] = {};
+    uint32_t w4CbBytes_[kW4Roles][14] = {};
+    W4Img w4Img_[kW4Roles];         // resolve, brightness, input, tone (shared by the eyes); final per eye below
+    W4Img w4Final_[2];
+    W4Img w4ChkImg_[kW4Roles];
+    W4Img w4ChkFinal_[2];
+    ID3D11Texture2D* w4Probe_[2][3] = {};  // [0] the tone pass's, [1] the final's: 2x2 RGBA32F, TEXCOORD0..4
+    ID3D11RenderTargetView* w4ProbeRtv_[2][3] = {};
+    ID3D11ShaderResourceView* w4ProbeSrv_[2][3] = {};
+    bool w4ToolsTried_ = false, w4ToolsOk_ = false;
+    ID3D11VertexShader* w4VsPosUv_ = nullptr;
+    ID3D11VertexShader* w4VsTex_ = nullptr;
+    ID3D11PixelShader* w4Probe5Ps_ = nullptr;
+    ID3D11PixelShader* w4Probe4Ps_ = nullptr;
+    ID3D11PixelShader* w4CopyPs_ = nullptr;
+    ID3D11Buffer* w4VsCb_ = nullptr;
+    ID3D11Buffer* w4RemapCb_ = nullptr;
+    ID3D11RasterizerState* w4Raster_ = nullptr;
+    std::vector<std::string> w4Said_;  // the fall-back reasons and one-off lines said this session
+    std::string w4ChainText_;
+    bool w4ChainSaid_ = false, w4ProbeSaid_[2] = {};
+    struct W4Counts {
+        uint64_t views = 0, replayed = 0, fellBack = 0, checks = 0, gpuFrames = 0, frames = 0;
+        double gpuMs = 0, cpuMs = 0;
+    } w4c_, w4Since_;
+    W3Compares w4Judge_, w4Check_;
+    uint64_t w4SavedFails_ = 0;
+    // The split: the latest measures by frame, view (and the scene's by eye), joined into one line when all are in.
+    struct W4SplitAt {
+        uint64_t frame = UINT64_MAX;
+        int view = -1, eye = -1;
+        W4Split s;
+        bool said = false;
+    };
+    std::vector<W4SplitAt> w4Splits_;
 };
 
 }  // namespace acmod
