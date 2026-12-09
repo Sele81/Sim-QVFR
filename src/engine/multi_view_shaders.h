@@ -17,6 +17,7 @@
 #pragma once
 
 #include "multi_view_shaders_abi.h"
+#include "mvr_backend_rule.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -71,8 +72,7 @@ struct MvrProbeStats {
     std::map<std::string, uint64_t> instancedRefused;  // add_instanced_view's
 };
 
-// How the eye passes draw their focus views: none (four passes), NVIDIA's single-pass stereo, or instancing.
-enum class MvrBackend { none, nvapi, instanced };
+// MvrBackend (none, NVIDIA's, instancing) and the rule that picks it: mvr_backend_rule.h.
 const char* mvr_backend_name(MvrBackend backend);
 
 // xrCreateInstance: hooks D3D11 device creation (until mvr_probe_device), so the shaders the game creates before its
@@ -200,8 +200,8 @@ uint64_t mvr_probe_final_blits();
 // seen at its first vertex shader or at xrCreateSession) and the probe attaches the converted shaders: MVR can run.
 // False before either, or with the probe off.
 bool mvr_probe_usable();
-// The way it draws them (NVIDIA's where the device has it, unless multi_view_software=1; else instancing); none when
-// not usable.
+// The way it draws them (NVIDIA's where the device has it on an RTX 20 or newer, unless multi_view_software=1; else
+// instancing; mvr_backend_rule.h); none when not usable.
 MvrBackend mvr_probe_backend();
 // Instanced twins are attached (the device can and the probe attaches): the fallback when NVIDIA's is refused.
 bool mvr_probe_instanced();

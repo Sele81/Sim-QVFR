@@ -758,6 +758,13 @@ target_compile_definitions(lmu_mvr_probe_test PRIVATE UNICODE _UNICODE WIN32_LEA
 target_compile_options(lmu_mvr_probe_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_mvr_probe_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# The multi-view service's backend rule (tests/mvr_backend_rule_test.cpp, src/engine/mvr_backend_rule.h): NVIDIA's
+# multi-view rendering on RTX 20 or newer only, instancing otherwise; the keys multi_view_software and
+# multi_view_force_nvidia; an RTX's choice as before.
+sim_qvfr_test(mvr_backend_rule_test tests/mvr_backend_rule_test.cpp)
+target_include_directories(mvr_backend_rule_test PRIVATE src)
+target_compile_options(mvr_backend_rule_test PRIVATE /W4 /permissive- /utf-8)
+
 # Offline check of an object pointed at a vtable copy, on a WARP device (tests/object_vtable_test.cpp).
 sim_qvfr_test(object_vtable_test tests/object_vtable_test.cpp)
 target_include_directories(object_vtable_test PRIVATE src)

@@ -22,9 +22,11 @@
 #include "dlss_settings.h"
 #include "dxbc_patch.h"
 #include "framegen_wanted.h"
+#include "nvapi_gpus.h"
 #include "nvapi_stereo.h"
 #include "object_vtable.h"
 #include "texture_widen.h"
+#include "../dev_build.h"
 #include "../log.h"
 #include "../quad/car_lighting.h"
 #include "../games/lmu/dlss_flow_key.h"
@@ -142,6 +144,9 @@ bool makeSlotNormals = false;  // night car lighting on at launch: the slot twin
 bool markChecksums = false;  // with the focus post: every shader's checksum as private data (the traces' names)
 bool underRenderDoc = false;
 bool forceInstanced = false;  // [experiment] multi_view_software=1: instancing even where NVIDIA's is there
+// [experiment] multi_view_force_nvidia=1 (development builds only): NVIDIA's where the driver has the two views on a card
+// without RTX (a GTX 16), for testing there (mvr_backend_rule.h).
+bool forceNvidia = false;
 std::atomic<bool> nvapiUsable{false};
 std::atomic<bool> instancedUsable{false};  // the device lets a vertex shader pick the viewport (D3D11_OPTIONS3)
 std::atomic<uint64_t> perInstanceLayouts{0};
@@ -601,14 +606,39 @@ void log_support(ID3D11Device* device, const char* when) {
         return;
     }
     const nvapi::Support s = nvapi::query(device);
-    nvapiUsable = s.loaded && s.xyzw && !forceInstanced;
+    // NVIDIA's needs an RTX 20 or newer (mvr_backend_rule.h): a GTX 16 whose driver answers XYZW takes instancing.
+    MvrBackendFacts facts;
+    facts.attach = attach;
+    facts.nvapiTwoViews = s.loaded && s.xyzw;
+    facts.rtx20 = nvapi::two_views_gpu() != nullptr;
+    facts.instancing = instancedUsable;
+    facts.forceSoftware = forceInstanced;
+    facts.forceNvidia = forceNvidia;
+    const MvrBackendPick pick = mvr_backend_pick(facts);
+    nvapiUsable = pick.nvapi;
     simqvfr::logf("lmu mvr probe: the game's device (%s): NVAPI loaded %d, single pass stereo %d, XYZW %d, multi-view %d "
                   "(%d %s)%s; %s",
                   when, s.loaded, s.singlePassStereo, s.xyzw, s.multiView, s.status, nvapi::status_name(s.status),
-                  nvapiUsable          ? ""
-                  : s.loaded && s.xyzw ? "; NVAPI not used (multi_view_software=1)"
-                                       : "; NVAPI creation skipped",
+                  pick.why == MvrBackendWhy::nvidia           ? ""
+                  : pick.why == MvrBackendWhy::nvidiaForced   ? "; NVAPI used on a card without RTX (multi_view_force_nvidia=1)"
+                  : pick.why == MvrBackendWhy::softwareForced ? "; NVAPI not used (multi_view_software=1)"
+                  : pick.why == MvrBackendWhy::notRtx         ? "; NVAPI not used (no RTX 20 or newer)"
+                                                              : "; NVAPI creation skipped",
                   instanced);
+    if (pick.why == MvrBackendWhy::notRtx || pick.why == MvrBackendWhy::nvidiaForced) {
+        std::string names;
+        for (const nvapi::Gpu& gpu : nvapi::gpus())
+            names += (names.empty() ? "" : ", ") + (gpu.name.empty() ? std::string("unnamed") : gpu.name);
+        if (names.empty())
+            names = "no NVIDIA GPU named by the driver";
+        if (pick.why == MvrBackendWhy::notRtx)
+            simqvfr::logf("multi-view: %s: NVIDIA's multi-view rendering needs RTX 20 or newer; %s", names.c_str(),
+                          instancedUsable ? "instancing used" : "instancing not on this device either: none");
+        else
+            simqvfr::logf("multi-view: %s: NVIDIA's multi-view rendering forced on a card without RTX "
+                          "([experiment] multi_view_force_nvidia=1, a development build's test)",
+                          names.c_str());
+    }
 }
 
 void save(const uint8_t* code, size_t size, const char* stage = "VS") {
@@ -2337,6 +2367,13 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
         (void)track;
     }
     forceInstanced = ini && GetPrivateProfileIntW(L"experiment", L"multi_view_software", 0, ini) != 0;
+    {  // development builds only (dev_build.h): a release ignores it, and the log says so
+        const bool asked = ini && GetPrivateProfileIntW(L"experiment", L"multi_view_force_nvidia", 0, ini) != 0;
+        forceNvidia = asked && simqvfr::kDevBuild;
+        if (asked && !simqvfr::kDevBuild)
+            simqvfr::log_line("lmu mvr probe: [experiment] multi_view_force_nvidia=1 ignored: only a development build "
+                              "honours it");
+    }
     // Every shader named by its checksum when the mod asks (the LMU mod's YEBIS roles and lens mask come from that).
     markChecksums = attach && nameShaders;
     underRenderDoc = GetModuleHandleW(L"renderdoc.dll") != nullptr;
@@ -2354,9 +2391,12 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
                                           reinterpret_cast<void**>(&originalCreateDeviceAndSwapChain),
                                           &deviceCreation[1]) == MH_OK &&
                        MH_EnableHook(deviceCreation[1]) == MH_OK;
-    simqvfr::logf("lmu mvr probe: on (%s)%s%s%s; device creation %s%s",
+    simqvfr::logf("lmu mvr probe: on (%s)%s%s%s%s; device creation %s%s",
                   attach ? "each shader's twin attached for lmu_mvr" : "log only",
                   forceInstanced ? "; instancing, not NVIDIA's multi-view rendering (multi_view_software=1)" : "",
+                  forceNvidia && !forceInstanced
+                      ? "; NVIDIA's multi-view rendering even on a card without RTX (multi_view_force_nvidia=1)"
+                      : "",
                   dump ? (markChecksums ? ", vertex and pixel shaders dumped to logs\\shaders" : ", shaders dumped to logs\\shaders")
                        : "",
                   markChecksums ? "; shaders named by checksum for the log's traces" : "",

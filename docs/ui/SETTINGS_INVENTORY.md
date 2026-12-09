@@ -340,7 +340,7 @@ These keys are read or written elsewhere (the headset menu, by hand, or for test
 
 - `[helmet] top_image`, `bottom_image`, `visor_image`, `visor_travel`, `visor_blend`, `debug_light`
 - `[dlss_nr] exposure`, `input_gamma`, `auto_exposure`, `max_gain`; `[experiment] dlss_nr_save`
-- `[experiment] multi_view_software` (the launcher's console output reads it); the old `[experiment] lmu_dlss*` keys (read as fallbacks)
+- `[experiment] multi_view_software` (the launcher's console output reads it); `[experiment] multi_view_force_nvidia` (development builds only: NVIDIA's multi-view rendering tried on a card without RTX, a GTX 16, for testing; a release ignores it); the old `[experiment] lmu_dlss*` keys (read as fallbacks)
 - `[launcher] issue_repo`, `game_dir`, `game_dir_<id>` (set by Choose folder…)
 - The fixed QVFR keys `[experiment] views4_compose`, `views4_show_copies` (written with the method)
 - `[profiles] current` (written by profile actions)

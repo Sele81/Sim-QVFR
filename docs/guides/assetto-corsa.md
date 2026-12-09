@@ -116,6 +116,6 @@ from the launcher run with the launcher's own copy, as before.
 ## What Sim-QVFR does in Assetto Corsa
 
 Sim-QVFR draws each eye's periphery at a lower resolution and the area you look at (or the centre, without eye
-tracking) sharper, in the same pass as the eye: with NVIDIA's multi-view rendering where the graphics card has it,
+tracking) sharper, in the same pass as the eye: with NVIDIA's multi-view rendering on an RTX 20 series or newer,
 else Sim-QVFR's own. Nothing of the game's code or files is changed (only the OpenComposite file you put in place
 yourself).

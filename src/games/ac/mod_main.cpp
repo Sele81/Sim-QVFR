@@ -280,7 +280,7 @@ public:
             log(acmod::printf_string(
                 "ac: QVFR started (mod %s): %s; self-checks and verdicts %s; developer keys set: %s", kVersion,
                 w0_.w2_settings().on
-                    ? "the focus view drawn with each eye by multi-view (NVIDIA's where the GPU has it, else instancing; "
+                    ? "the focus view drawn with each eye by multi-view (NVIDIA's on an RTX 20 or newer, else instancing; "
                       "[experiment] multi_view_software=1 asks for instancing), composed by Sim-QVFR, its look by the "
                       "game's own post-processing replayed (the colour transfer where that chain isn't recognised), the "
                       "box following the core's, the focus size live"
