@@ -5,6 +5,7 @@
 
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -124,6 +125,24 @@ bool compile(const char* entry, const char* profile, ID3DBlob** out) {
     return SUCCEEDED(hr) && *out;
 }
 
+// The largest dedicated video memory of the PC's hardware adapters (the headset's GPU is all but always the largest);
+// 0 when DXGI can't say.
+uint64_t largest_gpu_memory() {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+        return 0;
+    uint64_t best = 0;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 d = {};
+        if (adapter && SUCCEEDED(adapter->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            best = std::max<uint64_t>(best, d.DedicatedVideoMemory);
+        release(adapter);
+    }
+    factory->Release();
+    return best;
+}
+
 }  // namespace
 
 void W0::log(const std::string& line) const {
@@ -146,6 +165,31 @@ std::string W0::offered(uint32_t width, uint32_t height) {
         return printf_string("ac_widen 0: the eye-size multisampled textures made as the game asks (%ux%u)", width, height);
     }
     room_ = room_for(width, height, layoutKnown_ ? layout_ : LayoutScales{}, settings_.roomPercent);
+    std::string w3Line;
+    if (w2Settings_.on && w3Settings_.on && layoutKnown_) {
+        // W3: the room for the headset menu's largest focus view within the VRAM cap, once a process (the game makes its
+        // targets once; a later session's rule must widen alike).
+        if (!w3RoomSet_) {
+            const uint64_t vram = largest_gpu_memory();
+            const uint32_t cap = w3Settings_.roomCapMiB ? w3Settings_.roomCapMiB : w3_auto_cap_mib(vram);
+            w3Room_ = w3_room(width, height, layout_, cap);
+            w3RoomSet_ = true;
+            w3Line = printf_string(
+                "W3 room: %ux%u added beside the %ux%u eye (set by %s): the focus view up to %ux%u (the launch's %ux%u, the "
+                "headset menu's largest %ux%u = 4x the native %.0fx%.0f); VRAM cap %.0f MiB (%s; the GPU's own memory %.0f "
+                "MiB), the room ~%.0f MiB at %.0f bytes a pixel (W2's measured widened textures); a focus view taller "
+                "than %u waits for the next race start",
+                w3Room_.width, w3Room_.height, width, height, w3Room_.bound, w3Room_.maxFocusW, w3Room_.maxFocusH,
+                w3Room_.launchW, w3Room_.launchH, w3Room_.menuMaxW, w3Room_.menuMaxH, w3Room_.nativeW, w3Room_.nativeH,
+                w3Room_.capMiB,
+                w3Settings_.roomCapMiB ? "ac_w3_room_mb" : "automatic: 1/32 of the GPU's memory, 256 to 1024 MiB",
+                static_cast<double>(vram) / 1048576.0, w3Room_.costMiB, kW3BytesPerRoomPixel, w3Room_.maxFocusH);
+        }
+        room_.width = w3Room_.width;
+        room_.height = w3Room_.height;
+        if (!w3Line.empty())
+            log(w3Line);
+    }
     SqvfrTextureWidenRule rule = {sizeof(SqvfrTextureWidenRule)};
     rule.minSamples = 2;
     rule.width = width;

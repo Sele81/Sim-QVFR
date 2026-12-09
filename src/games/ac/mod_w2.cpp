@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -185,6 +186,67 @@ float4 Upscale(float4 p : SV_Position) : SV_Target {
 }
 )";
 
+// W3's measure (mod_w3_logic.h W3Cell): each grid cell, kW3Cell x kW3Cell eye pixels, A the eye's picture averaged there,
+// B the focus picture's over the same part of the screen (bilinear taps, `taps` a side), each as displayed (8-bit
+// pictures as stored; HDR scene colour tone mapped x / (1 + x) and sRGB-encoded after the average); A at x, B at gw + x.
+constexpr char kW3Shaders[] = R"(
+cbuffer M : register(b0) {
+    int4 grid;     // the grid's origin on the eye (pixels), its width and height in cells
+    int4 amap;     // A's texel = eye pixel + amap.xy; amap.z the cell's size; amap.w 1: tone map (HDR)
+    int4 abounds;  // A valid over eye pixels x0, y0, x1, y1
+    float4 f;      // the focus rectangle on the eye: x, y, width, height
+    float4 taps;   // x: B's taps a side
+};
+Texture2D<float4> A : register(t0);
+Texture2D<float4> B : register(t1);
+SamplerState lin : register(s0);
+RWTexture2D<float4> outGrid : register(u0);
+float3 Enc(float3 c) {
+    if (amap.w == 0) return saturate(c);
+    c = max(c, 0); c = c / (1 + c);
+    return saturate(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055);
+}
+[numthreads(8, 8, 1)]
+void Measure(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)grid.z || id.y >= (uint)grid.w) return;
+    int L = amap.z;
+    int2 p0 = grid.xy + int2(id.xy) * L;
+    bool av = all(p0 >= abounds.xy) && all(p0 + L <= abounds.zw);
+    float3 a = 0;
+    if (av) {
+        for (int y = 0; y < L; ++y)
+            for (int x = 0; x < L; ++x)
+                a += A.Load(int3(p0 + int2(x, y) + amap.xy, 0)).rgb;
+        a = Enc(a / (L * L));
+    }
+    float2 e0 = p0, e1 = p0 + L;
+    bool bv = all(e0 >= f.xy - 1e-3) && all(e1 <= f.xy + f.zw + 1e-3);
+    float3 b = 0;
+    if (bv) {
+        int n = (int)taps.x;
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                float2 e = e0 + (float2(i, j) + 0.5) / n * L;
+                b += B.SampleLevel(lin, (e - f.xy) / f.zw, 0).rgb;
+            }
+        b = Enc(b / (n * n));
+    }
+    outGrid[id.xy] = float4(a, av ? 1 : 0);
+    outGrid[uint2(id.x + grid.z, id.y)] = float4(b, bv ? 1 : 0);
+}
+)";
+
+struct W3K {
+    int32_t grid[4];
+    int32_t amap[4];
+    int32_t abounds[4];
+    float f[4];
+    float taps[4];
+};
+static_assert(sizeof(W3K) == 80, "five rows");
+
+constexpr int32_t kW3Margin = 16;  // eye pixels round the focus rectangle the focus measure's grid takes in (the seam)
+
 struct W2K {
     int32_t src[4];
     int32_t region[4];
@@ -265,12 +327,37 @@ void W0::w2_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool s
         return;
     std::lock_guard<std::mutex> guard(w2Mutex_);
     for (int e = 0; e < 2; ++e)
-        if (valid[e]) {
+        if (valid[e] && std::isfinite(tan[e][0]) && std::isfinite(tan[e][1])) {
             w2Gaze_[e][0] = tan[e][0];
             w2Gaze_[e][1] = tan[e][1];
             w2GazeValid_[e] = true;
         }
     w2GazeSample_ = sample;
+    ++w3GazeSeq_;
+}
+
+void W0::w3_set_box(double fx, double fy) {
+    if (!w2Settings_.on || !w3Settings_.on || !(fx > 0))
+        return;
+    std::lock_guard<std::mutex> guard(w2Mutex_);
+    w2Fx_ = fx;
+    w2Fy_ = fy > 0 ? fy : fx;
+}
+
+void W0::w3_set_focus_scales(double focus, double focusHeight) {
+    if (!w2Settings_.on || !w3Settings_.on || !(focus > 0))
+        return;
+    std::lock_guard<std::mutex> guard(w2Mutex_);
+    w3Focus_ = focus;
+    w3FocusH_ = focusHeight > 0 ? focusHeight : focus;
+}
+
+void W0::w3_set_live_switches(int follow, long long residualPercent) {
+    std::lock_guard<std::mutex> guard(w2Mutex_);
+    if (follow >= 0)
+        w3Follow_ = follow != 0;
+    if (residualPercent >= 0)
+        w3Residual_ = static_cast<uint32_t>(std::min<long long>(residualPercent, W2Settings::kMaxResidualPercent));
 }
 
 void W0::w2_set_aim(const float (&tan)[2], bool valid) {
@@ -282,7 +369,16 @@ void W0::w2_set_aim(const float (&tan)[2], bool valid) {
     w2AimValid_ = valid;
 }
 
-double W0::w2_fixation_m() { return w2Settings_.on && w2Settings_.follow ? w2Fixation_.metres() : 0.0; }
+double W0::w2_fixation_m() {
+    if (!w2Settings_.on)
+        return 0.0;
+    bool follow = w2Settings_.follow;
+    if (w3Settings_.on) {
+        std::lock_guard<std::mutex> guard(w2Mutex_);
+        follow = w3Follow_;
+    }
+    return follow ? w2Fixation_.metres() : 0.0;
+}
 
 int32_t W0::w2_multi_view() const {
     if (!w2Settings_.on || !w2c_.composed)
@@ -314,8 +410,24 @@ void W0::w2_session_start() {
     w2CensusSince_ = W2Census();
     w2Pass_ = W2Pass();
     w2PassesSaid_.clear();
+    w3c_ = W3Counts();
+    w3FocusC_ = w3SceneC_ = W3Compares();
+    w3HavePrev_ = false;
+    w3GazeSeqAtFrame_ = UINT64_MAX;
+    w3Size_ = W3Focus();
+    w3LastW_ = w3LastH_ = 0;
+    w3ClampSaid_.clear();
+    w3LiveSaid_ = false;
+    w3DrawnValid_[0] = w3DrawnValid_[1] = false;
     if (!w2Settings_.on)
         return;
+    if (w3Settings_.on) {
+        std::lock_guard<std::mutex> guard(w2Mutex_);
+        if (!(w3Focus_ > 0) && layoutKnown_) {  // the launch's until the menu changes it
+            w3Focus_ = layout_.focus;
+            w3FocusH_ = layout_.focusHeight > 0 ? layout_.focusHeight : layout_.focus;
+        }
+    }
     D3D_FEATURE_LEVEL level = device_ ? device_->GetFeatureLevel() : D3D_FEATURE_LEVEL_10_0;
     w2Capable_ = level >= D3D_FEATURE_LEVEL_11_0;
     const W2Rect fv = w2_focus_viewport(offeredW_.load(), room_.focusW, room_.focusH);
@@ -335,8 +447,31 @@ void W0::w2_session_start() {
         w2Capable_ ? "compute shaders available (feature level 11+)"
                    : "NO compute shaders (feature level under 11): nothing composed, the eyes as stock",
         w2Settings_.ab ? "every 600th frame (its focus picture the frame before's)" : "none (ac_w2_ab 0)"));
-    if (w2Settings_.follow && device_)
+    if ((w2Settings_.follow || w3Settings_.on) && device_)
         w2Fixation_.start(host_, device_, "ac fixation");
+    if (w3Settings_.on) {
+        bool follow;
+        uint32_t residual;
+        double focus, focusH;
+        {
+            std::lock_guard<std::mutex> guard(w2Mutex_);
+            follow = w3Follow_;
+            residual = w3Residual_;
+            focus = w3Focus_;
+            focusH = w3FocusH_;
+        }
+        log(printf_string(
+            "W3 on (ac_w3 1, session %u): the box taken once a frame before the first eye's scene part (the core's latest "
+            "xrLocateViews: the gaze with eye tracking, else its centre; converged by the scene depth through the SDK's "
+            "fixation reader) and used for both eyes and the frame's record; ac_w3_follow %d (live), ac_w2_residual %u%% "
+            "(live); the focus view's size live from the headset menu (now %.3f x %.3f of the native eye) inside the room "
+            "%ux%u (up to %ux%u); W3's compares every %u scene frames (%ux%u-pixel cells at the eye's density, 8-bit "
+            "steps; focus picture mean <= %.1f, 95th percentile <= %.1f, seam <= %.1f, rim offset <= %.1f; scene "
+            "colour mean <= %.1f, 95th percentile <= %.1f), W2's numbers kept for reference",
+            sessions_, follow ? 1 : 0, residual, focus, focusH, room_.width, room_.height, w3Room_.maxFocusW,
+            w3Room_.maxFocusH, w2Settings_.compareEvery, kW3Cell, kW3Cell, kW3FocusMean, kW3FocusP95, kW3Seam,
+            kW3RimOffset, kW3SceneMean, kW3SceneP95));
+    }
 }
 
 void W0::w2_release() {
@@ -384,6 +519,14 @@ void W0::w2_release() {
     w2AtlasFormat_ = 0;
     w2ToolsTried_ = w2ToolsOk_ = false;
     w2Pending_ = w2Reuse_ = false;
+    drop(w3MeasureCs_);
+    drop(w3K_);
+    for (W3Read& r : w3Reads_) {
+        drop(r.out);
+        drop(r.staging);
+    }
+    w3Reads_.clear();
+    w3ToolsTried_ = w3ToolsOk_ = false;
 }
 
 void W0::w2_session_end() {
@@ -394,7 +537,7 @@ void W0::w2_session_end() {
         log(w2_census_text(w2Census_, w2c_.frames, "the session"));
     if (w2c_.frames && (w2c_.composed || w2c_.notComposed)) {
         bool pass = false;
-        log(w2_verdict(w2_tally(), pass) + " [at the session's end]");
+        log((w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass)) + " [at the session's end]");
     }
     w2_release();
 }
@@ -408,27 +551,85 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
     QueryPerformanceCounter(&t0);
     w2_pass_done();
     w2_collect(context);
-    if (w2Settings_.follow)
+    if (w2Settings_.follow || w3Settings_.on)
         w2Fixation_.frame_end();
     ++w2c_.frames;
     ++w2Since_.frames;
+    if (w3Settings_.on)
+        w3_read(context, false);
     float tan[2][4] = {}, centre[2][2] = {};
-    bool known;
-    double fx, fy;
+    bool known, follow = w2Settings_.follow, sample = false, centred = false;
+    double fx, fy, focus = 0, focusH = 0;
+    uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> guard(w2Mutex_);
+        if (w3Settings_.on)
+            follow = w3Follow_;
         known = w2ViewsKnown_;
         std::memcpy(tan, w2ViewTan_, sizeof(tan));
         for (int e = 0; e < 2; ++e)
-            if (w2Settings_.follow && w2GazeValid_[e]) {
+            if (follow && w2GazeValid_[e]) {
                 centre[e][0] = w2Gaze_[e][0];
                 centre[e][1] = w2Gaze_[e][1];
+                centred = true;
             }
+        sample = w2GazeSample_;
         fx = w2Fx_;
         fy = w2Fy_;
+        focus = w3Focus_;
+        focusH = w3FocusH_;
+        seq = w3GazeSeq_;
     }
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
-    const W2Rect fv = w2_focus_viewport(W, room_.focusW, room_.focusH);
+    uint32_t fw = room_.focusW, fh = room_.focusH;
+    if (w3Settings_.on && w3RoomSet_ && focus > 0) {
+        // The focus view's size live: the native eye x the menu's focus scales, inside the room.
+        const W3Focus s = w3_focus_size(w3Room_.nativeW, w3Room_.nativeH, focus, focusH, w3Room_.maxFocusW,
+                                        w3Room_.maxFocusH);
+        fw = s.w;
+        fh = s.h;
+        if (s.w != w3LastW_ || s.h != w3LastH_) {
+            if (w3LastW_)
+                ++w3c_.sizeChanges;
+            log(printf_string("W3 (session %u, frame %llu): the focus view %ux%u%s (asked %ux%u: %.3f x %.3f of the native "
+                              "eye %.0fx%.0f)",
+                              sessions_, static_cast<unsigned long long>(current_), s.w, s.h,
+                              w3LastW_ ? printf_string(", was %ux%u (a live size change)", w3LastW_, w3LastH_).c_str() : "",
+                              s.wantW, s.wantH, focus, focusH, w3Room_.nativeW, w3Room_.nativeH));
+            w3LastW_ = s.w;
+            w3LastH_ = s.h;
+        }
+        if (s.clamped) {
+            ++w3c_.clamps;
+            const std::string key = printf_string("%ux%u", s.wantW, s.wantH);
+            if (std::find(w3ClampSaid_.begin(), w3ClampSaid_.end(), key) == w3ClampSaid_.end() && w3ClampSaid_.size() < 16) {
+                w3ClampSaid_.push_back(key);
+                log(printf_string(
+                    "W3 clamp (session %u): the focus view asked %ux%u doesn't fit the room (it holds %ux%u): drawn %ux%u, "
+                    "the box kept, the density %.0f%% of the asked; for more: %s",
+                    sessions_, s.wantW, s.wantH, w3Room_.maxFocusW, w3Room_.maxFocusH, s.w, s.h, s.scale * 100,
+                    s.wantH > w3Room_.maxFocusH
+                        ? printf_string("a focus view %u high needs a taller room: start the next race with these "
+                                        "settings (the room is then sized for them)%s",
+                                        s.wantH, s.wantW > w3Room_.maxFocusW ? ", and a wider one (a larger ac_w3_room_mb)" : "")
+                              .c_str()
+                        : printf_string("a room %u wider: a larger VRAM cap (ac_w3_room_mb, now %.0f MiB) at the next "
+                                        "race start, or a lower focus density or box",
+                                        s.wantW - w3Room_.maxFocusW, w3Room_.capMiB)
+                              .c_str()));
+            }
+        }
+        w3Size_ = s;
+        // The gaze: a new xrLocateViews since the frame before, or the box of the frame before's.
+        if (seq == w3GazeSeqAtFrame_)
+            ++w3c_.staleGaze;
+        w3GazeSeqAtFrame_ = seq;
+        if (centred) {
+            ++w3c_.followFrames;
+            w3c_.gazeFrames += sample ? 1 : 0;
+        }
+    }
+    const W2Rect fv = w2_focus_viewport(W, fw, fh);
     const uint32_t realW = sceneWide_.widened ? sceneWide_.w : W + room_.width,
                    realH = sceneWide_.widened ? sceneWide_.h : H + room_.height;
     w2Fits_ = w2_fits(fv, realW, realH);
@@ -439,6 +640,10 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         if (!known || !(fx > 0) || !w2Fits_ || !W || !H || !w2Capable_)
             continue;
         std::memcpy(g.eyeTan, tan[g.view], sizeof(g.eyeTan));
+        g.fw = fw;
+        g.fh = fh;
+        g.centre[0] = centre[g.view][0];
+        g.centre[1] = centre[g.view][1];
         w2_focus_tan(g.eyeTan, centre[g.view][0], centre[g.view][1], fx, fy, g.focusTan);
         g.f = w2_on_eye(g.eyeTan, g.focusTan, static_cast<float>(W), static_cast<float>(H));
         g.fv = fv;
@@ -454,6 +659,21 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         g.valid = true;
         g.compare = w1CompareFrame_;
         g.save = w1SaveFrame_;
+    }
+    if (w3Settings_.on && w2Frame_[0].valid && w2Frame_[1].valid) {  // the largest move of a box between two frames
+        float now[2][2];
+        for (int e = 0; e < 2; ++e) {
+            const int v = w2Frame_[e].view;
+            if (v >= 0 && v <= 1) {
+                now[v][0] = w2Frame_[e].centre[0];
+                now[v][1] = w2Frame_[e].centre[1];
+            }
+        }
+        if (w3HavePrev_)
+            for (int v = 0; v < 2; ++v)
+                w3c_.maxMoveDeg = std::max(w3c_.maxMoveDeg, w3_angle_deg(w3PrevCentre_[v], now[v]));
+        std::memcpy(w3PrevCentre_, now, sizeof(now));
+        w3HavePrev_ = true;
     }
     if (!w2GeometrySaid_ && w2Frame_[0].valid) {
         w2GeometrySaid_ = true;
@@ -471,7 +691,7 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
         w2FitSaid_ = true;
         log(printf_string("W2 (session %u): the focus view %ux%u at %g,%g doesn't fit the widened targets (%ux%u): nothing "
                           "drawn into the room, the eyes as stock",
-                          sessions_, room_.focusW, room_.focusH, fv.x, fv.y, realW, realH));
+                          sessions_, fw, fh, fv.x, fv.y, realW, realH));
     }
     w2_projection_check();
     const double ms = w2_ms_since(t0);
@@ -524,6 +744,25 @@ void W0::w2_eye_start(ID3D11DeviceContext* context) {
     context->UpdateSubresource(w2RemapCb_, 0, nullptr, g.remap, 0, 0);
     context->UpdateSubresource(w2PixelCb_, 0, nullptr, g.pixel, 0, 0);
     w2Snap_[e].done = false;  // this eye's snapshot is redrawn this frame
+    if (w3Settings_.on) {
+        // The box this eye draws with: the focus edges its remap was made from (the record is checked against them).
+        const W2Rect full = {0, 0, static_cast<float>(offeredW_.load()), static_cast<float>(offeredH_.load())};
+        const W2Rect onEye = w2_on_eye(g.eyeTan, g.focusTan, full.w, full.h);
+        float back[4];
+        if (w2_remap(full, onEye, back) && std::fabs(back[0] - g.remap[0]) < 1e-4f && std::fabs(back[1] - g.remap[1]) < 1e-4f &&
+            std::fabs(back[2] - g.remap[2]) < 1e-4f && std::fabs(back[3] - g.remap[3]) < 1e-4f) {
+            std::memcpy(w3Drawn_[e], g.focusTan, sizeof(w3Drawn_[e]));
+            w3DrawnValid_[e] = true;
+        } else {
+            w3DrawnValid_[e] = false;  // (a remap not made from these edges: the record check counts it a mismatch)
+        }
+        w3DrawnFrame_[e] = current_;
+        if (e == 1) {  // a newer gaze since the frame's box was taken: kept for the next frame (the box held)
+            std::lock_guard<std::mutex> guard(w2Mutex_);
+            if (w3GazeSeq_ != w3GazeSeqAtFrame_)
+                ++w3c_.lateGaze;
+        }
+    }
 }
 
 // W1's doubled draw, W2's part: the focus viewport, the remap for the draw's viewport, the scissor mapped (w1_before).
@@ -694,7 +933,7 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
     QueryPerformanceCounter(&t0);
     const W2Eye& g = w2Frame_[e];
     ID3D11ShaderResourceView* scene = w2_tools() ? w2_scene_view() : nullptr;
-    const uint32_t fw = room_.focusW, fh = room_.focusH;
+    const uint32_t fw = g.fw, fh = g.fh;
     if (!scene || !w2_texture(w2FocusPre_[e], fw, fh, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
         !w2_texture(w2EyePre_[e], g.fit[2], g.fit[3], DXGI_FORMAT_R16G16B16A16_FLOAT, true))
         return;
@@ -720,6 +959,17 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
         d->OMSetRenderTargets(1, &p.t->rtv, nullptr);
         d->Draw(3, 0);
     }
+    d->OMSetRenderTargets(0, nullptr, nullptr);
+    if (w3Settings_.on && g.compare) {
+        // W3's scene compare: the eye's resolved scene colour over the fit's rectangle (A, at 0,0 of its texture) against
+        // the room's (B, the focus view whole), both tone mapped as displayed-ish, at the eye's density.
+        const int32_t shift[2] = {-static_cast<int32_t>(g.fit[0]), -static_cast<int32_t>(g.fit[1])};
+        const int32_t bounds[4] = {static_cast<int32_t>(g.fit[0]), static_cast<int32_t>(g.fit[1]),
+                                   static_cast<int32_t>(g.fit[0] + g.fit[2]), static_cast<int32_t>(g.fit[1] + g.fit[3])};
+        const int32_t region[4] = {static_cast<int32_t>(g.fit[0]), static_cast<int32_t>(g.fit[1]),
+                                   static_cast<int32_t>(g.fit[2]), static_cast<int32_t>(g.fit[3])};
+        w3_measure(d, false, e, w2EyePre_[e].srv, shift, bounds, w2FocusPre_[e].srv, g, region);
+    }
     ID3D11CommandList* list = nullptr;
     if (SUCCEEDED(d->FinishCommandList(FALSE, &list)) && list) {
         context->ExecuteCommandList(list, TRUE);
@@ -743,7 +993,7 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
                               a[2], a[3], sx, kW2SceneBrightness, kW2SceneDiffering));
     }
     // Convergence: the left eye's depth read where the aim is (ac_w2_follow).
-    if (s.done && w2Settings_.follow && g.view == 0 && depthResource_ && cameraRead_ && cameraNearFar_[0] > 0 &&
+    if (s.done && (w2Settings_.follow || w3Settings_.on) && g.view == 0 && depthResource_ && cameraRead_ && cameraNearFar_[0] > 0 &&
         cameraNearFar_[1] > cameraNearFar_[0]) {
         float aim[2] = {0, 0};
         bool aimed;
@@ -877,6 +1127,21 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
         std::memcpy(r.focusTan[v], g.focusTan, sizeof(r.focusTan[v]));
         r.turn[v][3] = 1;
     }
+    if (w3Settings_.on) {
+        // The record against the box each eye drew with (its remap's edges, this frame's).
+        bool same = true;
+        for (int e = 0; e < 2; ++e) {
+            const int v = w2Snap_[e].g.view;
+            same = same && w3DrawnValid_[e] && w3DrawnFrame_[e] == w2Snap_[e].frame;
+            for (int i = 0; i < 4 && same; ++i)
+                same = std::fabs(w3Drawn_[e][i] - r.focusTan[v][i]) <= 1e-6f;
+        }
+        ++w3c_.recordChecks;
+        if (!same && ++w3c_.recordMismatch <= 4)
+            log(printf_string("W3 (session %u, frame %llu): the record's focus box is NOT the box an eye drew with (a "
+                              "mismatch: the compositor would place the focus picture off what was drawn)",
+                              sessions_, static_cast<unsigned long long>(current_)));
+    }
     w2Record_ = r;
     w2HaveRecord_ = true;
     w2Pending_ = true;
@@ -960,7 +1225,9 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     }
     const uint32_t eyeW[2] = {static_cast<uint32_t>(rects[0][2]), static_cast<uint32_t>(rects[1][2])},
                    eyeH[2] = {static_cast<uint32_t>(rects[0][3]), static_cast<uint32_t>(rects[1][3])};
-    const uint32_t fw = room_.focusW, fh = room_.focusH;
+    // The focus pictures' size: the frame's (both eyes drew at one size; a reused A/B frame keeps the atlas it had).
+    const uint32_t fw = reuse && w2AtlasDesc_.w ? w2FocusFinal_[0].w : w2Snap_[0].g.fw,
+                   fh = reuse && w2AtlasDesc_.w ? w2FocusFinal_[0].h : w2Snap_[0].g.fh;
     const W2Atlas layout = w2_atlas_layout(eyeW, eyeH, fw, fh);
     if (!w2Atlas_ || w2AtlasDesc_.w != layout.w || w2AtlasDesc_.h != layout.h || w2AtlasFormat_ != static_cast<uint32_t>(typeless)) {
         drop(w2AtlasPostSrv_);
@@ -1001,7 +1268,12 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     bool compare = false, save = false;
     if (!reuse) {
         const UINT zeros[4] = {0, 0, 0, 0};
-        const float strength = static_cast<float>(w2Settings_.residualPercent) / 100.0f;
+        uint32_t residual = w2Settings_.residualPercent;
+        if (w3Settings_.on) {
+            std::lock_guard<std::mutex> guard(w2Mutex_);
+            residual = w3Residual_;
+        }
+        const float strength = static_cast<float>(residual) / 100.0f;
         for (int v = 0; v < 2; ++v) {
             const int e = eyeOf[v];
             const W2Eye& g = w2Snap_[e].g;
@@ -1070,6 +1342,17 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
                                        static_cast<UINT>(v * layout.cw + g.fit[0] + g.fit[2]), g.fit[1] + g.fit[3], 1};
                 d->CopySubresourceRegion(w2EyeCrop_[v].tex, 0, 0, 0, 0, w2Atlas_, 0, &box);
             }
+            if (w3Settings_.on && g.compare) {
+                // W3's focus compare: the eye's final (A, in the atlas's cell v) against the focus picture (B) over the
+                // focus rectangle and kW3Margin eye pixels round it (the seam).
+                const int32_t shift[2] = {static_cast<int32_t>(v * layout.cw), 0};
+                const int32_t bounds[4] = {0, 0, static_cast<int32_t>(eyeW[v]), static_cast<int32_t>(eyeH[v])};
+                const int32_t x0 = static_cast<int32_t>(std::floor(g.f.x)) - kW3Margin,
+                              y0 = static_cast<int32_t>(std::floor(g.f.y)) - kW3Margin;
+                const int32_t region[4] = {x0, y0, static_cast<int32_t>(std::ceil(g.f.w)) + 2 * kW3Margin + 1,
+                                           static_cast<int32_t>(std::ceil(g.f.h)) + 2 * kW3Margin + 1};
+                w3_measure(d, true, v, w2AtlasPostSrv_, shift, bounds, w2FocusFinal_[v].srv, g, region);
+            }
         }
     }
     ID3D11CommandList* list = nullptr;
@@ -1125,7 +1408,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
 // final over the focus rectangle upscaled to the focus picture's size.
 void W0::w2_save(ID3D11DeviceContext* context, const int (&eyeOf)[2], const W2Atlas& layout) {
     const W2Eye& g = w2Snap_[eyeOf[0]].g;
-    const uint32_t fw = room_.focusW, fh = room_.focusH;
+    const uint32_t fw = g.fw, fh = g.fh;
     const DXGI_FORMAT unorm = w2FocusFinal_[0].format;
     const auto n = static_cast<unsigned long long>(sceneFramesTotal_ + 1);
     if (!w2EyeCrop_[0].tex || !w2_texture(w2Composite_, 2 * fw, fh, unorm, true) ||
@@ -1193,7 +1476,8 @@ void W0::w2_collect(ID3D11DeviceContext* context) {
                                   ok ? (focus ? "PASS (the focus picture looks like the eye's final there)"
                                               : "PASS (the focus camera shows the eye's scene there)")
                                      : (focus ? "FAIL (the focus picture's look is off the eye's final)"
-                                              : "FAIL (the focus camera isn't showing the eye's scene there)")));
+                                              : "FAIL (the focus camera isn't showing the eye's scene there)")) +
+                    (w3Settings_.on ? " [W2's rule: for reference only with W3; W3's own compare decides]" : ""));
             }
         }
 }
@@ -1282,8 +1566,8 @@ W2Tally W0::w2_tally() const {
     t.eyeOrderSeen = w2OrderSeen_;
     t.eyeOrderAssumed = !w2OrderSeen_;
     t.fits = w2Fits_;
-    t.focusW = room_.focusW;
-    t.focusH = room_.focusH;
+    t.focusW = w2Frame_[0].fw ? w2Frame_[0].fw : room_.focusW;
+    t.focusH = w2Frame_[0].fh ? w2Frame_[0].fh : room_.focusH;
     t.roomW = room_.width;
     t.density = w2Frame_[0].valid && w2Frame_[0].f.w > 0 ? w2Frame_[0].fv.w / w2Frame_[0].f.w : 0;
     t.focus = w2Focus_;
@@ -1321,6 +1605,17 @@ void W0::w2_summary(uint64_t frames) {
                           : "not timed yet",
                       w2Focus_.text("focus picture").c_str(), w2Scene_.text("room vs eye").c_str()));
     log(w2_census_text(w2CensusSince_, frames, "since the last summary"));
+    if (w3Settings_.on)
+        log(printf_string("summary frame %llu: W3: the focus view %ux%u, %llu frames following (%llu from a gaze sample), "
+                          "largest move in a frame %.2f deg, stale %llu, late %llu, live size changes %llu, clamped frames "
+                          "%llu, record checks %llu (%llu mismatched); %s; %s",
+                          static_cast<unsigned long long>(current_), w3LastW_, w3LastH_,
+                          static_cast<unsigned long long>(w3c_.followFrames), static_cast<unsigned long long>(w3c_.gazeFrames),
+                          w3c_.maxMoveDeg, static_cast<unsigned long long>(w3c_.staleGaze),
+                          static_cast<unsigned long long>(w3c_.lateGaze), static_cast<unsigned long long>(w3c_.sizeChanges),
+                          static_cast<unsigned long long>(w3c_.clamps), static_cast<unsigned long long>(w3c_.recordChecks),
+                          static_cast<unsigned long long>(w3c_.recordMismatch),
+                          w3FocusC_.text("W3 focus picture", true).c_str(), w3SceneC_.text("W3 scene colour", false).c_str()));
     w2Since_ = W2Counts();
     w2CensusSince_ = W2Census();
 }
@@ -1331,7 +1626,159 @@ void W0::w2_verdict_now() {
     w2VerdictSaid_ = true;
     log(w2_census_text(w2Census_, w2c_.frames, "the session so far"));
     bool pass = false;
-    log(w2_verdict(w2_tally(), pass));
+    log(w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass));
+}
+
+// ---- W3: the measure, its reads, the tally ----
+
+bool W0::w3_tools() {
+    if (w3ToolsTried_)
+        return w3ToolsOk_;
+    w3ToolsTried_ = true;
+    ID3DBlob *cs = nullptr, *errors = nullptr;
+    bool ok = SUCCEEDED(D3DCompile(kW3Shaders, sizeof(kW3Shaders) - 1, "ac_w3", nullptr, nullptr, "Measure", "cs_5_0", 0, 0,
+                                   &cs, &errors)) &&
+              cs && device_ &&
+              SUCCEEDED(device_->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &w3MeasureCs_));
+    drop(cs);
+    drop(errors);
+    D3D11_BUFFER_DESC kd = {sizeof(W3K), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    ok = ok && SUCCEEDED(device_->CreateBuffer(&kd, nullptr, &w3K_));
+    w3ToolsOk_ = ok && w2Sampler_;
+    if (!w3ToolsOk_)
+        log("W3: its measure's shader or buffer couldn't be made: W3's compares not measured");
+    return w3ToolsOk_;
+}
+
+void W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
+                    const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4]) {
+    if (!a || !b || !w3_tools() || w3Reads_.size() >= 8 || region[2] < 16 || region[3] < 16)
+        return;
+    const uint32_t gw = static_cast<uint32_t>(region[2]) / kW3Cell, gh = static_cast<uint32_t>(region[3]) / kW3Cell;
+    W3Read r;
+    r.gw = gw;
+    r.gh = gh;
+    r.frame = current_;
+    r.focus = focus;
+    r.view = view;
+    D3D11_TEXTURE2D_DESC td = {2 * gw, gh, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+    ID3D11UnorderedAccessView* uav = nullptr;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &r.out)) ||
+        FAILED(device_->CreateUnorderedAccessView(r.out, nullptr, &uav))) {
+        drop(r.out);
+        return;
+    }
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &r.staging))) {
+        drop(uav);
+        drop(r.out);
+        return;
+    }
+    // B's taps a side: about one bilinear tap per two focus texels of the cell, 2 to 16.
+    const float sx = g.f.w > 0 ? static_cast<float>(g.fw) / g.f.w : 1.0f;
+    const int taps = std::clamp(static_cast<int>(std::ceil(kW3Cell * sx / 2.0f)), 2, 16);
+    W3K k = {};
+    k.grid[0] = region[0];
+    k.grid[1] = region[1];
+    k.grid[2] = static_cast<int32_t>(gw);
+    k.grid[3] = static_cast<int32_t>(gh);
+    k.amap[0] = aShift[0];
+    k.amap[1] = aShift[1];
+    k.amap[2] = static_cast<int32_t>(kW3Cell);
+    k.amap[3] = focus ? 0 : 1;
+    std::memcpy(k.abounds, aBounds, sizeof(k.abounds));
+    k.f[0] = g.f.x;
+    k.f[1] = g.f.y;
+    k.f[2] = g.f.w;
+    k.f[3] = g.f.h;
+    k.taps[0] = static_cast<float>(taps);
+    d->UpdateSubresource(w3K_, 0, nullptr, &k, 0, 0);
+    d->CSSetShader(w3MeasureCs_, nullptr, 0);
+    d->CSSetConstantBuffers(0, 1, &w3K_);
+    ID3D11ShaderResourceView* in[2] = {a, b};
+    d->CSSetShaderResources(0, 2, in);
+    d->CSSetSamplers(0, 1, &w2Sampler_);
+    d->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    d->Dispatch((gw + 7) / 8, (gh + 7) / 8, 1);
+    ID3D11UnorderedAccessView* noUav = nullptr;
+    ID3D11ShaderResourceView* none[2] = {};
+    d->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+    d->CSSetShaderResources(0, 2, none);
+    d->CSSetShader(nullptr, nullptr, 0);
+    d->CopyResource(r.staging, r.out);
+    drop(uav);
+    w3Reads_.push_back(r);
+}
+
+// The measures that came back (never waiting on the GPU; `all` false): their numbers, the verdict on each, a line.
+void W0::w3_read(ID3D11DeviceContext* context, bool all) {
+    for (auto it = w3Reads_.begin(); it != w3Reads_.end();) {
+        W3Read& r = *it;
+        if (!all && current_ < r.frame + 2) {
+            ++it;
+            continue;
+        }
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        const HRESULT hr = context->Map(r.staging, 0, D3D11_MAP_READ, all ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && current_ < r.frame + 300) {
+            ++it;
+            continue;
+        }
+        if (hr == S_OK && m.pData) {
+            std::vector<W3Cell> cells(static_cast<size_t>(r.gw) * r.gh);
+            for (uint32_t y = 0; y < r.gh; ++y) {
+                const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch);
+                for (uint32_t x = 0; x < r.gw; ++x) {
+                    W3Cell& c = cells[static_cast<size_t>(y) * r.gw + x];
+                    std::memcpy(c.a, row + 4 * x, 3 * sizeof(float));
+                    c.av = row[4 * x + 3];
+                    std::memcpy(c.b, row + 4 * (r.gw + x), 3 * sizeof(float));
+                    c.bv = row[4 * (r.gw + x) + 3];
+                }
+            }
+            context->Unmap(r.staging, 0);
+            const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
+            std::string why;
+            const bool ok = w3_measure_pass(r.focus, ms, &why);
+            (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
+            log(printf_string("W3 compare (frame %llu, %s %d, %s): %s -> %s", static_cast<unsigned long long>(r.frame),
+                              r.focus ? "view" : "eye", r.view,
+                              r.focus ? "the focus picture vs the eye's final, as displayed"
+                                      : "the room vs the eye's scene colour, tone mapped",
+                              w3_measure_text(r.focus, ms).c_str(),
+                              ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+        } else {
+            log(printf_string("W3 compare (frame %llu): couldn't be read back", static_cast<unsigned long long>(r.frame)));
+        }
+        drop(r.staging);
+        drop(r.out);
+        it = w3Reads_.erase(it);
+    }
+}
+
+W3Tally W0::w3_tally() const {
+    W3Tally t;
+    t.w2 = w2_tally();
+    t.room = w3Room_;
+    t.follow = w3Follow_;
+    t.followFrames = w3c_.followFrames;
+    t.gazeFrames = w3c_.gazeFrames;
+    t.maxMoveDeg = w3c_.maxMoveDeg;
+    t.staleGaze = w3c_.staleGaze;
+    t.lateGaze = w3c_.lateGaze;
+    t.sizeChanges = w3c_.sizeChanges;
+    t.clamps = w3c_.clamps;
+    t.focusW = t.w2.focusW;
+    t.focusH = t.w2.focusH;
+    t.recordChecks = w3c_.recordChecks;
+    t.drawnRecordMismatch = w3c_.recordMismatch;
+    t.focus = w3FocusC_;
+    t.scene = w3SceneC_;
+    t.vramMiB = static_cast<double>(w2_service_count(host_, SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES)) / 1048576.0;
+    return t;
 }
 
 }  // namespace acmod

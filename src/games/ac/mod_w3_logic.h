@@ -1,0 +1,398 @@
+// Assetto Corsa's mod: W3's pure parts, no Direct3D (the tests run them alone). Built with the SDK alone.
+//
+// W3 (`ac_w3`, on top of W2): the focus box follows the core's box every frame (the gaze with eye tracking, else the
+// core's centre, converged by the scene depth through the SDK's fixation reader), the box the scene is drawn with being
+// the box composed for that frame (taken once per frame, before the first eye's scene part, for both eyes); the focus
+// view's pixel size follows the headset menu live (focus_percent, focus_height_percent, focus_density) inside a room
+// sized once per session; and the self-checks measure what a player would see (W3's compare: the colour difference at
+// the eye's density, low-passed, in 8-bit steps, and the step across the box's edge).
+//
+// The room. The multisampled scene targets are widened when the game makes them, once: the room can't follow the menu.
+// It is sized for the largest focus view the headset menu allows on this player's headset (focus_density 400% x
+// focus_percent 100% of the native eye: 4x the native eye's width), capped by Direct3D 11's largest texture (16384) and
+// by a VRAM cap (`ac_w3_room_mb`; unset: 1/32 of the GPU's own memory, 256 to 1024 MiB), never below what the launch's
+// focus view needs. The room's height stays what the launch needs (the eye's height unless the launch's focus view is
+// taller): a focus view taller than that waits for the next race start. A live size that doesn't fit is drawn at the
+// largest density that does, the box kept (the clamp, logged once a size).
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "mod_w0_logic.h"
+#include "mod_w2_logic.h"
+
+namespace acmod {
+
+// ---- Settings ----
+
+struct W3Settings {
+    bool on = false;         // ac_w3 (settings.json default 0): W2 with the box following, live sizes, W3's compares
+    bool follow = true;      // ac_w3_follow (live): the box where the core puts it; 0: fixed on each eye's view axis
+    uint32_t roomCapMiB = 0; // ac_w3_room_mb (ini only): the room's VRAM cap; 0: automatic (w3_auto_cap_mib)
+    static constexpr uint32_t kMinCapMiB = 64, kMaxCapMiB = 4096;
+};
+
+inline W3Settings w3_settings(int on, int follow = -1, long long roomCapMiB = -1) {
+    W3Settings s;
+    if (on >= 0)
+        s.on = on != 0;
+    if (follow >= 0)
+        s.follow = follow != 0;
+    if (roomCapMiB > 0)
+        s.roomCapMiB = static_cast<uint32_t>(
+            std::clamp<long long>(roomCapMiB, W3Settings::kMinCapMiB, W3Settings::kMaxCapMiB));
+    return s;
+}
+
+// ---- The room ----
+
+// The widened textures' bytes per pixel of room, all of them together, as measured in the W2 headset run
+// (session-20261208-155817: two R16G16B16A16_FLOAT x4 colour targets 32 + 32, the R32 x4 depth 16, CSP's R8 x4 4).
+inline constexpr double kW3BytesPerRoomPixel = 84.0;
+// The headset menu's largest focus view, of the native eye each way: focus_density 400% x focus_percent 100%.
+inline constexpr double kW3MenuMaxFocus = 4.0;
+inline constexpr uint32_t kW3D3D11MaxSize = 16384;  // D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+inline constexpr uint32_t kW3AutoCapMinMiB = 256, kW3AutoCapMaxMiB = 1024, kW3AutoCapShare = 32;
+
+// The automatic VRAM cap: 1/32 of the GPU's own memory, 256 to 1024 MiB (none known: the least).
+inline uint32_t w3_auto_cap_mib(uint64_t dedicatedBytes) {
+    const uint64_t mib = dedicatedBytes / (1024ull * 1024ull) / kW3AutoCapShare;
+    return static_cast<uint32_t>(std::clamp<uint64_t>(mib, kW3AutoCapMinMiB, kW3AutoCapMaxMiB));
+}
+
+struct W3Room {
+    uint32_t width = 0, height = 0;       // pixels added across and down
+    uint32_t launchW = 0, launchH = 0;    // the launch's focus view
+    uint32_t needW = 0;                   // the room the launch's focus view needs (with the margin)
+    uint32_t menuMaxW = 0, menuMaxH = 0;  // the headset menu's largest focus view at this eye
+    uint32_t maxFocusW = 0, maxFocusH = 0;  // the largest focus view the room holds
+    double nativeW = 0, nativeH = 0;
+    double capMiB = 0, costMiB = 0;       // the cap, and the room's cost at kW3BytesPerRoomPixel
+    const char* bound = "";               // what set the width
+};
+
+inline uint32_t align_down(uint32_t v, uint32_t a) { return v / a * a; }
+
+// The room beside an eye of `eyeW` x `eyeH` (the offered size) for the launch's layout `l`, within `capMiB`.
+inline W3Room w3_room(uint32_t eyeW, uint32_t eyeH, const LayoutScales& l, double capMiB) {
+    W3Room r;
+    const Room base = room_for(eyeW, eyeH, l, 0);
+    r.launchW = base.focusW;
+    r.launchH = base.focusH;
+    r.needW = base.width;
+    r.height = base.height;
+    r.capMiB = capMiB;
+    r.nativeW = l.outer > 0 && l.cropWidth > 0 ? eyeW / (l.outer * l.cropWidth) : 0;
+    r.nativeH = l.outer > 0 && l.cropHeight > 0 ? eyeH / (l.outer * l.cropHeight) : 0;
+    r.menuMaxW = static_cast<uint32_t>(std::ceil(r.nativeW * kW3MenuMaxFocus - 1e-6));
+    r.menuMaxH = static_cast<uint32_t>(std::ceil(r.nativeH * kW3MenuMaxFocus - 1e-6));
+    const uint64_t htot = static_cast<uint64_t>(eyeH) + r.height;
+    const uint32_t want = align_up(r.menuMaxW + kRoomMargin, kRoomAlign);
+    const double allowed = capMiB * 1048576.0 / kW3BytesPerRoomPixel;  // pixels of room
+    const double fixed = static_cast<double>(eyeW) * r.height;           // the taller part beside the eye
+    const uint32_t capW = allowed > fixed && htot
+                              ? align_down(static_cast<uint32_t>(std::min(1e9, (allowed - fixed) / static_cast<double>(htot))),
+                                           kRoomAlign)
+                              : 0;
+    const uint32_t d3dW = eyeW < kW3D3D11MaxSize ? align_down(kW3D3D11MaxSize - eyeW, kRoomAlign) : 0;
+    r.width = want;
+    r.bound = "the headset menu's largest focus view";
+    if (capW < r.width) {
+        r.width = capW;
+        r.bound = "the VRAM cap";
+    }
+    if (d3dW < r.width) {
+        r.width = d3dW;
+        r.bound = "Direct3D 11's largest texture (16384)";
+    }
+    if (r.width < r.needW) {
+        r.width = r.needW;
+        r.bound = "the launch's focus view (it needs more than the cap)";
+    }
+    r.maxFocusW = r.width > kRoomMargin ? r.width - kRoomMargin : 0;
+    r.maxFocusH = static_cast<uint32_t>(htot);
+    r.costMiB = kW3BytesPerRoomPixel *
+                (static_cast<double>(r.width) * static_cast<double>(htot) + fixed) / 1048576.0;
+    return r;
+}
+
+// ---- The live focus size ----
+
+struct W3Focus {
+    uint32_t w = 0, h = 0;          // drawn
+    uint32_t wantW = 0, wantH = 0;  // asked (the native eye x the live focus scales)
+    double scale = 1;               // w / wantW (the density kept, < 1 when clamped)
+    bool clamped = false;
+};
+
+// The focus view's pixel size for the live focus scales (of the native eye: focus_percent x focus_density), at most
+// `maxW` x `maxH` (the room's): larger, scaled down evenly (the box kept, the density lowered).
+inline W3Focus w3_focus_size(double nativeW, double nativeH, double focus, double focusHeight, uint32_t maxW, uint32_t maxH) {
+    W3Focus f;
+    const double fh = focusHeight > 0 ? focusHeight : focus;
+    f.wantW = static_cast<uint32_t>(std::max(8.0, std::ceil(nativeW * focus - 1e-6)));
+    f.wantH = static_cast<uint32_t>(std::max(8.0, std::ceil(nativeH * fh - 1e-6)));
+    double s = 1;
+    if (maxW && f.wantW > maxW)
+        s = std::min(s, static_cast<double>(maxW) / f.wantW);
+    if (maxH && f.wantH > maxH)
+        s = std::min(s, static_cast<double>(maxH) / f.wantH);
+    f.clamped = s < 1;
+    f.scale = s;
+    f.w = f.clamped ? std::max<uint32_t>(8, static_cast<uint32_t>(std::floor(f.wantW * s))) : f.wantW;
+    f.h = f.clamped ? std::max<uint32_t>(8, static_cast<uint32_t>(std::floor(f.wantH * s))) : f.wantH;
+    if (maxW)
+        f.w = std::min(f.w, maxW);
+    if (maxH)
+        f.h = std::min(f.h, maxH);
+    return f;
+}
+
+// The angle between two box centres (tangents x right, y up off the eye's axis), in degrees.
+inline double w3_angle_deg(const float (&a)[2], const float (&b)[2]) {
+    const double ax = a[0], ay = a[1], bx = b[0], by = b[1];
+    const double dot = ax * bx + ay * by + 1.0;
+    const double na = std::sqrt(ax * ax + ay * ay + 1.0), nb = std::sqrt(bx * bx + by * by + 1.0);
+    const double c = std::clamp(dot / (na * nb), -1.0, 1.0);
+    return std::acos(c) * 57.29577951308232;
+}
+
+// ---- W3's compare: what the player would see ----
+
+// One cell of the measure's grid: `kW3Cell` x `kW3Cell` pixels of the eye's screen (the eye's density, low-passed by the
+// cell): A the eye's picture there, B the focus picture's over the same part of the screen (resampled to the cell), each
+// RGB as displayed (0..1, 8-bit encoded) and valid (1) or not (0: off the eye; B outside the focus rectangle).
+inline constexpr uint32_t kW3Cell = 4;
+struct W3Cell {
+    float a[3];
+    float av;
+    float b[3];
+    float bv;
+};
+static_assert(sizeof(W3Cell) == 32, "two RGBA32F texels");
+
+// The rule (8-bit steps). The focus picture against the eye's final: interior cells (both valid, not on the box's rim)
+// mean and 95th percentile of each cell's largest channel difference; the seam, at the box's edge: the focus picture's
+// rim cells against the periphery at the same place (what the eye shows there, continuing past the edge: the jump a player
+// sees), and the rim's signed offset (the focus picture brighter or darker than the eye at its edge). Logged with them,
+// not judged: the step from the rim to the periphery just outside and the eye's own step there (on a steep gradient the
+// difference of those two understates a seam; the rim against the eye at the same place doesn't).
+inline constexpr double kW3FocusMean = 4.0, kW3FocusP95 = 14.0;
+inline constexpr double kW3Seam = 4.0, kW3RimOffset = 3.0;
+// The room's scene colour against the eye's, before any post (both tone mapped simply, x / (1 + x), sRGB-encoded): the
+// same camera at another density, so tighter.
+inline constexpr double kW3SceneMean = 3.0, kW3SceneP95 = 12.0;
+inline constexpr size_t kW3MinCells = 64, kW3MinRimPairs = 32;
+
+struct W3Measure {
+    size_t cells = 0;
+    double mean = 0, p95 = 0, worst = 0;
+    bool seamMeasured = false;
+    size_t rimPairs = 0;
+    double seam = 0, eyeStep = 0, seamExcess = 0, rimOffset = 0;
+    double rimDiff = 0;  // the seam judged: the rim against the eye at the same place, mean of the largest channel
+};
+
+inline double w3_max_diff(const float (&x)[3], const float (&y)[3]) {
+    return 255.0 * std::max({std::fabs(x[0] - y[0]), std::fabs(x[1] - y[1]), std::fabs(x[2] - y[2])});
+}
+
+inline W3Measure w3_measure(const W3Cell* g, uint32_t gw, uint32_t gh, bool seam) {
+    W3Measure m;
+    if (!g || !gw || !gh)
+        return m;
+    const auto at = [&](int x, int y) -> const W3Cell* {
+        return x < 0 || y < 0 || x >= static_cast<int>(gw) || y >= static_cast<int>(gh) ? nullptr
+                                                                                         : &g[static_cast<size_t>(y) * gw + x];
+    };
+    const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+    std::vector<double> d;
+    d.reserve(static_cast<size_t>(gw) * gh);
+    double seamSum = 0, eyeSum = 0, offSum = 0, rimSum = 0;
+    for (int y = 0; y < static_cast<int>(gh); ++y)
+        for (int x = 0; x < static_cast<int>(gw); ++x) {
+            const W3Cell& c = *at(x, y);
+            if (!(c.av > 0.5f) || !(c.bv > 0.5f))
+                continue;
+            bool rim = false;
+            for (int k = 0; k < 4; ++k) {
+                const W3Cell* n = at(x + dx[k], y + dy[k]);
+                if (!n || !(n->bv > 0.5f)) {
+                    rim = true;
+                    if (seam && n && n->av > 0.5f) {  // the periphery just outside the box
+                        seamSum += w3_max_diff(c.b, n->a);
+                        eyeSum += w3_max_diff(c.a, n->a);
+                        rimSum += w3_max_diff(c.b, c.a);
+                        offSum += 255.0 * ((c.b[0] - c.a[0]) + (c.b[1] - c.a[1]) + (c.b[2] - c.a[2])) / 3.0;
+                        ++m.rimPairs;
+                    }
+                }
+            }
+            if (!rim)
+                d.push_back(w3_max_diff(c.a, c.b));
+        }
+    m.cells = d.size();
+    if (!d.empty()) {
+        double s = 0;
+        for (double v : d)
+            s += v;
+        m.mean = s / static_cast<double>(d.size());
+        std::sort(d.begin(), d.end());
+        m.p95 = d[std::min(d.size() - 1, d.size() * 95 / 100)];
+        m.worst = d.back();
+    }
+    if (seam && m.rimPairs) {
+        m.seamMeasured = true;
+        m.seam = seamSum / static_cast<double>(m.rimPairs);
+        m.eyeStep = eyeSum / static_cast<double>(m.rimPairs);
+        m.seamExcess = m.seam - m.eyeStep;
+        m.rimOffset = offSum / static_cast<double>(m.rimPairs);
+        m.rimDiff = rimSum / static_cast<double>(m.rimPairs);
+    }
+    return m;
+}
+
+// The verdict on one measure; `why` says what failed.
+inline bool w3_measure_pass(bool focus, const W3Measure& m, std::string* why = nullptr) {
+    std::string w;
+    const auto fail = [&](const std::string& s) { w += (w.empty() ? "" : "; ") + s; };
+    if (m.cells < kW3MinCells)
+        fail(printf_string("%zu cells compared (under %zu)", m.cells, kW3MinCells));
+    const double meanMax = focus ? kW3FocusMean : kW3SceneMean, p95Max = focus ? kW3FocusP95 : kW3SceneP95;
+    if (!(m.mean <= meanMax))
+        fail(printf_string("mean %.2f over %.1f", m.mean, meanMax));
+    if (!(m.p95 <= p95Max))
+        fail(printf_string("95th percentile %.2f over %.1f", m.p95, p95Max));
+    if (focus) {
+        if (!m.seamMeasured || m.rimPairs < kW3MinRimPairs)
+            fail(printf_string("the box's edge not measured (%zu pairs, %zu wanted)", m.rimPairs, kW3MinRimPairs));
+        else {
+            if (!(m.rimDiff <= kW3Seam))
+                fail(printf_string("a SEAM: the focus picture's rim %.2f off the periphery at the same place (over %.1f; the "
+                                   "step to the periphery outside %.2f, the eye's own there %.2f)",
+                                   m.rimDiff, kW3Seam, m.seam, m.eyeStep));
+            if (!(std::fabs(m.rimOffset) <= kW3RimOffset))
+                fail(printf_string("the rim %+.2f off the eye (over %.1f)", m.rimOffset, kW3RimOffset));
+        }
+    }
+    if (why)
+        *why = w;
+    return w.empty();
+}
+
+inline std::string w3_measure_text(bool focus, const W3Measure& m) {
+    std::string s = printf_string("%zu cells of %ux%u eye pixels: mean %.2f, 95th percentile %.2f, worst %.1f 8-bit steps",
+                                  m.cells, kW3Cell, kW3Cell, m.mean, m.p95, m.worst);
+    if (focus)
+        s += m.seamMeasured ? printf_string("; the box's edge (%zu pairs): the rim against the periphery there %.2f, rim offset "
+                                            "%+.2f; the step to the periphery outside %.2f, the eye's own there %.2f (excess "
+                                            "%+.2f)",
+                                            m.rimPairs, m.rimDiff, m.rimOffset, m.seam, m.eyeStep, m.seamExcess)
+                            : std::string("; the box's edge not measured");
+    return s;
+}
+
+struct W3Compares {
+    uint64_t pass = 0, fail = 0;
+    double worstMean = 0, worstP95 = 0, worstSeam = 0, worstOffset = 0;
+    void add(const W3Measure& m, bool ok) {
+        (ok ? pass : fail) += 1;
+        worstMean = std::max(worstMean, m.mean);
+        worstP95 = std::max(worstP95, m.p95);
+        if (m.seamMeasured) {
+            worstSeam = std::max(worstSeam, m.rimDiff);
+            if (std::fabs(m.rimOffset) > std::fabs(worstOffset))
+                worstOffset = m.rimOffset;
+        }
+    }
+    std::string text(const char* what, bool focus) const {
+        if (!pass && !fail)
+            return printf_string("%s not measured yet", what);
+        std::string s = printf_string("%s %llu/%llu PASS (worst mean %.2f, 95th percentile %.2f", what,
+                                      static_cast<unsigned long long>(pass), static_cast<unsigned long long>(pass + fail),
+                                      worstMean, worstP95);
+        if (focus)
+            s += printf_string(", seam %.2f, rim offset %+.2f", worstSeam, worstOffset);
+        return s + " 8-bit steps)";
+    }
+};
+
+// ---- The verdict ----
+
+struct W3Tally {
+    W2Tally w2;
+    W3Room room;
+    bool follow = true;
+    uint64_t followFrames = 0;   // frames whose box was the core's (follow on, a centre given)
+    uint64_t gazeFrames = 0;     // ... from a gaze sample (eye tracking)
+    double maxMoveDeg = 0;       // the largest move of a box between two frames
+    uint64_t staleGaze = 0;      // frames with no new xrLocateViews since the last frame (the box the frame before's)
+    uint64_t lateGaze = 0;       // frames with a newer gaze between the eyes (kept for the next frame)
+    uint64_t sizeChanges = 0, clamps = 0;
+    uint32_t focusW = 0, focusH = 0;
+    uint64_t drawnRecordMismatch = 0;  // a frame whose record isn't the box it was drawn with
+    uint64_t recordChecks = 0;
+    W3Compares focus, scene;
+    double vramMiB = 0;          // the widened textures' extra bytes, as the core counts them
+};
+
+inline std::string w3_verdict(const W3Tally& t, bool& pass) {
+    std::string failed;
+    const auto fail = [&](const std::string& why) { failed += (failed.empty() ? "" : "; ") + why; };
+    const W2Tally& w = t.w2;
+    if (!w.fits)
+        fail(printf_string("the focus view %ux%u doesn't fit the room (%u wide)", t.focusW, t.focusH, w.roomW));
+    if (w.coverage < kW2MinCoverage)
+        fail(printf_string("%.1f%% of scene draws doubled (under %.0f%%)", w.coverage, kW2MinCoverage));
+    if (w.positionNoTwin)
+        fail(printf_string("%llu doubled draws whose pixel shader reads SV_Position without a twin",
+                           static_cast<unsigned long long>(w.positionNoTwin)));
+    if (!w.eyeOrderSeen)
+        fail("the eye order not seen");
+    if (!w.composed)
+        fail("no frame composed with four views");
+    if (w.projection == 2)
+        fail("the game's projection isn't the recorded eye edges");
+    if (t.drawnRecordMismatch)
+        fail(printf_string("%llu of %llu frames composed with another box than the one drawn",
+                           static_cast<unsigned long long>(t.drawnRecordMismatch),
+                           static_cast<unsigned long long>(t.recordChecks)));
+    if (t.focus.fail || t.scene.fail)
+        fail(printf_string("W3 compares failed: focus picture %llu, scene colour %llu",
+                           static_cast<unsigned long long>(t.focus.fail), static_cast<unsigned long long>(t.scene.fail)));
+    if (t.focus.pass < kW2MinCompares || t.scene.pass < kW2MinCompares)
+        fail(printf_string("too few W3 compares yet (focus %llu, scene %llu PASS; %llu of each wanted)",
+                           static_cast<unsigned long long>(t.focus.pass), static_cast<unsigned long long>(t.scene.pass),
+                           static_cast<unsigned long long>(kW2MinCompares)));
+    pass = failed.empty();
+    const std::string gpu =
+        w.gpuOnFrames && w.gpuOffFrames
+            ? printf_string("the scene parts +%.3f ms with the focus view (%.3f vs %.3f)", w.gpuOn - w.gpuOff, w.gpuOn, w.gpuOff)
+            : std::string("the scene parts not A/B-timed yet");
+    return printf_string(
+        "W3: the box %s: %llu frames following the core's box (%llu from a gaze sample), the largest move in a frame %.2f "
+        "deg, %llu frames on the frame before's locate, %llu with a newer gaze between the eyes (kept for the next); "
+        "drawn box == composed box in %llu of %llu frames checked; the focus view %ux%u now (%llu live size changes, %llu "
+        "clamped to the room); the room %ux%u (%s, cap %.0f MiB, ~%.0f MiB estimated, %.1f MiB widened in all as the "
+        "core counts); %llu of %llu scene frames composed; %s; %s; old rule for reference: %s; %s; GPU: %s, the transfer "
+        "%.3f ms; CPU %.3f ms a frame -> %s",
+        t.follow ? "following (ac_w3_follow 1)" : "fixed (ac_w3_follow 0)", static_cast<unsigned long long>(t.followFrames),
+        static_cast<unsigned long long>(t.gazeFrames), t.maxMoveDeg, static_cast<unsigned long long>(t.staleGaze),
+        static_cast<unsigned long long>(t.lateGaze),
+        static_cast<unsigned long long>(t.recordChecks - t.drawnRecordMismatch),
+        static_cast<unsigned long long>(t.recordChecks), t.focusW, t.focusH, static_cast<unsigned long long>(t.sizeChanges),
+        static_cast<unsigned long long>(t.clamps), t.room.width, t.room.height, t.room.bound, t.room.capMiB,
+        t.room.costMiB, t.vramMiB, static_cast<unsigned long long>(w.composed),
+        static_cast<unsigned long long>(w.sceneFrames), t.focus.text("W3 focus picture vs the eye's final", true).c_str(),
+        t.scene.text("W3 room vs the eye's scene colour", false).c_str(),
+        w.focus.text("focus picture (brightness, cells)").c_str(), w.scene.text("room vs eye scene colour").c_str(),
+        gpu.c_str(), w.gpuTransferMs, w.cpuMs,
+        pass ? "PASS (the box follows, sizes live, composed as drawn; the focus picture matches the eye with no seam)"
+             : ("CHECK (" + failed + ")").c_str());
+}
+
+}  // namespace acmod

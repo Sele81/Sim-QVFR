@@ -575,7 +575,7 @@ target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
 target_compile_definitions(sim_qvfr_ac PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_ac PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_ac PRIVATE d3dcompiler)  # W0's self-check shaders, compiled once (Windows' own DLL)
+target_link_libraries(sim_qvfr_ac PRIVATE d3dcompiler dxgi)  # W0's self-check shaders (Windows' own DLL); W3's VRAM cap
 set_target_properties(sim_qvfr_ac PROPERTIES OUTPUT_NAME sim-qvfr-ac
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ac)
@@ -1234,6 +1234,20 @@ add_dependencies(ac_w2_warp_test sim_qvfr_ac)
 target_include_directories(ac_w2_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w2_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w2_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W3 (mod 0.6.0): W3's pure parts (tests/ac_w3_test.cpp): the room rule, the live size and its clamp, W3's compare
+# rule on synthetic pictures (a real seam FAILS), the verdict.
+sim_qvfr_test(ac_w3_test tests/ac_w3_test.cpp)
+target_include_directories(ac_w3_test PRIVATE src src/mod_api)
+target_compile_options(ac_w3_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W3 on WARP (tests/ac_w3_warp_test.cpp): a box moving every frame (records = the box drawn, the room against a
+# reference per box), a live size change, a live box change, the clamp, W3's compares and verdict PASS.
+sim_qvfr_test(ac_w3_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # The same with the game's device made before the layer loads (as Assetto Corsa's is): adopted at its first call
 # (SQVFR_MVS_ADOPT_EXISTING_DEVICE), the eye targets widened, the verdict PASS.
 sim_qvfr_test(ac_w0_adopt_warp_test tests/ac_w0_warp_test.cpp)
@@ -1835,7 +1849,7 @@ set(SIM_QVFR_GPU_TESTS
   sdk_abi1_compat_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
-  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test)
+  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

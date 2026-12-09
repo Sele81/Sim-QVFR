@@ -62,6 +62,11 @@
 // of the focus view's size in the room, its final picture a colour transfer of the eye's own post, and the four views
 // handed to the core's compositor (qvfr_views_atlas_rects, the record by qvfr_take_frame).
 //
+// 0.6.0: stage W3 (ac_w3; mod_w3_logic.h, its code in mod_w2.cpp): the box follows the core's every frame (the gaze,
+// converged by the scene depth), taken once a frame for both eyes and recorded as drawn; the focus view's size follows
+// the headset menu live inside a room sized once for the menu's largest within a VRAM cap; W3's compares (8-bit steps at
+// the eye's density, low-passed, and the seam across the box's edge), the W2 numbers kept for reference.
+//
 // Threads: the observers run on the game's render thread (its immediate context) and own the frame's state; the OpenXR
 // calls (settings, offered, attach/detach under the hooks' install, frame_end) touch atomics only, or the host's
 // thread-safe entries.
@@ -84,6 +89,7 @@
 #include "mod_w0_logic.h"
 #include "mod_w1_logic.h"
 #include "mod_w2_logic.h"
+#include "mod_w3_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -173,6 +179,15 @@ public:
     void* w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]);
     double w2_fixation_m();
     int32_t w2_multi_view() const;
+
+    // ---- W3 (mod_w2.cpp, mod_w3_logic.h): the box following, live sizes, W3's compares ----
+    void configure_w3(const W3Settings& settings) { w3Settings_ = settings; }
+    const W3Settings& w3_settings() const { return w3Settings_; }
+    // Live (the core's live settings, after xrEndFrame): the box's shares, the focus view's scales of the native eye,
+    // and the mod's live switches (ac_w3_follow, ac_w2_residual), read by the mod from its settings.
+    void w3_set_box(double focusFraction, double focusFractionY);
+    void w3_set_focus_scales(double focus, double focusHeight);
+    void w3_set_live_switches(int follow, long long residualPercent);
 
 private:
     struct PsInfo {
@@ -644,6 +659,8 @@ private:
         uint32_t fit[4] = {};
         bool fitOk = false;
         bool compare = false, save = false;  // the frame's self-check and ac_save
+        uint32_t fw = 0, fh = 0;             // the focus view's pixel size this frame (W3: live)
+        float centre[2] = {};                // the box's centre (tangents) this frame
     };
     // An eye's snapshot (its scene end): the room and the eye's "before" resolved, with the geometry drawn with.
     struct W2Snap {
@@ -776,6 +793,54 @@ private:
     ID3D11ShaderResourceView* w2AtlasPostSrv_ = nullptr;
     W2Atlas w2AtlasDesc_;
     uint32_t w2AtlasFormat_ = 0;
+    // ---- W3 ----
+    W3Settings w3Settings_;
+    W3Room w3Room_;
+    bool w3RoomSet_ = false;           // the room, once a process (the game's targets are made once)
+    // Under w2Mutex_: the live focus scales and switches, the gaze's sequence.
+    double w3Focus_ = 0, w3FocusH_ = 0;
+    bool w3Follow_ = true;
+    uint32_t w3Residual_ = 100;
+    uint64_t w3GazeSeq_ = 0;
+    // Render thread.
+    uint64_t w3GazeSeqAtFrame_ = UINT64_MAX;
+    bool w3HavePrev_ = false;
+    float w3PrevCentre_[2][2] = {};
+    W3Focus w3Size_;
+    uint32_t w3LastW_ = 0, w3LastH_ = 0;
+    std::vector<std::string> w3ClampSaid_;
+    bool w3LiveSaid_ = false, w3SettingsSaid_ = false;
+    struct W3Counts {
+        uint64_t followFrames = 0, gazeFrames = 0, staleGaze = 0, lateGaze = 0, sizeChanges = 0, clamps = 0;
+        uint64_t recordChecks = 0, recordMismatch = 0;
+        double maxMoveDeg = 0;
+    } w3c_;
+    float w3Drawn_[2][4] = {};   // the focus edges each tracker eye drew with this frame (its remap's)
+    bool w3DrawnValid_[2] = {};
+    uint64_t w3DrawnFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    W3Compares w3FocusC_, w3SceneC_;
+    // The measure's GPU part and its reads.
+    ID3D11ComputeShader* w3MeasureCs_ = nullptr;
+    ID3D11Buffer* w3K_ = nullptr;
+    bool w3ToolsTried_ = false, w3ToolsOk_ = false;
+    struct W3Read {
+        ID3D11Texture2D* out = nullptr;  // the measure's grid (A then B, side by side), kept until read
+        ID3D11Texture2D* staging = nullptr;
+        uint32_t gw = 0, gh = 0;
+        uint64_t frame = 0;
+        bool focus = true;
+        int view = 0;
+    };
+    std::vector<W3Read> w3Reads_;
+    bool w3_tools();
+    // Records W3's measure on the deferred context `d` (executed with W2's list): A `a` (texel = eye pixel + aShift, valid
+    // inside aBounds x0, y0, x1, y1 in eye pixels), B `b` (the focus view's texture over g's focus rectangle), over
+    // `region` (eye pixels x, y, width, height).
+    void w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
+                    const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4]);
+    void w3_read(ID3D11DeviceContext* context, bool all);
+    W3Tally w3_tally() const;
+    void w3_frame_geometry(double& fx, double& fy, bool& follow, uint32_t& fw, uint32_t& fh);
     // cbCamera's projection (+64.., the first eight floats), read with the camera.
     float cameraProj_[8] = {};
     bool cameraProjRead_ = false;

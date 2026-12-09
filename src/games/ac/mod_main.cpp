@@ -15,10 +15,15 @@
 // into the room beside the eye (NVIDIA's multi-view rendering through the twins at vertex slot 8, or instancing), with
 // the eye's own camera, checked against the eye's part; the eye's part, and the headset, stay as W0's (stock).
 //
+// Stage W3 (0.6.0, ac_w3 with ac_w2, default 0; mod_w3_logic.h): the box follows the core's every frame (gaze and
+// convergence), the focus view's size follows the headset menu live (qvfr_live_resolution 1) inside a room sized once,
+// and W3's compares judge what the player sees.
+//
 // Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
 // record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -32,7 +37,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.5.0";
+constexpr const char* kVersion = "0.6.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
@@ -103,8 +108,33 @@ public:
         return m;
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
-    // The room follows the launch's layout: live resolution waits for a later stage.
-    int32_t qvfr_live_resolution() override { return 0; }
+    // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
+    // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
+    int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }
+    void qvfr_set_live_layout(const SqvfrLayout& live) override {
+        safely(host_, "qvfr_set_live_layout", [&] {
+            if (!liveSizes_.load())
+                return;
+            w0_.w3_set_focus_scales(live.focus, live.focusHeight);
+            if (!liveLayoutSaid_) {
+                liveLayoutSaid_ = true;
+                log(acmod::printf_string("ac mvr: W3 live sizes: the focus view's scales %.3f x %.3f of the native eye taken "
+                                         "from the headset menu from the next frame (the periphery and the eye scale stay "
+                                         "at the launch's: Assetto Corsa makes its eye targets once, at the race's start; "
+                                         "a change there applies at the next race start)",
+                                         live.focus, live.focusHeight));
+            }
+        });
+    }
+    void qvfr_set_live(double focusFraction, double focusFractionY, double, bool) override {
+        safely(host_, "qvfr_set_live", [&] {
+            if (!liveSizes_.load())
+                return;
+            w0_.w3_set_box(focusFraction, focusFractionY);
+            // The mod's live switches (its page in the headset menu writes them; the core calls here after each change).
+            w0_.w3_set_live_switches(toggle("ac_w3_follow"), sqvfr::setting_int(host_, "ac_w2_residual", -1));
+        });
+    }
     // OpenComposite games destroy swapchains off the frame thread in some runtimes (ACC); AC's measured runs did it on
     // the frame thread, where this changes nothing (the core defers only a destroy on another thread).
     int32_t defer_swapchain_destroy() override { return 1; }
@@ -170,6 +200,10 @@ public:
                                      w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0,
                                      start.focusFraction, start.focusFractionY,
                                      w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
+            const acmod::W3Settings& w3 = w0_.w3_settings();
+            log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s%s", w3.on ? 1 : 0,
+                                     w3.follow ? 1 : 0, w3.roomCapMiB, w3.roomCapMiB ? "" : " (automatic)",
+                                     w3.on && !w2.on ? " (ac_w2 is 0: W3 needs it, so W3 is off)" : ""));
         });
         return ok;
     }
@@ -255,6 +289,10 @@ private:
         w0_.save_at(p.at);
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
                                             sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
+        w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
+                                            sqvfr::setting_int(host_, "ac_w3_room_mb", -1)));
+        w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
+        liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
         const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");
         w0_.configure_w1(acmod::w1_settings(w1On, toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
@@ -331,6 +369,8 @@ private:
     acmod::W0 w0_;
     ID3D11DeviceContext* context_ = nullptr;
     bool probeAttached_ = false, w0Attached_ = false, mvsInstalled_ = false, mvsTried_ = false;
+    std::atomic<bool> liveSizes_{false};  // W3's live sizes this launch (qvfr_live_resolution)
+    bool liveLayoutSaid_ = false;
     uint32_t sessions_ = 0;
 };
 

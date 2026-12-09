@@ -123,13 +123,35 @@
       "key": "ac_w2_residual",
       "type": "number",
       "label": "Glare and vignette carried over",
-      "help": "How much of the eye's large-scale glow, glare and vignette the focus view takes over, on top of its colours (0: the colours alone).",
+      "help": "How much of the eye's large-scale glow, glare and vignette the focus view takes over, on top of its colours (0: the colours alone). With stage W3 it changes at once.",
       "min": 0,
       "max": 200,
       "integer": true,
       "default": 100,
       "unit": " %",
       "enable_if": { "key": "ac_w2", "equals": true }
+    },
+    {
+      "type": "section",
+      "id": "w3",
+      "label": "QVFR test (stage W3)",
+      "help": "The focus box follows where you look (eye tracking) and converges on what you look at; its size and sharpness follow the headset menu at once."
+    },
+    {
+      "key": "ac_w3",
+      "type": "toggle",
+      "label": "Follow the gaze and the menu's sizes (stage W3)",
+      "help": "On: the focus box moves with your eyes and converges by the scene's depth, and Focus size and Focus density from the headset menu apply at once (up to what the room made at the race's start holds). Needs stage W2. Read at each session's start.",
+      "default": false,
+      "enable_if": { "key": "ac_w2", "equals": true }
+    },
+    {
+      "key": "ac_w3_follow",
+      "type": "toggle",
+      "label": "Focus box follows",
+      "help": "On: the focus box where Sim-QVFR puts it (your gaze with eye tracking, converged on what you look at). Off: fixed straight ahead in each eye. Changes at once.",
+      "default": true,
+      "enable_if": { "key": "ac_w3", "equals": true }
     },
     {
       "type": "section",
