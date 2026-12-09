@@ -658,17 +658,17 @@ int SIM_QVFR_TEST_MAIN() {
         const Snapshot s0 = Snapshot::take(g.c.Get());
         std::string why;
         const bool ok = copies.copy_part(g.c.Get(), dst.t.Get(), wide.t.Get(), W, H, why);
-        size_t differ = 0;
-        const bool exact = samples_equal(g, dst.srv.Get(), ref.srv.Get(), W, H, differ);
+        size_t differCopy = 0;
+        const bool exact = samples_equal(g, dst.srv.Get(), ref.srv.Get(), W, H, differCopy);
         std::snprintf(what, sizeof(what), "copy_part: depth (D32 x4) widened -> asked size, every sample exact (%zu "
                                           "differ; %s), the game's state as it was",
-                      differ, why.c_str());
+                      differCopy, why.c_str());
         check(ok && exact && Snapshot::take(g.c.Get()) == s0, what);
         // The other way: the asked-size texture into the widened one's eye part (the room left as it was).
         g.fill(wide, W + extra, H, 9);
         g.fill(ref, W, H, 5);
         const bool back = copies.copy_part(g.c.Get(), wide.t.Get(), ref.t.Get(), W, H, why);
-        check(back && samples_equal(g, wide.srv.Get(), ref.srv.Get(), W, H, differ),
+        check(back && samples_equal(g, wide.srv.Get(), ref.srv.Get(), W, H, differCopy),
               "copy_part: asked size -> the widened depth's eye part, exact");
         // Colour: RGBA16F x4, widened -> asked size.
         Gpu::Ms wc = g.make_ms(W + extra, H, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
@@ -677,7 +677,7 @@ int SIM_QVFR_TEST_MAIN() {
         g.fill(wc, W + extra, H, 4);
         g.fill(rc, W, H, 4);
         const bool colour = copies.copy_part(g.c.Get(), pc.t.Get(), wc.t.Get(), W, H, why);
-        check(colour && samples_equal(g, pc.srv.Get(), rc.srv.Get(), W, H, differ),
+        check(colour && samples_equal(g, pc.srv.Get(), rc.srv.Get(), W, H, differCopy),
               "copy_part: colour (RGBA16F x4) widened -> asked size, every sample exact");
         // A destination no draw can write (CSP's read-only copy kind, bind SHADER_RESOURCE only): refused, said.
         D3D11_TEXTURE2D_DESC td = {W, H, 1, 1, DXGI_FORMAT_R32_TYPELESS, {4, 0}, D3D11_USAGE_DEFAULT,
@@ -715,18 +715,18 @@ int SIM_QVFR_TEST_MAIN() {
         const auto* hz = reinterpret_cast<const uint16_t*>(z.data());
         const size_t halves = a.size() * 2;
         int maxUlp = 0, ownUlp = 0;
-        size_t differ = 0;
+        size_t differHalves = 0;
         for (size_t i = 0; i < halves && i < b.size() * 2; ++i) {
             const int d = std::abs(static_cast<int>(ha[i]) - static_cast<int>(hb[i]));
             maxUlp = std::max(maxUlp, d);
-            differ += d != 0;
+            differHalves += d != 0;
             ownUlp = std::max(ownUlp, std::abs(static_cast<int>(hz[i]) - static_cast<int>(hb[i])));
         }
         std::snprintf(what, sizeof(what), "resolve_part: widened RGBA16F x4 -> asked size against ResolveSubresource of "
                                           "the same scene at the asked size: %zu of %zu halves differ, at most %d ulp "
                                           "(%s); WARP's own ResolveSubresource from the widened source (sizes differ: undefined in D3D11, "
                                           "not refused by the runtime) at most %d ulp from it",
-                      differ, halves, maxUlp, why.c_str(), ownUlp);
+                      differHalves, halves, maxUlp, why.c_str(), ownUlp);
         check(ok && same && !a.empty() && a.size() == b.size() && maxUlp <= 1, what);
         std::printf("measured: %s\n", what);
         // No render target: refused, said.

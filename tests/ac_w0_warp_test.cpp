@@ -1221,9 +1221,9 @@ int SIM_QVFR_TEST_MAIN() {
         size_t lines = 0, longest = 0, vsLines = 0;
         bool whole = true;
         for (size_t at = log.find("cb dump "); at != std::string::npos; at = log.find("cb dump ", at + 1)) {
-            const size_t start = log.rfind('\n', at), end = log.find('\n', at);
-            const std::string line = log.substr(start == std::string::npos ? 0 : start + 1,
-                                                (end == std::string::npos ? log.size() : end) - (start + 1));
+            const size_t lineStart = log.rfind('\n', at), end = log.find('\n', at);
+            const std::string line = log.substr(lineStart == std::string::npos ? 0 : lineStart + 1,
+                                                (end == std::string::npos ? log.size() : end) - (lineStart + 1));
             ++lines;
             longest = std::max(longest, line.size());
             whole = whole && line.find("[cut]") == std::string::npos &&

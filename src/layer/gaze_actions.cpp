@@ -424,10 +424,11 @@ enum class ProfileChange { Pass, Dropped, Held };
 // An interaction profile change the game could not act on: for a session not alive (destroyed, or never created through
 // the layer) it is dropped; for a live session with no action sets attached yet (xrGetCurrentInteractionProfile must
 // return XR_ERROR_ACTIONSET_NOT_ATTACHED there) it is held back when holdUnattached, and given to the game once after
-// the attach (profile_change_release). `live` gets a live session's handle, for the log.
-ProfileChange profile_change_filter(const XrEventDataInteractionProfileChanged& e, bool holdUnattached, XrSession& live) {
+// the attach (profile_change_release). `liveSession` gets a live session's handle, for the log.
+ProfileChange profile_change_filter(const XrEventDataInteractionProfileChanged& e, bool holdUnattached,
+                                    XrSession& liveSession) {
     std::lock_guard guard(profileSessions.mutex);
-    live = profileSessions.live.empty() ? XR_NULL_HANDLE : profileSessions.live.back().first;
+    liveSession = profileSessions.live.empty() ? XR_NULL_HANDLE : profileSessions.live.back().first;
     ProfileSession* s = profileSessions.find(e.session);
     if (!s)
         return ProfileChange::Dropped;
@@ -488,8 +489,8 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
         if (r != XR_SUCCESS || !event || event->type != XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
             break;
         const auto& change = *reinterpret_cast<const XrEventDataInteractionProfileChanged*>(event);
-        XrSession live = XR_NULL_HANDLE;
-        const ProfileChange what = profile_change_filter(change, holdUnattached, live);
+        XrSession liveSession = XR_NULL_HANDLE;
+        const ProfileChange what = profile_change_filter(change, holdUnattached, liveSession);
         if (what == ProfileChange::Pass) {
             profile_change_delivered(change.session);
             break;
@@ -497,7 +498,7 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
         if (what == ProfileChange::Dropped)
             logf("input: an interaction profile change for session %p held back from the game: that session is not "
                  "alive (destroyed; the live one is %p), so the game would query the wrong session",
-                 static_cast<void*>(change.session), static_cast<void*>(live));
+                 static_cast<void*>(change.session), static_cast<void*>(liveSession));
         else
             logf("input: an interaction profile change for session %p held back until its action sets are attached "
                  "(xrGetCurrentInteractionProfile can't answer before; OpenComposite aborts on that)",
