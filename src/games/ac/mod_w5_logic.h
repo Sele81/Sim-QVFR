@@ -39,7 +39,8 @@ namespace acmod {
 // ---- Settings ----
 
 struct W5Settings {
-    bool on = false;           // ac_w5 (settings.json default 0): the census, the redraw, the backend line and verdict
+    bool on = true;            // ac_w5 (0.9.0: on by default; 0 ini only): the redraw of what instancing can't double,
+                               // the layout probe, the census (the backend line and verdict with ac_checks)
     bool redraw = true;        // ac_w5_redraw (ini only): 0 leaves what instancing can't double to the eye alone (0.7.0)
     uint32_t abFrames = 0;     // ac_w5_ab_frames (ini only): > 0: NVIDIA's and instancing alternate in blocks of this
                                // many frames (needs both: an RTX card, ac_w1_instancing ignored)

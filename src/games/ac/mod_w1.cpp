@@ -180,13 +180,15 @@ void W0::w1_session_end() {
     uint64_t skipped = 0;
     for (uint64_t k : w1c_.skips)
         skipped += k;
-    if (w5Settings_.on && w1Settings_.on && w1c_.frames) {
+    if (settings_.checks && w5Settings_.on && w1Settings_.on && w1c_.frames) {
         bool w5Pass = false;
         log(w5_verdict(w5_tally(), w5Pass) + " [at the session's end]");
     }
     w5_release();
     layoutProbe_.release();  // (its counts were said in the verdict above)
-    if (w1Settings_.on && !w2Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
+    if (!settings_.checks) {
+        // (0.9.0: the verdicts only with ac_checks; the health line says the session's end)
+    } else if (w1Settings_.on && !w2Settings_.on && w1c_.frames && (w1c_.sceneDraws || skipped)) {
         bool pass = false;
         log(w1_verdict(w1_tally(), pass) + " [at the session's end]");
     } else if (w1Settings_.on && w1c_.frames) {
@@ -219,9 +221,9 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     }
     const uint64_t sceneFrame = counts_.sceneFrames + 1;  // the session's scene frame this one is (when it has eyes)
     const uint32_t every = std::max(1u, w1Settings_.compareEvery);
-    w1CompareFrame_ = sceneFrame % every == every / 2;
+    w1CompareFrame_ = settings_.checks && sceneFrame % every == every / 2;  // (0.9.0: only with ac_checks)
     w1SaveFrame_ = settings_.save && std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
-    w1Timed_ = current_ % kTimeEvery == 0;
+    w1Timed_ = settings_.checks && current_ % kTimeEvery == 0;  // (0.9.0: the GPU timings only with ac_checks)
     // W2 (the headset shows the focus view): a frame in 600 without the second view, its focus picture the frame
     // before's (ac_w2_ab); W1 alone: every 20th frame (ac_w1_ab).
     w1OffFrame_ = w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
@@ -396,7 +398,8 @@ void W0::w1_targets(uint32_t count, void* const* rtvs, void* dsv, BindKind kind)
 }
 
 bool W0::w1_candidate() const {
-    return w1Settings_.on && w1Widened_ && tracker_.phase() == Phase::Scene && tracker_.eye() >= 0;
+    return w1Settings_.on && w1Widened_ && !gaveUp_.load(std::memory_order_relaxed) && tracker_.phase() == Phase::Scene &&
+           tracker_.eye() >= 0;  // (0.9.0: none once QVFR is given up for the session)
 }
 
 bool W0::w1_views_on(ID3D11DeviceContext* context) {

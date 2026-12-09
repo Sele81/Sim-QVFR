@@ -576,7 +576,7 @@ target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
 target_compile_definitions(sim_qvfr_ac PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_ac PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_ac PRIVATE d3dcompiler dxgi)  # W0's self-check shaders (Windows' own DLL); W3's VRAM cap
+target_link_libraries(sim_qvfr_ac PRIVATE d3dcompiler dxgi shell32 ole32 uuid)  # W0's self-check shaders (Windows' own DLL); W3's VRAM cap; 0.9.0's setup check (Documents)
 set_target_properties(sim_qvfr_ac PROPERTIES OUTPUT_NAME sim-qvfr-ac
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ac)
@@ -1281,6 +1281,12 @@ target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_w5_test tests/ac_w5_test.cpp)
 target_include_directories(ac_w5_test PRIVATE src src/mod_api)
 target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
+# as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
+# the session's give-up (targets not widened, partly widened, nothing composed), the health line.
+sim_qvfr_test(ac_release_test tests/ac_release_test.cpp)
+target_include_directories(ac_release_test PRIVATE src src/mod_api)
+target_compile_options(ac_release_test PRIVATE /W4 /permissive- /utf-8)
 # Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a
 # brightness pass, YEBIS's input, a half-size glare, the tone pass from a vertex buffer, the final's fade) with the HUD
 # drawn in the scene: the focus picture by the replayed post against the chain run on a true focus-density render, W3's
@@ -1894,7 +1900,9 @@ set(SIM_QVFR_GPU_TESTS
   texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
   multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
-  ac_layout_probe_warp_test ac_w3b_warp_test)
+  ac_layout_probe_warp_test ac_w3b_warp_test
+  # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

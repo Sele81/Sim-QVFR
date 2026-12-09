@@ -47,14 +47,20 @@ struct W0Settings {
                                   // measure). 0: 0.3.6's stretch alone, for A/B
     bool sampleScaleFail = false; // ac_sample_scale_fail (ini only, a test of the fallback): the twin bound with scale 1
                                   // (no repair): measured squeezed again, the stretch takes over
+    bool checks = false;          // ac_checks (0.9.0, ini only, a developer's): the self-checks (W0's depth-copy checks,
+                                  // W1..W4's compares every 150 scene frames, the GPU timings, the cbCamera read), the
+                                  // summaries and the verdict lines; 0 (a player's launch): none of them run, a health
+                                  // line instead (each session's 600th scene frame, every 600 frames, its end)
     static constexpr uint32_t kMinRoomPercent = 10, kMaxRoomPercent = 200;
 };
 
 // The settings as given (each -1 when unset), clamped.
 inline W0Settings w0_settings(int widen, long long roomPercent, int reportAsked, int save, int unseenCopy = -1,
                               int anyBind = -1, int copyFix = -1, int depthCopyFix = -1, int stretchMeasure = -1,
-                              int dumpShaders = -1, int sampleScale = -1, int sampleScaleFail = -1) {
+                              int dumpShaders = -1, int sampleScale = -1, int sampleScaleFail = -1, int checks = -1) {
     W0Settings s;
+    if (checks >= 0)
+        s.checks = checks != 0;
     if (sampleScale >= 0)
         s.sampleScale = sampleScale != 0;
     if (sampleScaleFail >= 0)

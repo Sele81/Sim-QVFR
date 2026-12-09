@@ -666,7 +666,7 @@ struct ProbeSettings {
     uint32_t every = 600;     // ac_probe_every: one summary line every N frames after them (0: none)
     // ac_probe_at: the scene frames (frames with an eye-size MSAA depth clear, counted from the launch's first, 1 on)
     // described in full whatever ac_probe says, each pass marked with the cut's decision there. Sorted, distinct.
-    std::vector<uint64_t> at = {600, 1500};
+    std::vector<uint64_t> at;  // 0.9.0: none by default (a developer's: ac_probe_at=600,1500)
     static constexpr uint32_t kMaxFrames = 8;
     static constexpr uint32_t kMaxEvery = 1000000;
     static constexpr size_t kMaxAt = 8;

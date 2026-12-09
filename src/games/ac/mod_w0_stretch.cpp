@@ -322,7 +322,7 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
         measureSample0_ = c->sources[0].scalar;
         c->inFlight = true;
         ++measuresThisFrame_;
-        if (!c->dumped) {  // its constants and resources, at its first measured draw (as the game bound them)
+        if (!c->dumped && settings_.checks) {  // its constants and resources, at its first measured draw (ac_checks)
             c->dumped = true;
             cb_dump(context, ps, printf_string("stretch candidate %u", c->id), false, vs);
         }
@@ -337,7 +337,7 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
     }
     // Stretched: each widened source's stretched copy (the eye's part over the whole real size) for this draw.
     if (c->state == StretchState::Stretched || c->state == StretchState::Verified) {
-        const bool timed = current_ % kSampledEvery == kSampledEvery - 2 || c->stretchedDraws == 0;
+        const bool timed = settings_.checks && (current_ % kSampledEvery == kSampledEvery - 2 || c->stretchedDraws == 0);
         for (uint32_t i = 0; i < c->nSources; ++i) {
             const StretchSource& src = c->sources[i];
             ID3D11ShaderResourceView* game = srvs[src.slot];

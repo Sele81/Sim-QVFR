@@ -519,6 +519,11 @@ int SIM_QVFR_TEST_MAIN() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());  // a frame described, eye 0 saved there
     WritePrivateProfileStringW(L"mod_ac", L"ac_save", L"1", ini.c_str());
+    // 0.9.0: the shipped defaults run W2..W5 and no self-checks: this test keeps its stage (W0, or W1 alone) and checks.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w2", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w1_ab", L"1", ini.c_str());
 #if SQVFR_AC_W1
     WritePrivateProfileStringW(L"mod_ac", L"ac_w1", L"1", ini.c_str());  // stage W1 on
 #endif

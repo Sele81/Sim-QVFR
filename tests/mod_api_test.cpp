@@ -1499,11 +1499,14 @@ void ac_mod_loads() {
     check(manifest.find("\"id\": \"ac\"") != std::string::npos && manifest.find("\"games\": [{ \"id\": \"ac\" }]") != std::string::npos &&
               manifest.find("\"dll\": \"sim-qvfr-ac.dll\"") != std::string::npos,
           "its mod.json beside it: id ac, its DLL, the game ac");
-    check(read_text(folder + L"\\settings.json").find("\"ac_probe_every\"") != std::string::npos,
-          "its settings.json beside it, with the probe's settings");
-    check(read_text(folder + L"\\settings.json").find("\"ac_room_percent\"") != std::string::npos &&
-              read_text(folder + L"\\settings.json").find("\"ac_cut") == std::string::npos,
-          "and W0's (ac_widen, ac_room_percent, ac_widen_report_asked, ac_save); the cut's gone");
+    // 0.9.0: the player's page alone (the focus box's switch); the stage switches, the probe and the checks are ini-only.
+    const std::string acSettings = read_text(folder + L"\\settings.json");
+    check(acSettings.find("\"ac_w3_follow\"") != std::string::npos,
+          "its settings.json beside it, with the player's switch (ac_w3_follow)");
+    check(acSettings.find("\"ac_probe") == std::string::npos && acSettings.find("\"ac_widen") == std::string::npos &&
+              acSettings.find("\"ac_w4\"") == std::string::npos && acSettings.find("\"ac_save\"") == std::string::npos &&
+              acSettings.find("\"ac_checks\"") == std::string::npos && acSettings.find("\"ac_cut") == std::string::npos,
+          "and no developer switch on it (the stages, the probe, the saves, the checks: ini-only)");
 }
 
 // A game a community mod adds (games/game.h mod games): listed after Sim-QVFR's own, found by id and exe, tied to its

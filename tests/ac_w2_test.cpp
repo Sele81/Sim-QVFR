@@ -21,8 +21,9 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- Settings ----
     {
         const W2Settings d = w2_settings(-1);
-        check(!d.on && !d.follow && d.residualPercent == 100 && d.ab && d.compareEvery == 150,
-              "unset: off, the box fixed, the residual at 100%, A/B frames on, compares every 150 scene frames");
+        check(d.on && !d.follow && d.residualPercent == 100 && !d.ab && d.compareEvery == 150,
+              "unset (0.9.0): on (the shipped behaviour), the box fixed without W3, the residual at 100%, no A/B frames, "
+              "compares every 150 scene frames (with ac_checks)");
         const W2Settings s = w2_settings(1, 1, 999, 0);
         check(s.on && s.follow && s.residualPercent == W2Settings::kMaxResidualPercent && !s.ab,
               "set: as given, the residual clamped to 200%");

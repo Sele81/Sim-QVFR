@@ -665,6 +665,9 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w4", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w2_ab", L"0", ini.c_str());
+    // 0.9.0: sessions 1-5 without W5 (now on by default; sessions 6 and 7 set it), the self-checks on.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_room_mb", L"64", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"none", ini.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
@@ -974,6 +977,54 @@ int SIM_QVFR_TEST_MAIN() {
           "ac_w5=0: the indirect plane missing from the focus view: W3's scene compare FAILS");
     check(!has(log7, "W5 "), "ac_w5=0: no W5 line");
     check(!has(log4 + log5 + log6 + log7, "an exception in"), "no exception in any observer (sessions 4-7)");
+
+    // 8. (0.9.0) A CLEAN [mod_ac] (no key at all: the shipped defaults, as a player's launch): W2..W5 on, no self-check;
+    // the WARP chain's shaders aren't the game's, so its passes are found by structure and proven by the replay check
+    // alone (the one check a player's launch runs, and only until a chain found by structure is proven); then the focus
+    // picture by the replay, against the same reference as session 1; no compare, no summary, no verdict; the health line.
+    WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+    const size_t log8Start = log_text().size();
+    Game game8;
+    composed = refused = 0;
+    check(session(game8), "session 8's targets (a clean [mod_ac])");
+    run(game8, 200);
+    host.d3d11_hooks_bypass(1);
+    std::vector<uint8_t> atlas8 = atlas ? gpu.read(atlas, 4, aw, ah) : std::vector<uint8_t>();
+    host.d3d11_hooks_bypass(0);
+    a->session_destroyed();
+    const std::string log8 = log_text().substr(log8Start);
+    double cMean = 99, cP99 = 99;
+    int cWorst = 255;
+    if (atlas8.size() == static_cast<size_t>(2 * W) * 2 * H * 4)
+        diff(atlas8, 2 * W, 0, H, ref, rw, static_cast<size_t>(2 * Fx), static_cast<size_t>(2 * Fy), FW, FH, cMean, cP99,
+             cWorst);
+    std::snprintf(what, sizeof(what), "a clean ini: %d of 200 frames composed; the focus picture against the reference mean "
+                                      "%.3f, p99 %.1f, worst %d (session 1's bounds)",
+                  composed, cMean, cP99, cWorst);
+    std::printf("%s\n%s\n", what, line_of(log8, "health (session").c_str());
+    check(composed >= 195 && cMean <= 0.8 && cP99 <= 3 && cWorst <= 6, what);
+    check(has(log8, "W5 on (ac_w5 1, session ") && has(log8, "W4 chain (session ") &&
+              has(log8, "found by structure PROVEN by its replay check"),
+          "a clean ini: W4 and W5 on by default, the chain proven by its replay check");
+    {
+        size_t at = 0, checks = 0;
+        while ((at = log8.find("W4 replay check (frame ", at)) != std::string::npos) {
+            ++checks;
+            ++at;
+        }
+        std::snprintf(what, sizeof(what), "a clean ini: %zu replay checks (the proof only: one a view every 30 frames until "
+                                          "it comes back, none after)", checks);
+        check(checks >= 1 && checks <= 8, what);
+    }
+    check(!has(log8, "W3 compare (frame ") && !has(log8, "compare ac W") && !has(log8, "W2 compare queued") &&
+              !has(log8, "W4 split (") && !has(log8, "summary frame ") && !has(log8, "self-check (") &&
+              !has(log8, "self-check result") &&
+              !has(log8, "-> PASS (") && !has(log8, "-> CHECK ("),
+          "a clean ini: no self-check's compare, no summary, no verdict (ac_checks 0)");
+    check(has(log8, "ac mvr: health (session ") && has(log8, "QVFR on; widened yes") &&
+              has(log8, "[at the session's end]"),
+          "a clean ini: the health line (at the session's end; also every 600 frames and at scene frame 600)");
+    check(!has(log8, "an exception in") && !has(log8, "QVFR given up"), "a clean ini: no exception, nothing given up");
     DeleteFileW(ini.c_str());
     return test_result();
 }

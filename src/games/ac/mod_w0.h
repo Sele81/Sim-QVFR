@@ -87,6 +87,7 @@
 #include "mod_asked_copy.h"
 #include "mod_layout_probe.h"
 #include "mod_tracker.h"
+#include "mod_release_logic.h"
 #include "mod_w0_logic.h"
 #include "mod_w1_logic.h"
 #include "mod_w2_logic.h"
@@ -370,6 +371,10 @@ private:
     void clear_vs_cache();
     void clear_ps_cache();
     W0Tally tally() const;
+    // 0.9.0: the health line (a player's launch: ac_checks 0), and the session's give-up (mod_release_logic.h): checked
+    // at each scene frame's end; once given up, no second view and nothing composed until the session ends.
+    std::string health() const;
+    void give_up_check();
     // How the core's multi-view service saw the session's device (adopted, hooked at its creation, hooked late) and
     // what it saw made on it since (SQVFR_MVS_COUNT_SESSION_*).
     std::string device_note() const;
@@ -561,6 +566,8 @@ private:
     uint64_t sampledLast_ = UINT64_MAX;
     uint64_t shapeChangesSaid_ = 0;
     bool faultSaid_ = false;
+    std::atomic<bool> gaveUp_{false};  // 0.9.0: QVFR given up for this session (the render thread sets it)
+    std::string gaveUpWhy_;            // (the render thread's; read by health on the same thread)
     // W0's mid-scene check, tried again when its grid couldn't judge (a depth too uniform at that moment).
     uint64_t midRetryAt_ = 0;  // the process's scene frame to try again at (0: none)
     uint32_t midRetries_ = 0;
@@ -722,7 +729,8 @@ private:
         float pixel[16] = {};  // sqvfr::MultiViewPixelRemap
         uint32_t fit[4] = {};
         bool fitOk = false;
-        bool compare = false, save = false;  // the frame's self-check and ac_save
+        bool compare = false, save = false;  // the frame's self-check (ac_checks) and ac_save
+        bool proof = false;  // 0.9.0: W4's replay check alone (a chain found by structure waits for one to be shown)
         uint32_t fw = 0, fh = 0;             // the focus view's pixel size this frame (W3: live)
         float centre[2] = {};                // the box's centre (tangents) this frame
     };

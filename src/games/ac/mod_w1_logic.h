@@ -22,7 +22,8 @@ namespace acmod {
 struct W1Settings {
     bool on = false;            // ac_w1: the second view drawn into the room (default 0: W0 alone)
     bool instancing = false;    // ac_w1_instancing: instancing even where NVIDIA's multi-view rendering is there
-    bool ab = true;             // ac_w1_ab (ini only): every 20th frame without the second view, for the GPU A/B
+    bool ab = false;            // ac_w1_ab (ini only, with ac_checks; 0.9.0 default 0): every 20th frame without the
+                                // second view, for the GPU A/B
     bool viewsPerDraw = false;  // ac_w1_views_per_draw (ini only): NVIDIA's two views turned on and off around each
                                 // doubled draw (0: kept on across a run of doubled draws, off at the next other call)
     bool pixelTwins = true;     // ac_w1_pixel_twins (ini only, a check of the check): 0 draws the second view with the

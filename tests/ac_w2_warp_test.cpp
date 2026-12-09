@@ -284,6 +284,12 @@ int SIM_QVFR_TEST_MAIN() {
     const std::wstring ini = temp_path(L"simqvfr-ac-w2-warp-test.ini");
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w2", L"1", ini.c_str());
+    // 0.9.0: W2 alone (the shipped defaults add W3..W5), with its self-checks and its A/B as before.
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w2_ab", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"20", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_save", L"1", ini.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());

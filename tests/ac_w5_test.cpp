@@ -195,7 +195,8 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- W5 ----
     {
         const W5Settings d = w5_settings(-1);
-        check(!d.on && d.redraw && !d.abFrames && !d.refuseAfter, "W5 off by default, the redraw on with it, no A/B, no test");
+        check(d.on && d.redraw && !d.abFrames && !d.refuseAfter,
+              "W5 on by default (0.9.0: the instancing fallback ready), the redraw on with it, no A/B, no test");
         const W5Settings s = w5_settings(1, 0, 5, 3000);
         check(s.on && !s.redraw && s.abFrames == W5Settings::kMinAbFrames && s.refuseAfter == 3000,
               "the A/B's block at least 30 frames; the refusal test's frame");

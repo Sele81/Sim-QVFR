@@ -1,0 +1,104 @@
+// Assetto Corsa's mod 0.9.0, what a player's launch decides (src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini
+// values as CSP writes them ("1 ; Active ..."), the player's file over CSP's defaults, single-pass stereo only with the VR
+// tweaks on; the setups QVFR refuses before it starts (no multi-view service, no CSP in the game's process, CSP's
+// single-pass stereo) and the ones it doesn't (a test program, ac_without_csp); the session's give-up (the eye's targets
+// not widened, only one of them widened, eyes drawn but nothing composed in 600 scene frames) and when it doesn't; the
+// health line's parts.
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include "games/ac/mod_release_logic.h"
+#include "test_util.h"
+
+using namespace acmod;
+
+int SIM_QVFR_TEST_MAIN() {
+    // ---- vr_tweaks.ini values ----
+    check(csp_flag("1 ; Active (set to 0 to disable VR tweaks); 1 or 0") == 1 && csp_flag("0 ; Active; 1 or 0") == 0 &&
+              csp_flag("  1") == 1 && csp_flag("") == -1 && csp_flag("yes") == -1,
+          "a value's leading integer, comments after it ignored; unset or not a number: -1");
+    check(csp_effective(-1, -1, true) && !csp_effective(-1, -1, false) && !csp_effective(0, 1, true) &&
+              csp_effective(1, 0, false) && csp_effective(-1, 1, false),
+          "the player's file over CSP's defaults, else CSP's own default");
+    {
+        CspSetup c;
+        c.installed = true;
+        check(!csp_single_pass(c), "CSP installed, nothing set: single-pass stereo off (CSP's default)");
+        c.spsDefaults = 0;
+        c.spsUser = 1;
+        check(csp_single_pass(c), "the player's [SINGLE_PASS_STEREO] ENABLED=1 over CSP's 0: on");
+        c.basicUser = 0;  // this PC's file: [BASIC] ENABLED=0 (the VR tweaks off altogether)
+        check(!csp_single_pass(c), "with the VR tweaks off ([BASIC] ENABLED=0) single-pass stereo doesn't run");
+        c.installed = false;
+        c.basicUser = 1;
+        check(!csp_single_pass(c), "no CSP: no single-pass stereo");
+    }
+    // ---- Refused before QVFR starts ----
+    {
+        CspSetup none, ok, sps;
+        ok.installed = sps.installed = true;
+        sps.spsUser = 1;
+        check(ac_refusal(false, none, false, true).empty(), "a test program (not acs.exe): nothing read, QVFR starts");
+        check(ac_refusal(true, none, false, false).find("multi-view shader service") != std::string::npos &&
+                  ac_refusal(false, none, false, false).find("multi-view shader service") != std::string::npos,
+              "no multi-view service: refused anywhere");
+        check(ac_refusal(true, none, false, true).find("Custom Shaders Patch isn't installed") != std::string::npos,
+              "the game without CSP: refused (never measured)");
+        check(ac_refusal(true, none, true, true).empty(), "ac_without_csp=1: tried anyway");
+        check(ac_refusal(true, ok, false, true).empty(), "CSP, single-pass stereo off: QVFR starts");
+        const std::string r = ac_refusal(true, sps, false, true);
+        check(r.find("single-pass stereo is on") != std::string::npos && r.find("Content Manager") != std::string::npos,
+              ("CSP's single-pass stereo on: refused, the player told where to turn it off: " + r).c_str());
+    }
+    // ---- The session's give-up ----
+    {
+        check(ac_give_up(false, true, false, false, 9999, 0, "").empty(), "QVFR's focus view off (ac_w2 0): nothing to give up");
+        check(ac_give_up(true, false, false, false, 10, 0, "").empty(), "the eyes' scene not bound yet: wait");
+        check(ac_give_up(true, true, true, true, 599, 0, "").empty(), "widened, under 600 scene frames: wait");
+        check(ac_give_up(true, true, true, true, 5000, 4990, "").empty(), "widened and composing: nothing");
+        check(ac_give_up(true, true, false, false, 1, 0, "").find("weren't widened") != std::string::npos,
+              "the targets not widened: given up at once");
+        check(ac_give_up(true, true, true, false, 1, 0, "").find("only the eye's scene target was widened") !=
+                      std::string::npos &&
+                  ac_give_up(true, true, false, true, 1, 0, "").find("only the eye's depth was widened") != std::string::npos,
+              "one widened, the other not: given up, said (the game's own picture may be broken)");
+        const std::string g = ac_give_up(true, true, true, true, 600, 0, "no record this frame");
+        check(g.find("no frame composed in the session's first 600 scene frames (no record this frame)") != std::string::npos,
+              ("eyes drawn, nothing composed in 600 scene frames: given up with the first reason: " + g).c_str());
+    }
+    // ---- The health line ----
+    {
+        AcHealth h;
+        h.session = 2;
+        h.frame = 3000;
+        h.sceneFrames = 2999;
+        h.sceneWidened = h.depthWidened = true;
+        h.widenedMiB = 498;
+        h.backend = "NVIDIA's multi-view rendering";
+        h.sceneDraws = 1000;
+        h.doubled = 990;
+        h.redrawn = 10;
+        h.composed = 2998;
+        h.notComposed = 1;
+        h.focusW = 1298;
+        h.focusH = 1042;
+        h.roomW = 2984;
+        h.roomBound = "the VRAM cap";
+        h.views = 5996;
+        h.replayed = 5996;
+        h.boxAgeMs = 0.8;
+        const std::string s = ac_health_text(h);
+        std::printf("%s\n", s.c_str());
+        check(s.find("health (session 2, frame 3000, 2999 scene frames): QVFR on; widened yes (+498 MiB); multi-view "
+                     "NVIDIA's multi-view rendering; scene draws to the focus view 100.0% (doubled 99.0%, redrawn 1.0%") !=
+                      std::string::npos &&
+                  s.find("the focus picture by the game's post 5996 of 5996 (the colour transfer 0)") != std::string::npos,
+              "the health line: what QVFR does, how much reaches the focus view, how the focus picture is made");
+        h.gaveUp = "x";
+        h.depthWidened = false;
+        check(ac_health_text(h).find("QVFR GIVEN UP: x; widened PARTLY") != std::string::npos, "a give-up and a partial "
+                                                                                                "widening said first");
+    }
+    return test_result();
+}

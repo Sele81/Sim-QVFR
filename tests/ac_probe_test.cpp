@@ -330,7 +330,7 @@ void settings_and_kinds() {
           "format names");
     check(slot_list(0) == "none" && slot_list(0x2003) == "0 1 13", "slot lists");
     // ac_probe_at: the driving frames described.
-    check(s.at == std::vector<uint64_t>{600, 1500}, "ac_probe_at unset: scene frames 600 and 1500");
+    check(s.at.empty(), "ac_probe_at unset (0.9.0): no frame described (a developer's: ac_probe_at=600,1500)");
     check(probe_at("1500, 600,600,x,0,-3") == std::vector<uint64_t>{600, 1500} && probe_at("none").empty() &&
               probe_at("0").empty() && probe_at("-").empty() && probe_at("1,2,3,4,5,6,7,8,9,10").size() == ProbeSettings::kMaxAt,
           "ac_probe_at: a sorted distinct list, the rest skipped; none/0/- for none; at most 8");

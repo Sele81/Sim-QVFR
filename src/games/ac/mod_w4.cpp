@@ -298,7 +298,7 @@ void W0::w4_release() {
 void W0::w4_session_end() {
     if (!w4Settings_.on || !w2Settings_.on)
         return;
-    if (w4c_.views) {
+    if (w4c_.views && settings_.checks) {
         bool pass = false;
         log(w4_verdict(w4_tally(), pass) + " [at the session's end]");
     }
@@ -915,7 +915,7 @@ void W0::w4_after_tone(ID3D11DeviceContext* context, int e, const SqvfrDrawCall*
         in = &w4Img_[r];
     }
     // The check on W3's compare frames: the same chain over the focus rectangle of the eye's own scene, at its density.
-    bool check = ok && g.compare && g.fitOk;
+    bool check = ok && (g.compare || g.proof) && g.fitOk;
     if (check) {
         W4Geometry cg;
         cg.eyeUv[0] = static_cast<float>(g.fit[0]) / W;

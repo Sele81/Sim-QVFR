@@ -117,6 +117,6 @@ int SIM_QVFR_TEST_MAIN() {
     line = w4_verdict(v, pass);
     check(!pass && line.find("W3 focus compares failed: 1") != std::string::npos, "a failed judge: CHECK");
     W4Settings w = w4_settings(-1);
-    check(!w.on && w4_settings(1, "x").on && w4_settings(1, "x").shaders == "x", "ac_w4 off by default");
+    check(w.on && !w4_settings(0).on && w4_settings(1, "x").shaders == "x", "ac_w4 on by default (0.9.0), 0 turns it off");
     return test_result();
 }

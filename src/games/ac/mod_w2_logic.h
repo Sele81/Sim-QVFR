@@ -35,13 +35,14 @@ namespace acmod {
 // ---- Settings ----
 
 struct W2Settings {
-    bool on = false;               // ac_w2: the focus view drawn into the room and composed (default 0: W0/W1 as before)
+    bool on = true;                // ac_w2: the focus view drawn into the room and composed (0.9.0: on by default, the
+                                   // shipped behaviour; 0 (ini only, a developer's): W0/W1 alone, the eyes as stock)
     bool follow = false;           // ac_w2_follow: the focus box where the core puts it (qvfr_set_gaze: converged by the
                                    // scene depth, and on the gaze when eye tracking is on); 0: fixed, centred on each
                                    // eye's view axis (no convergence)
     uint32_t residualPercent = 100;  // ac_w2_residual: the low-frequency residual's strength (0: the curve alone)
-    bool ab = true;                // ac_w2_ab (ini only): a frame in 600 without the second view (the focus picture of
-                                   // the frame before reused), for the GPU A/B
+    bool ab = false;               // ac_w2_ab (ini only, with ac_checks; 0.9.0 default 0): a frame in 600 without the
+                                   // second view (the focus picture of the frame before reused), for the GPU A/B
     uint32_t compareEvery = 150;   // the session's scene frames between the self-checks (both eyes)
     static constexpr uint32_t kMaxResidualPercent = 200;
 };

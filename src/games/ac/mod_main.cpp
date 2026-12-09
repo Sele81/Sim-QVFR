@@ -35,6 +35,15 @@
 // the interior's signed offset beside it); the box's latency logged (ac_w3_box_at_eye, default 0: take the box again at
 // the first eye's scene start when a newer locate came).
 //
+// 0.9.0, release preparation: the shipped behaviour by default with a clean [mod_ac] (W2..W5 on: the focus view drawn
+// with the eye by multi-view, NVIDIA's or instancing, the box following, live sizes, the game's post replayed, the
+// instancing fallback ready; ac_w3_box_at_eye 1); every stage switch an ini-only developer override; the player's page
+// (settings.json) only "Focus box follows"; the self-checks, summaries, verdicts, A/B frames, GPU timings, the probe's
+// described frames and the saves off unless ac_checks=1 (or their own keys), a health line instead; the setups it can't
+// run on refused before QVFR starts (no CSP, CSP's single-pass stereo, no multi-view service) and a session given up when
+// its targets weren't widened or nothing composed (mod_release_logic.h), each with "Sim-QVFR is off" and one log line;
+// W3's judge in linear light, the look's offset and the seam beyond detail (mod_w3_logic.h).
+//
 // Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
@@ -43,21 +52,34 @@
 #include <cmath>
 #include <cstring>
 
+#include <windows.h>
 #include <d3d11.h>
+#include <shlobj.h>
 
 #include "mod.hpp"
 #include "mod_hooks.h"
 #include "mod_probe.h"
+#include "mod_release_logic.h"
 #include "mod_w0.h"
 
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.8.1";
+constexpr const char* kVersion = "0.9.0";
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
+// 0.9.0: the ini-only developer keys of [mod_ac] (settings.json shows only ac_w3_follow): named in the start line when
+// the ini sets them, so a support log says the launch wasn't the shipped one.
+constexpr const char* kDeveloperKeys[] = {
+    "ac_checks", "ac_widen", "ac_room_percent", "ac_widen_report_asked", "ac_unseen_copy", "ac_widen_any_bind",
+    "ac_copy_fix", "ac_depth_copy_fix", "ac_stretch_measure", "ac_sample_scale", "ac_sample_scale_fail",
+    "ac_dump_shaders", "ac_save", "ac_probe", "ac_probe_frames", "ac_probe_every", "ac_probe_at", "ac_w1",
+    "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
+    "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
+    "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
+    "ac_without_csp"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -69,6 +91,53 @@ template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) 
             host->log(SQVFR_LOG_INFO, line.c_str());
         }
     }
+}
+
+// ---- 0.9.0: the setup checks before QVFR starts (mod_release_logic.h) ----
+
+// The process is the game (acs.exe): the checks read the game's folder (a test program isn't the game).
+bool is_game_process(std::wstring* folder) {
+    wchar_t path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return false;
+    std::wstring p(path, n);
+    const size_t slash = p.find_last_of(L"\\/");
+    if (folder)
+        *folder = slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+    const std::wstring name = slash == std::wstring::npos ? p : p.substr(slash + 1);
+    return _wcsicmp(name.c_str(), L"acs.exe") == 0;
+}
+
+int ini_flag(const std::wstring& file, const wchar_t* section, const wchar_t* key) {
+    if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return -1;
+    wchar_t v[64] = {};
+    GetPrivateProfileStringW(section, key, L"", v, 64, file.c_str());
+    std::string s;
+    for (const wchar_t* c = v; *c; ++c)
+        s += *c < 0x80 ? static_cast<char>(*c) : '?';
+    return acmod::csp_flag(s);
+}
+
+// CSP in the game's folder (dwrite.dll and its extension folder) and its VR tweaks: its defaults
+// (<game>\extension\config\vr_tweaks.ini) and the player's (Documents\Assetto Corsa\cfg\extension\vr_tweaks.ini).
+acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) {
+    acmod::CspSetup c;
+    const DWORD dll = GetFileAttributesW((game + L"\\dwrite.dll").c_str());
+    const DWORD ext = GetFileAttributesW((game + L"\\extension").c_str());
+    c.installed = dll != INVALID_FILE_ATTRIBUTES && !(dll & FILE_ATTRIBUTE_DIRECTORY) && ext != INVALID_FILE_ATTRIBUTES &&
+                  (ext & FILE_ATTRIBUTE_DIRECTORY);
+    const std::wstring defaults = game + L"\\extension\\config\\vr_tweaks.ini";
+    PWSTR docs = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs)
+        userFile = std::wstring(docs) + L"\\Assetto Corsa\\cfg\\extension\\vr_tweaks.ini";
+    CoTaskMemFree(docs);
+    c.basicDefaults = ini_flag(defaults, L"BASIC", L"ENABLED");
+    c.spsDefaults = ini_flag(defaults, L"SINGLE_PASS_STEREO", L"ENABLED");
+    c.basicUser = ini_flag(userFile, L"BASIC", L"ENABLED");
+    c.spsUser = ini_flag(userFile, L"SINGLE_PASS_STEREO", L"ENABLED");
+    return c;
 }
 
 // The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
@@ -190,6 +259,27 @@ public:
                 sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
                 return;
             }
+            // 0.9.0: the setups this mod can't run on refuse QVFR here, before the layer offers a size: the game then
+            // renders as without Sim-QVFR (mod_release_logic.h).
+            std::wstring game, userFile;
+            const bool isGame = is_game_process(&game);
+            const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
+            const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
+            if (isGame)
+                log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
+                                         "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
+                                         "unset)",
+                                         csp.installed ? "installed" : "NOT installed",
+                                         acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
+                                         acmod::csp_single_pass(csp) ? "ON" : "off", csp.basicDefaults, csp.spsDefaults,
+                                         csp.basicUser, csp.spsUser));
+            const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
+            if (!refusal.empty()) {
+                ok = false;
+                log("ac: QVFR not started: " + refusal + "; the game renders as without Sim-QVFR");
+                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, ("ac: " + refusal).c_str());
+                return;
+            }
             acmod::LayoutScales l;
             if (start.layout) {
                 const SqvfrLayout lay = sqvfr::read_sized(start.layout);
@@ -198,6 +288,23 @@ public:
             }
             w0_.started(l);
             w0_.w2_start(start.focusFraction, start.focusFractionY);
+            // 0.9.0: what this launch runs, and any developer key the ini sets in [mod_ac] (a clean ini: none).
+            std::string overrides;
+            for (const char* key : kDeveloperKeys) {
+                std::string v;
+                if (sqvfr::setting(host_, key, v))
+                    overrides += (overrides.empty() ? "" : ", ") + std::string(key) + "=" + v;
+            }
+            log(acmod::printf_string(
+                "ac: QVFR started (mod %s): %s; self-checks and verdicts %s; developer keys set: %s", kVersion,
+                w0_.w2_settings().on
+                    ? "the focus view drawn with each eye by multi-view (NVIDIA's where the GPU has it, else instancing; "
+                      "[experiment] multi_view_software=1 asks for instancing), composed by Sim-QVFR, its look by the "
+                      "game's own post-processing replayed (the colour transfer where that chain isn't recognised), the "
+                      "box following the core's, the focus size live"
+                    : "the focus view OFF (ac_w2 0): the eyes as the game drew them",
+                w0_.settings().checks ? "ON (ac_checks 1: compares, GPU timings, summaries)" : "off (a health line instead)",
+                overrides.empty() ? "none" : overrides.c_str()));
             const acmod::W0Settings& s = w0_.settings();
             log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
                                      "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
@@ -321,7 +428,7 @@ private:
                                          toggle("ac_widen_any_bind"), toggle("ac_copy_fix"),
                                          toggle("ac_depth_copy_fix"), toggle("ac_stretch_measure"),
                                          toggle("ac_dump_shaders"), toggle("ac_sample_scale"),
-                                         toggle("ac_sample_scale_fail")));
+                                         toggle("ac_sample_scale_fail"), toggle("ac_checks")));
         w0_.save_at(p.at);
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
                                             sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));

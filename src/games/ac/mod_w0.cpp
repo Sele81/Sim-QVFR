@@ -263,6 +263,8 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     midRetryAt_ = 0;
     midRetries_ = 0;
     midEye_ = -1;
+    gaveUp_.store(false);
+    gaveUpWhy_.clear();
     w1_session_start();
     w2_session_start();
 }
@@ -293,7 +295,7 @@ void W0::detach() {
     if (!device_)
         return;
     if (counts_.sceneFrames)
-        summary();
+        settings_.checks ? summary() : log(health() + " [at the session's end]");
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
     release_caches();
@@ -467,7 +469,7 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     if (!measures_.empty())
         read_measures(context);
     if (frame && frame % kSummaryEvery == 0)
-        summary();
+        settings_.checks ? summary() : log(health());  // (0.9.0: the summaries only with ac_checks)
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
     const uint64_t psGen = count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION),
                    vsGen = count(host_, SQVFR_MVS_COUNT_SHADER_GENERATION);
@@ -514,9 +516,14 @@ void W0::finish_frame() {
     ++counts_.sceneFrames;
     ++sinceSummary_.sceneFrames;
     ++sceneFramesTotal_;
+    give_up_check();
     if (tracker_.shape_changes() != shapeChangesSaid_ && shapeChangesSaid_ < 8) {
         shapeChangesSaid_ = tracker_.shape_changes();
         log(printf_string("shape: %s (frame %llu)", tracker_.shape_text().c_str(), static_cast<unsigned long long>(current_)));
+    }
+    if (counts_.sceneFrames == kVerdictAt && !verdictSaid_ && !settings_.checks) {
+        verdictSaid_ = true;
+        log(health());  // (0.9.0: a player's launch: the health line, no verdicts)
     }
     if (counts_.sceneFrames == kVerdictAt && !verdictSaid_) {
         verdictSaid_ = true;
@@ -572,6 +579,78 @@ W0Tally W0::tally() const {
         }
     }
     return t;
+}
+
+// ---- 0.9.0: a player's launch (mod_release_logic.h) ----
+
+void W0::give_up_check() {
+    if (gaveUp_.load() || !w2Settings_.on)
+        return;
+    const std::string why = ac_give_up(true, sceneSaid_, sceneWide_.widened, depthWide_.widened, counts_.sceneFrames,
+                                       w2c_.composed, w2Refused_.empty() ? std::string() : w2Refused_.front());
+    if (why.empty())
+        return;
+    gaveUpWhy_ = why;
+    gaveUp_.store(true);
+    w1_views_off(context_);
+    log(printf_string("QVFR given up for session %u: %s; the game's eyes shown as it drew them (at the periphery's size) "
+                      "until the next race start",
+                      sessions_, why.c_str()));
+    sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, ("ac: " + why).c_str());
+}
+
+std::string W0::health() const {
+    AcHealth h;
+    h.session = sessions_;
+    h.frame = current_ == UINT64_MAX ? 0 : current_;
+    h.sceneFrames = counts_.sceneFrames;
+    h.sceneWidened = sceneWide_.widened;
+    h.depthWidened = depthWide_.widened;
+    h.widenedMiB = static_cast<double>(count(host_, SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES)) / 1048576.0;
+    if (w1Settings_.on) {
+        const W1Tally w1 = w1_tally();
+        h.backend = !w1Widened_ && !w1c_.sceneDraws ? "none yet" : w1Nvidia_ ? "NVIDIA's multi-view rendering" : "instancing";
+        h.backendWhy = w5Settings_.on ? w5Why_ : std::string();
+        h.fellBack = w1FellBack_;
+        h.sceneDraws = w1.sceneDraws;
+        h.doubled = w1.doubled;
+        if (w5Settings_.on) {
+            h.sceneDraws = h.doubled = 0;
+            for (const W5Backend& b : w5b_) {
+                h.sceneDraws += b.sceneDraws;
+                h.doubled += b.doubled;
+                h.redrawn += b.redrawn;
+                h.eyeAlone += b.eyeAlone;
+            }
+        } else {
+            h.eyeAlone = w1.sceneDraws - std::min(w1.sceneDraws, w1.doubled);
+        }
+    } else {
+        h.backend = "off (ac_w1 0)";
+    }
+    if (w2Settings_.on) {
+        const W2Tally w2 = w2_tally();
+        h.composed = w2.composed;
+        h.notComposed = w2.notComposed;
+        h.firstRefusal = w2Refused_.empty() ? std::string() : w2Refused_.front();
+        h.focusW = w2.focusW;
+        h.focusH = w2.focusH;
+        h.roomW = w3Settings_.on ? w3Room_.width : room_.width;
+        h.roomBound = w3Settings_.on ? w3Room_.bound : "the launch's focus view";
+        h.clamps = w3c_.clamps;
+        if (w4Settings_.on) {
+            const W4Tally w4 = w4_tally();
+            h.views = w4.views;
+            h.replayed = w4.replayed;
+            h.transfer = w4.fellBack;
+            h.transferWhy = w4.reasons.text();
+        }
+        h.boxAgeMs = w3Latency_.timed ? w3Latency_.boxAgeMs / static_cast<double>(w3Latency_.timed) : 0;
+    }
+    h.unhandled = counts_.unhandled;
+    h.copiesDropped = counts_.gameCopiesFailed;
+    h.gaveUp = gaveUpWhy_;
+    return ac_health_text(h);
 }
 
 std::string W0::device_note() const {
@@ -869,9 +948,11 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         for (uint64_t at : kSelfCheckAt)
             selfCheckPending_ = selfCheckPending_ || sceneFramesTotal_ + 1 == at;
         selfCheckPending_ = selfCheckPending_ || (midRetryAt_ && sceneFramesTotal_ + 1 == midRetryAt_);
+        selfCheckPending_ = selfCheckPending_ && settings_.checks;  // (0.9.0: only with ac_checks)
         dustPending_ = settings_.save && is_dust_frame(sceneFramesTotal_ + 1);
         midDone_ = postDone_ = false;
-        cameraWanted_ = cameraReads_.size() < 8 && (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
+        cameraWanted_ = settings_.checks && cameraReads_.size() < 8 &&
+                        (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
     }
 }
 
@@ -1294,7 +1375,8 @@ void W0::unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps) {
     context->PSGetShaderResources(0, kSlots, srvs);
     ID3D11ShaderResourceView* midDepth = nullptr;
     bool any = false;
-    const bool timed = counts_.sceneFrames < kSampledFrames || current_ % kSummaryEvery == kSummaryEvery - 2;
+    const bool timed =
+        settings_.checks && (counts_.sceneFrames < kSampledFrames || current_ % kSummaryEvery == kSummaryEvery - 2);
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
         ID3D11ShaderResourceView* srv = srvs[slot];
         if (!srv)

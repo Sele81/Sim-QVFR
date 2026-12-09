@@ -201,9 +201,17 @@ Texture2D<float4> A : register(t0);
 Texture2D<float4> B : register(t1);
 SamplerState lin : register(s0);
 RWTexture2D<float4> outGrid : register(u0);
+// Each tap in linear light (0.9.0): an 8-bit picture's stored values decoded (sRGB), the HDR scene colour as it is;
+// averaged; then encoded for the cell (the 8-bit pictures sRGB again; the HDR x / (1 + x), sRGB).
+float3 Dec(float3 c) {
+    if (amap.w != 0) return c;
+    c = saturate(c);
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
 float3 Enc(float3 c) {
-    if (amap.w == 0) return saturate(c);
-    c = max(c, 0); c = c / (1 + c);
+    c = max(c, 0);
+    if (amap.w != 0) c = c / (1 + c);
+    c = saturate(c);
     return saturate(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055);
 }
 [numthreads(8, 8, 1)]
@@ -216,7 +224,7 @@ void Measure(uint3 id : SV_DispatchThreadID) {
     if (av) {
         for (int y = 0; y < L; ++y)
             for (int x = 0; x < L; ++x)
-                a += A.Load(int3(p0 + int2(x, y) + amap.xy, 0)).rgb;
+                a += Dec(A.Load(int3(p0 + int2(x, y) + amap.xy, 0)).rgb);
         a = Enc(a / (L * L));
     }
     float2 e0 = p0, e1 = p0 + L;
@@ -227,7 +235,7 @@ void Measure(uint3 id : SV_DispatchThreadID) {
         for (int j = 0; j < n; ++j)
             for (int i = 0; i < n; ++i) {
                 float2 e = e0 + (float2(i, j) + 0.5) / n * L;
-                b += B.SampleLevel(lin, (e - f.xy) / f.zw, 0).rgb;
+                b += Dec(B.SampleLevel(lin, (e - f.xy) / f.zw, 0).rgb);
             }
         b = Enc(b / (n * n));
     }
@@ -544,9 +552,9 @@ void W0::w2_session_end() {
     if (!w2Settings_.on)
         return;
     w2_pass_done();
-    if (w2c_.frames)
+    if (w2c_.frames && settings_.checks)
         log(w2_census_text(w2Census_, w2c_.frames, "the session"));
-    if (w2c_.frames && (w2c_.composed || w2c_.notComposed)) {
+    if (settings_.checks && w2c_.frames && (w2c_.composed || w2c_.notComposed)) {
         bool pass = false;
         log((w3Settings_.on ? w3_verdict(w3_tally(), pass) : w2_verdict(w2_tally(), pass)) + " [at the session's end]");
     }
@@ -687,8 +695,10 @@ void W0::w2_take_box(bool again) {
         std::memcpy(g.pixel, &r, sizeof(r));
         g.fitOk = w2_fit_rect(g.f, W, H, g.fit);
         g.valid = true;
-        // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then)
-        g.compare = w1CompareFrame_ || w4_wants_check();
+        // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then;
+        // 0.9.0: that replay check alone, the self-checks' compares only with ac_checks)
+        g.compare = w1CompareFrame_;
+        g.proof = !g.compare && w4_wants_check();
         g.save = w1SaveFrame_;
     }
     if (again) {  // (the move measured from the frame before's box again, not from this frame's first take)
@@ -1182,7 +1192,7 @@ void W0::w2_refuse(const char* why) {
 }
 
 bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
-    if (!w2Settings_.on || !device_)
+    if (!w2Settings_.on || !device_ || gaveUp_.load())
         return false;
     if (!take) {
         if (!w2HaveRecord_)
@@ -1244,7 +1254,7 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
 }
 
 void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) {
-    if (!w2Settings_.on || !device_)
+    if (!w2Settings_.on || !device_ || gaveUp_.load())  // (0.9.0: given up: the eyes as drawn)
         return nullptr;
     const bool reuse = w2Reuse_;
     if (!w2Pending_ && !reuse) {
@@ -1449,9 +1459,11 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
                                            static_cast<int32_t>(std::ceil(g.f.h)) + 2 * kW3Margin + 1};
                 if (W3Read* r = w3_measure(d, true, v, w2AtlasPostSrv_, shift, bounds, w2FocusFinal_[v].srv, g, region))
                     r->eye = e;
-                // W4's replay check: the post replayed on the eye's own scene over the focus rectangle vs its final.
-                w4_check_measure(d, v, e, g, w2AtlasPostSrv_, v * layout.cw);
             }
+            // W4's replay check: the post replayed on the eye's own scene over the focus rectangle vs its final (with the
+            // self-checks, or alone to prove a chain found by structure).
+            if (w3Settings_.on && (g.compare || g.proof))
+                w4_check_measure(d, v, e, g, w2AtlasPostSrv_, v * layout.cw);
         }
     }
     ID3D11CommandList* list = nullptr;
@@ -1724,7 +1736,7 @@ void W0::w2_summary(uint64_t frames) {
 }
 
 void W0::w2_verdict_now() {
-    if (!w2Settings_.on || w2VerdictSaid_)
+    if (!w2Settings_.on || w2VerdictSaid_ || !settings_.checks)
         return;
     w2VerdictSaid_ = true;
     log(w2_census_text(w2Census_, w2c_.frames, "the session so far"));
@@ -1790,9 +1802,10 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
         drop(r.out);
         return nullptr;
     }
-    // B's taps a side: about one bilinear tap per two focus texels of the cell, 2 to 16.
+    // B's taps a side: one per focus texel of the cell (0.9.0: each tap decoded to linear light before the average, so a
+    // tap blending texels in stored values stays small), 2 to 16.
     const float sx = g.f.w > 0 ? static_cast<float>(g.fw) / g.f.w : 1.0f;
-    const int taps = std::clamp(static_cast<int>(std::ceil(kW3Cell * sx / 2.0f)), 2, 16);
+    const int taps = std::clamp(static_cast<int>(std::ceil(kW3Cell * sx)), 2, 16);
     W3K k = {};
     k.grid[0] = region[0];
     k.grid[1] = region[1];

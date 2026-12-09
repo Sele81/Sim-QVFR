@@ -330,10 +330,16 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_room_mb", L"64", ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_probe_at", L"none", ini.c_str());
+    // 0.9.0: W3 without W4/W5 (the shipped defaults add them), its self-checks on; the box's take said explicitly (the
+    // default is now 1).
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w4", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w5", L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
 #ifdef SQVFR_AC_W3_BOX_AT_EYE
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_box_at_eye", L"1", ini.c_str());
     const bool boxAtEye = true;
 #else
+    WritePrivateProfileStringW(L"mod_ac", L"ac_w3_box_at_eye", L"0", ini.c_str());
     const bool boxAtEye = false;
 #endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());

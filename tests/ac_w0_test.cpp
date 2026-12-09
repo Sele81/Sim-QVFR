@@ -28,6 +28,8 @@ int SIM_QVFR_TEST_MAIN() {
               "copied");
         check(!w0_settings(-1, -1, -1, -1, 0).unseenCopy && w0_settings(-1, -1, -1, -1, 1).unseenCopy,
               "ac_unseen_copy 0 / 1");
+        check(!d.checks && w0_settings(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1).checks,
+              "ac_checks (0.9.0): off by default (a player's launch: no self-checks), 1 turns them on");
         const W0Settings o = w0_settings(0, 5, 0, 1), big = w0_settings(1, 999, 1, 0);
         check(!o.widen && o.roomPercent == W0Settings::kMinRoomPercent && !o.reportAsked && o.save &&
                   big.roomPercent == W0Settings::kMaxRoomPercent,
@@ -436,9 +438,9 @@ int SIM_QVFR_TEST_MAIN() {
     // ---- W1 (0.4.0) ----
     {
         const W1Settings d = w1_settings(-1);
-        check(!d.on && !d.instancing && d.ab && !d.viewsPerDraw && d.pixelTwins && d.compareEvery == 150,
-              "W1 unset: off (W0 alone), the service's backend, A/B frames, NVIDIA's two views kept on across a run, pixel "
-              "twins, compares every 150 scene frames");
+        check(!d.on && !d.instancing && !d.ab && !d.viewsPerDraw && d.pixelTwins && d.compareEvery == 150,
+              "W1 unset: off by itself (W2, on by default, turns it on), the service's backend, no A/B frames (0.9.0), "
+              "NVIDIA's two views kept on across a run, pixel twins, compares every 150 scene frames (with ac_checks)");
         const W1Settings o = w1_settings(1, 1, 0, 1, 0);
         check(o.on && o.instancing && !o.ab && o.viewsPerDraw && !o.pixelTwins, "W1 set: as given");
         check(w1_instancing_doubles(2) && w1_instancing_doubles(3) && w1_instancing_doubles(4) &&
