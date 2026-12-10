@@ -11,7 +11,7 @@
 
 namespace simqvfr::mvs {
 
-// How the eye passes draw their focus views: none (four passes), NVIDIA's single-pass stereo, or instancing.
+// How the eye passes draw their focus views: none (four passes), NVIDIA's multi-view rendering, or instancing.
 enum class MvrBackend { none, nvapi, instanced };
 
 struct MvrBackendFacts {
