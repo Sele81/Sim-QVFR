@@ -1319,6 +1319,7 @@ target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
 # Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
 # as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
 # the session's give-up (targets not widened, partly widened, nothing composed), the health line.
+# 2.0.3: the focus layer off for Assetto Corsa from a clean ini (quad/focus_layer_pick.h), the composed path.
 sim_qvfr_test(ac_release_test tests/ac_release_test.cpp)
 # Mod 0.9.2, the FOV crop (tests/ac_crop_test.cpp): the cropped eye at several crops and headset shapes, the offered size
 # and the mod's sizes from it, the box's angular size and its keeping inside the cropped view (the convergence kept), the

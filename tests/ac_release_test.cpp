@@ -10,10 +10,18 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <cwchar>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include "games/ac/mod_release_logic.h"
 #include "games/ac/mod_w0_logic.h"
 #include "games/ac/mod_w2_logic.h"
+#include "quad/focus_layer_pick.h"
+#include "quad/qvfr_settings.h"
 #include "test_util.h"
 
 using namespace acmod;
@@ -171,6 +179,56 @@ int SIM_QVFR_TEST_MAIN() {
         float centre[2][2] = {{0.0003f, 0}, {-0.0003f, 0}};
         const W2BoxKeep k = w2_keep_boxes_inside(eye, 0.25, 0.25, centre);
         check(!k.moved && centre[0][0] == 0.0003f && centre[1][0] == -0.0003f, "a box inside: nothing moves");
+    }
+    // ---- 2.0.3, the focus layer: Assetto Corsa stays on the composed path ----
+    {
+        // A clean ini (nothing of the focus layer's in it) read as layer/config.cpp reads it: [quad] focus_layer_on 0,
+        // [experiment] focus_layer unset (99), 2.0.2's [quad] focus_layer 0 -> mode 0 for Assetto Corsa, whose picture the
+        // layer composes (separate views): the composed path, no focus layer.
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path ini = fs::temp_directory_path() / L"simqvfr-ac-focus-layer-test.ini";
+        fs::remove(ini, ec);
+        std::ofstream(ini) << "[quad]" << '\n' << "feather_percent=20" << '\n' << "[mod_ac]" << '\n' << "ac_checks=1" << '\n';
+        const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer_on", 0, ini.c_str());
+        const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
+        const UINT oldKey = GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini.c_str());
+        check(simqvfr::kFocusLayer.def == 0 && std::wcscmp(simqvfr::kFocusLayer.key, L"focus_layer_on") == 0,
+              "the core's key is [quad] focus_layer_on, 0 by default");
+        const simqvfr::FocusLayerPick clean = simqvfr::focus_layer_pick(quadKey, testKey, oldKey, "ac", true);
+        check(clean.mode == 0 && clean.why == simqvfr::FocusLayerPick::Why::Off && !clean.oldKeyIgnored,
+              "Assetto Corsa, a clean ini: the composed path, no focus layer");
+        // 2.0.2's focus_layer=1 left in the ini: still off (no longer read), said once.
+        // (another file: Windows keeps the profile file it read last cached)
+        const fs::path ini202 = fs::temp_directory_path() / L"simqvfr-ac-focus-layer-202-test.ini";
+        std::ofstream(ini202) << "[quad]" << '\n' << "feather_percent=20" << '\n' << "focus_layer=1" << '\n';
+        const simqvfr::FocusLayerPick old = simqvfr::focus_layer_pick(
+            GetPrivateProfileIntW(L"quad", L"focus_layer_on", 0, ini202.c_str()), testKey,
+            GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini202.c_str()), "ac", true);
+        fs::remove(ini202, ec);
+        check(old.mode == 0 && old.oldKeyIgnored, "2.0.2's [quad] focus_layer=1: off, the old key named in the log");
+        fs::remove(ini, ec);
+        // The Settings toggle on (focus_layer_on=1): not Assetto Corsa's in this release (ACE and ACC only).
+        const simqvfr::FocusLayerPick on = simqvfr::focus_layer_pick(1, 99, 0, "ac", true);
+        check(on.mode == 0 && on.why == simqvfr::FocusLayerPick::Why::NotThisRelease,
+              "focus_layer_on=1: off for Assetto Corsa in this release, said in the log");
+        // The other games as the hotfix decides them (unchanged by moving the rule into focus_layer_pick).
+        check(simqvfr::focus_layer_pick(0, 99, 0, "ace", true).mode == 0 &&
+                  simqvfr::focus_layer_pick(0, 99, 0, "acc", true).mode == 0 &&
+                  simqvfr::focus_layer_pick(0, 99, 0, "lmu", true).mode == 0,
+              "every game off by default");
+        check(simqvfr::focus_layer_pick(1, 99, 0, "ace", true).mode == 1 &&
+                  simqvfr::focus_layer_pick(1, 99, 0, "acc", true).mode == 1 &&
+                  simqvfr::focus_layer_pick(1, 99, 0, "lmu", true).mode == 0 &&
+                  simqvfr::focus_layer_pick(1, 99, 0, "xplane", true).mode == 0,
+              "focus_layer_on=1: ACE and ACC on; LMU and X-Plane not in this release");
+        check(simqvfr::focus_layer_pick(0, 1, 0, "lmu", true).mode == 0 &&
+                  simqvfr::focus_layer_pick(1, 1, 0, "ac", true).mode == 1 &&
+                  simqvfr::focus_layer_pick(0, 2, 0, "ac", true).mode == 2,
+              "the test key: focus_layer=1 with the toggle on any composed game, focus_layer=2 the quads");
+        const simqvfr::FocusLayerPick na = simqvfr::focus_layer_pick(1, 99, 0, "ats", false);
+        check(na.mode == 0 && na.why == simqvfr::FocusLayerPick::Why::NotApplicable,
+              "a game the layer doesn't compose: not applicable");
     }
     return test_result();
 }
