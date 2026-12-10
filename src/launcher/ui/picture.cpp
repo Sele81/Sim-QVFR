@@ -3,6 +3,7 @@
 // on is off or doesn't apply (§3), and each card's ⋯ menu resets it.
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -495,6 +496,22 @@ Card view_card() {
                 r.sliders({kCropOuter, tr(L"Outer side (temple)"), cs.cropOuter},
                           {kCropInner, tr(L"Inner side (nose)"), cs.cropInner});
             });
+            // A game that renders the crop it started with until its next start (Assetto Corsa), running with another
+            // crop asked: what shows now and what waits (the headset menu's View page says the same).
+            LaunchSizes launch;
+            if (game_has(&games::GameFeatures::peripheryNextStart) && running_launch(launch) && crop_key(s) != launch.crop) {
+                int top = 0, bottom = 0, outer = 0, inner = 0;
+                swscanf_s(launch.crop.c_str(), L"%d,%d,%d,%d", &top, &bottom, &outer, &inner);
+                const int at = s.crop ? s.cropTop : 0, ab = s.crop ? s.cropBottom : 0, ao = s.crop ? s.cropOuter : 0,
+                          ai = s.crop ? s.cropInner : 0;
+                if (s.helmet.on) {
+                    b.note(tr(L"The crop applies at the next launch in this game"));
+                } else {
+                    b.note(tr(L"Shown now; the game renders the smaller view from the next race"));
+                    if (at < top || ab < bottom || ao < outer || ai < inner)
+                        b.note(tr(L"Less crop than at this race's start applies at the next race"));
+                }
+            }
         }
         if (crop && helmet)
             b.divider();

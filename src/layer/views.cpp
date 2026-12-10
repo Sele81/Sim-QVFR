@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "dev_build.h"
+#include "games/ac/crop_live.h"
 #include "log.h"
 #include "quad/focus_converge.h"
 #include "quad/focus_offset.h"
@@ -392,6 +393,21 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                         offset_tan(tan[e], offsetX, offset);
                 if (tracing)
                     trace_end(trace, tan, valid, distance, fromGame);
+                // A crop asked tighter than the one the game renders with (live_ini.cpp crop_shown_apply: Assetto
+                // Corsa): the boxes kept inside the crop shown now, the convergence kept (games/ac/crop_live.h). An
+                // untracked eye's box (straight ahead) is placed too, so it is kept as well. Never for another game.
+                if (experiment.cropMasked && stereo) {
+                    float located[2][4];
+                    for (int e = 0; e < 2; ++e) {
+                        fov_tangents(views[e].fov, located[e]);
+                        if (!valid[e]) {
+                            tan[e][0] = tan[e][1] = 0;
+                            valid[e] = true;
+                        }
+                    }
+                    ac::keep_boxes_in_shown(located, crop, experiment.crop_shown(), experiment.box_x(), experiment.box_y(),
+                                            tan);
+                }
                 game->qvfr_set_gaze(tan, valid, gazing);
             }
         }

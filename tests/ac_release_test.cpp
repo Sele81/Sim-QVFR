@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 
+#include "games/ac/crop_live.h"
 #include "games/ac/mod_release_logic.h"
 #include "games/ac/mod_w0_logic.h"
 #include "games/ac/mod_w2_logic.h"
@@ -179,6 +180,17 @@ int SIM_QVFR_TEST_MAIN() {
         float centre[2][2] = {{0.0003f, 0}, {-0.0003f, 0}};
         const W2BoxKeep k = w2_keep_boxes_inside(eye, 0.25, 0.25, centre);
         check(!k.moved && centre[0][0] == 0.0003f && centre[1][0] == -0.0003f, "a box inside: nothing moves");
+        // 0.9.3, the live crop's mask: no crop asked and none at launch: nothing shown beyond it, nothing waits, the boxes
+        // and the composed eyes' rects as before.
+        const simqvfr::FovCrop none{};
+        check(!simqvfr::crop_masks(simqvfr::shown_crop(none, none), none) && !simqvfr::crop_waits(none, none),
+              "no crop: no mask, nothing waits (0.9.2's composition)");
+        float outside[2][2] = {{0.9f, 0.9f}, {0.9f, 0.9f}};  // even a box the mask would move
+        check(!ac::keep_boxes_in_shown(eye, none, none, 0.25, 0.25, outside).moved && outside[0][0] == 0.9f,
+              "no crop: the core's box keep does nothing");
+        const float image[4] = {-1.4322f, 1.0190f, 0.9843f, -0.9843f};
+        const simqvfr::ShownRect whole = simqvfr::shown_rect(image, 2595, 2084, image);
+        check(whole.x == 0 && whole.y == 0 && whole.w == 2595 && whole.h == 2084, "no crop: the whole composed eye submitted");
     }
     // ---- 2.0.3, the focus layer: Assetto Corsa stays on the composed path ----
     {

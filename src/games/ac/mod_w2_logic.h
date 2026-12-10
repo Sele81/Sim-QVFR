@@ -28,6 +28,7 @@
 #include <cstring>
 #include <string>
 
+#include "mod_box_keep.h"
 #include "mod_probe_logic.h"
 
 namespace acmod {
@@ -422,47 +423,7 @@ inline std::string w2_verdict(const W2Tally& t, bool& pass) {
 // cropped view: fov_crop.h cropped_share) and, with the crop on, stays inside the cropped view: a box past an edge would
 // draw focus pixels where the headset shows black.
 
-// Moves the two eyes' box centres (tangents x right, y up; `centre[v]` for view v over `eye[v]`: left, right, up, down)
-// so that each box (`fx` x `fy` of its eye's tangent width and height, as w2_focus_tan draws it) lies inside its eye's
-// view: one shift per axis for both eyes, as small as can be (their disparity, the depth convergence, kept), or where no
-// one shift fits both, each eye on its own (centred on an axis where the box is larger than its view). Nothing moves
-// for a box already inside. Returns whether anything moved; `together` false when the eyes were moved apart.
-struct W2BoxKeep {
-    bool moved = false, together = true;
-    float dx[2] = {0, 0}, dy[2] = {0, 0};  // each view's shift (tangents)
-};
-
-inline W2BoxKeep w2_keep_boxes_inside(const float (&eye)[2][4], double fx, double fy, float (&centre)[2][2]) {
-    W2BoxKeep k;
-    for (int axis = 0; axis < 2; ++axis) {
-        double lo[2], hi[2];
-        for (int v = 0; v < 2; ++v) {
-            const double low = axis == 0 ? eye[v][0] : eye[v][3], high = axis == 0 ? eye[v][1] : eye[v][2];
-            const double half = (high - low) * (axis == 0 ? fx : fy) / 2;
-            lo[v] = low + half - centre[v][axis];
-            hi[v] = high - half - centre[v][axis];
-        }
-        const double l = std::max(lo[0], lo[1]), h = std::min(hi[0], hi[1]);
-        double s[2];
-        if (l <= h + 1e-9) {
-            s[0] = s[1] = std::clamp(0.0, l, std::max(l, h));
-        } else {
-            k.together = false;
-            for (int v = 0; v < 2; ++v)
-                s[v] = lo[v] <= hi[v] ? std::clamp(0.0, lo[v], hi[v]) : (lo[v] + hi[v]) / 2;
-        }
-        for (int v = 0; v < 2; ++v) {
-            if (std::fabs(s[v]) < 1e-6)  // (inside within rounding: a box as wide as its view)
-                continue;
-            k.moved = true;
-            centre[v][axis] = static_cast<float>(centre[v][axis] + s[v]);
-            (axis == 0 ? k.dx : k.dy)[v] = static_cast<float>(s[v]);
-        }
-    }
-    if (!k.moved)
-        k.together = true;
-    return k;
-}
+// w2_keep_boxes_inside (W2BoxKeep): mod_box_keep.h (std only, so the core's side of the live crop uses it too).
 
 // The self-check's crop line (ac_checks): the frustum the game drew with (its cbCamera projection's first row and column:
 // P00 = 2 / (R - L), P02 = (R + L) / (R - L), P11 = 2 / (U - D), P12 = (U + D) / (U - D), sizes and signs aside as

@@ -842,7 +842,7 @@ private:
     uint64_t w2CropKept_ = 0, w2CropApart_ = 0;
     bool w2CropKeepSaid_ = false;
     int w2CropCheck_ = 0;
-    double w2CropCheckW_ = 0, w2CropCheckH_ = 0;
+    double w2CropCheckW_ = 0, w2CropCheckH_ = 0, w2CropCheckOx_ = 0, w2CropCheckOy_ = 0;
     void w2_crop_check();
     bool w2_crop_on() const;
     W2Counts w2c_, w2Since_;

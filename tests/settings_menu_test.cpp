@@ -697,18 +697,39 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             SettingsMenu v = g;
             check(go(v, MenuPage::View) && has(v, MenuItem::Helmet) && has(v, MenuItem::Crop) && !has(g, MenuItem::EyeOff),
                   "Assetto Corsa: the View page holds the helmet and the crop; no eye off");
-            {  // the crop at the next start: its note on the View page, in place of the live crop's
-                bool next = false, live = false;
-                for (const std::wstring& n : menu_notes(v)) {
-                    next |= n.find(L"The crop applies at the next launch in this game") != std::wstring::npos;
-                    live |= n.find(L"Less crop than at launch") != std::wstring::npos;
-                }
-                SettingsMenu w = v;
-                w.launch.cropWidth = 50;  // a launch with more crop than now: the live crop's note, not here
-                for (const std::wstring& n : menu_notes(w))
-                    live |= n.find(L"Less crop than at launch") != std::wstring::npos;
-                check(g.launch.cropNextStart && next && !live,
-                      "Assetto Corsa: the View page says the crop applies at the next launch (no live crop note)");
+            {  // (mod 0.9.3) the crop shown now as a mask, rendered at the next race: the View page says so, in place of
+               // the live crop's notes
+                const auto notes_of = [](const SettingsMenu& m, bool& shown, bool& looser, bool& next, bool& live) {
+                    shown = looser = next = live = false;
+                    for (const std::wstring& n : menu_notes(m)) {
+                        shown |= n == L"Shown now; the game renders the smaller view from the next race";
+                        looser |= n == L"Less crop than at this race's start applies at the next race";
+                        next |= n.find(L"The crop applies at the next launch in this game") != std::wstring::npos;
+                        live |= n.find(L"Less crop than at launch") != std::wstring::npos;
+                    }
+                };
+                bool shown, looser, next, live;
+                notes_of(v, shown, looser, next, live);
+                check(g.launch.cropNextStart && shown && !looser && !next && !live,
+                      "Assetto Corsa: the View page says the crop shows now and renders at the next race");
+                SettingsMenu w = v;  // a race started with 10% top and outer; asked: 20% top, 5% outer
+                w.launch.cropWidth = 50;  // (the live crop's kept-share note never shows here)
+                w.launch.cropLaunchTop = 10;
+                w.launch.cropLaunchOuter = 10;
+                w.values.crop = true;
+                w.values.cropTop = 20;
+                w.values.cropOuter = 5;
+                notes_of(w, shown, looser, next, live);
+                check(shown && looser && !next && !live, "a side looser than the race's start: it waits, said");
+                w.values.cropOuter = 10;
+                notes_of(w, shown, looser, next, live);
+                check(shown && !looser, "every side as tight or tighter: shown now, nothing waits");
+                w.values.crop = false;  // the crop off: every launch side is looser
+                notes_of(w, shown, looser, next, live);
+                check(shown && looser, "the crop turned off mid-race: it waits for the next race");
+                w.values.helmet.on = true;  // nothing masked live with the helmet on: the whole crop at the next race
+                notes_of(w, shown, looser, next, live);
+                check(!shown && !looser && next, "the helmet on: the crop applies at the next launch");
                 SettingsMenu other = c;  // every other game: no such flag, no such note
                 layer::menu_game_features(other.launch, lmu::kGame.features, false);
                 check(!other.launch.cropNextStart, "another game with the crop (LMU): the crop live, as before");

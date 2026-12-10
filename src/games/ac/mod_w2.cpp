@@ -408,7 +408,7 @@ void W0::w2_session_start() {
     w2CropKept_ = w2CropApart_ = 0;
     w2CropKeepSaid_ = false;
     w2CropCheck_ = 0;
-    w2CropCheckW_ = w2CropCheckH_ = 0;
+    w2CropCheckW_ = w2CropCheckH_ = w2CropCheckOx_ = w2CropCheckOy_ = 0;
     w2ViewOfEye_[0] = 0;
     w2ViewOfEye_[1] = 1;
     w2OrderSeen_ = false;
@@ -818,12 +818,17 @@ void W0::w2_crop_check() {
     const double kw = layoutKnown_ ? layout_.cropWidth : 1.0, kh = layoutKnown_ ? layout_.cropHeight : 1.0;
     const W2CropCheck c = acmod::w2_crop_check(cameraProj_, w2Frame_[0].eyeTan, kw, kh);
     const int verdict = c.pass ? 1 : 2;
-    const bool changed = std::fabs(c.eyeW - w2CropCheckW_) > 1e-4 || std::fabs(c.eyeH - w2CropCheckH_) > 1e-4;
+    // (0.9.3: its centre too, so a crop moved from one side to the other, its size kept, is checked again: with the
+    // core's development-only ac_crop_live_probe the crop is live, and this line says whether the game follows it.)
+    const bool changed = std::fabs(c.eyeW - w2CropCheckW_) > 1e-4 || std::fabs(c.eyeH - w2CropCheckH_) > 1e-4 ||
+                         std::fabs(c.eyeOx - w2CropCheckOx_) > 1e-4 || std::fabs(c.eyeOy - w2CropCheckOy_) > 1e-4;
     if (verdict == w2CropCheck_ && !changed)
         return;
     w2CropCheck_ = verdict;
     w2CropCheckW_ = c.eyeW;
     w2CropCheckH_ = c.eyeH;
+    w2CropCheckOx_ = c.eyeOx;
+    w2CropCheckOy_ = c.eyeOy;
     log(printf_string("crop check (session %u, frame %llu, eye 0 = view %d, crop %s): ", sessions_,
                       static_cast<unsigned long long>(current_), w2Frame_[0].view, w2_crop_on() ? "on" : "off") +
         w2_crop_check_text(c, kw, kh));

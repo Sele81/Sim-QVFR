@@ -1327,7 +1327,7 @@ sim_qvfr_test(ac_release_test tests/ac_release_test.cpp)
 sim_qvfr_test(ac_crop_test tests/ac_crop_test.cpp)
 target_include_directories(ac_crop_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_crop_test PRIVATE /W4 /permissive- /utf-8)
-target_include_directories(ac_release_test PRIVATE src src/mod_api)
+target_include_directories(ac_release_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_release_test PRIVATE /W4 /permissive- /utf-8)
 # Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a
 # brightness pass, YEBIS's input, a half-size glare, the tone pass from a vertex buffer, the final's fade) with the HUD

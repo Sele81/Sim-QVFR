@@ -74,6 +74,13 @@ MenuLaunch menu_launch_sizes() {
     }
     m.cropWidth = l.cropWidth * 100;  // the launch crop
     m.cropHeight = l.cropHeight * 100;
+    {  // ... side by side (the View page's note for a game whose crop waits for its next start)
+        const FovCrop c = experiment.crop();
+        m.cropLaunchTop = static_cast<int>(std::lround(c.top * 100));
+        m.cropLaunchBottom = static_cast<int>(std::lround(c.bottom * 100));
+        m.cropLaunchOuter = static_cast<int>(std::lround(c.outer * 100));
+        m.cropLaunchInner = static_cast<int>(std::lround(c.inner * 100));
+    }
     const games::GameFeatures features = game_features();  // what the game has: the rest is left out
     // The pages and rows its features give (menu_features.h), then this run's own below.
     menu_game_features(m, features, game && game->qvfr_periphery_next_start());

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <string>
 
+#include "games/ac/crop_live.h"
 #include "games/ac/mod_w2_logic.h"
 #include "games/ac/mod_w3_logic.h"
 #include "quad/fov_crop.h"
@@ -237,6 +238,72 @@ int SIM_QVFR_TEST_MAIN() {
         check(held.top == launch.top && held.bottom == launch.bottom && held.outer == launch.outer &&
                   held.inner == launch.inner && live.top == asked.top && live.outer == asked.outer,
               "held: the launch's crop until the next start; otherwise the asked one at once (every other game)");
+    }
+    // ---- 0.9.3: the asked crop shown live as a mask (quad/fov_crop.h, games/ac/crop_live.h) ----
+    {
+        using simqvfr::FovCrop;
+        const FovCrop launch = simqvfr::fov_crop(10, 10, 0, 0), asked = simqvfr::fov_crop(20, 0, 5, 5);
+        const FovCrop shown = simqvfr::shown_crop(asked, launch);
+        check(std::fabs(shown.top - 0.20) < 1e-12 && std::fabs(shown.bottom - 0.10) < 1e-12 &&
+                  std::fabs(shown.outer - 0.05) < 1e-12 && std::fabs(shown.inner - 0.05) < 1e-12,
+              "shown per side: the larger of the asked and the launch's (top 20, bottom 10, outer 5, inner 5)");
+        check(simqvfr::crop_waits(asked, launch) && simqvfr::crop_masks(shown, launch),
+              "bottom asked looser: it waits; top, outer, inner tighter: masked");
+        check(!simqvfr::crop_waits(launch, launch) && !simqvfr::crop_masks(simqvfr::shown_crop(launch, launch), launch) &&
+                  !simqvfr::crop_masks(simqvfr::shown_crop(FovCrop{}, FovCrop{}), FovCrop{}),
+              "asked = the launch's (and no crop at all): nothing masked, nothing waits");
+        check(simqvfr::crop_waits(FovCrop{}, launch) && !simqvfr::crop_masks(simqvfr::shown_crop(FovCrop{}, launch), launch),
+              "the crop turned off mid-race: everything waits, nothing masked (the launch's shown)");
+        // An asymmetric eye pair (left eye: outer on the left), the launch's crop located, the shown tangents and rect.
+        const float full[2][4] = {{-1.4f, 1.0f, 1.0f, -1.2f}, {-1.0f, 1.4f, 1.0f, -1.2f}};
+        float located[2][4];
+        for (int e = 0; e < 2; ++e) {
+            const XrFovf f = simqvfr::crop_fov({std::atan(full[e][0]), std::atan(full[e][1]), std::atan(full[e][2]),
+                                                std::atan(full[e][3])},
+                                               launch, e);
+            located[e][0] = std::tan(f.angleLeft);
+            located[e][1] = std::tan(f.angleRight);
+            located[e][2] = std::tan(f.angleUp);
+            located[e][3] = std::tan(f.angleDown);
+            float view[4];
+            simqvfr::shown_tangents(located[e], launch, shown, e, view);
+            const double w = full[e][1] - full[e][0], h = full[e][2] - full[e][3];
+            check(std::fabs(view[0] - (full[e][0] + 0.05 * w)) < 1e-4 && std::fabs(view[1] - (full[e][1] - 0.05 * w)) < 1e-4 &&
+                      std::fabs(view[2] - (full[e][2] - 0.20 * h)) < 1e-4 &&
+                      std::fabs(view[3] - (full[e][3] + 0.10 * h)) < 1e-4,
+                  e == 0 ? "shown tangents, left eye: the uncropped eye cut by the shown crop"
+                         : "shown tangents, right eye (outer on the right)");
+            const simqvfr::ShownRect r = simqvfr::shown_rect(located[e], 2000, 1600, view);
+            const double lw = located[e][1] - located[e][0], lh = located[e][2] - located[e][3];
+            check(r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && r.x + r.w <= 2000 && r.y + r.h <= 1600 &&
+                      r.tan[0] >= view[0] - 1e-6 && r.tan[1] <= view[1] + 1e-6 && r.tan[2] <= view[2] + 1e-6 &&
+                      r.tan[3] >= view[3] - 1e-6 && (r.tan[0] - view[0]) * 2000 / lw < 1.001 &&
+                      (view[2] - r.tan[2]) * 1600 / lh < 1.001,
+                  "the shown rect: inside the image and the shown view, within a pixel of it");
+            check(std::fabs(r.tan[0] - (located[e][0] + lw * r.x / 2000)) < 1e-5 &&
+                      std::fabs(r.tan[3] - (located[e][2] - lh * (r.y + r.h) / 1600)) < 1e-5,
+                  "the shown rect's FOV is the one its pixels cover (nothing stretched)");
+            const simqvfr::ShownRect same = simqvfr::shown_rect(located[e], 2000, 1600, located[e]);
+            check(same.x == 0 && same.y == 0 && same.w == 2000 && same.h == 1600,
+                  "the launch's own view: the whole image (no mask)");
+        }
+        // The focus boxes kept inside the shown crop, the convergence kept; nothing moves without a mask.
+        const double fx = 0.3, fy = 0.3;
+        float centre[2][2] = {{-0.10f, 0.45f}, {-0.14f, 0.45f}};  // looking up, the boxes converged (0.04 apart)
+        const acmod::W2BoxKeep k = ac::keep_boxes_in_shown(located, launch, shown, fx, fy, centre);
+        float view0[4], view1[4];
+        simqvfr::shown_tangents(located[0], launch, shown, 0, view0);
+        simqvfr::shown_tangents(located[1], launch, shown, 1, view1);
+        const double halfH = (located[0][2] - located[0][3]) * fy / 2;
+        check(k.moved && k.together && centre[0][1] + halfH <= view0[2] + 1e-5 && centre[1][1] + halfH <= view1[2] + 1e-5 &&
+                  centre[0][1] + halfH > view0[2] - 1e-4,
+              "the boxes moved down to the shown top (their size kept), by one shift (the convergence kept)");
+        check(std::fabs((centre[0][0] - centre[1][0]) - 0.04f) < 1e-6, "their disparity as it was");
+        float still[2][2] = {{-0.10f, 0.45f}, {-0.14f, 0.45f}};
+        const acmod::W2BoxKeep none = ac::keep_boxes_in_shown(located, launch, launch, fx, fy, still);
+        check(!none.moved && still[0][1] == 0.45f, "no mask (shown = the launch's): nothing moves, as before");
+        float inside[2][2] = {{0, 0}, {0, 0}};
+        check(!ac::keep_boxes_in_shown(located, launch, shown, fx, fy, inside).moved, "a box inside: nothing moves");
     }
     return test_result();
 }
