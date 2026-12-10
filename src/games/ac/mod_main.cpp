@@ -140,8 +140,9 @@ public:
         return atlas;
     }
     // The atlas's cell (0.9.1): W2's atlas is two cells wide and high, each view's region inside one, held at the
-    // largest focus view the room takes. The core's [experiment] focus_layer reads it to know a scene atlas and to size
-    // the focus views' own swapchain once; nothing else in the core reads it for this game (output 0: no VRAM census).
+    // largest focus view the room takes. The core's focus layer (a test's [experiment] focus_layer=1 only for this game
+    // in 2.0.3) reads it to know a scene atlas and to size the focus views' own swapchain once; the run report names it
+    // (output 0: no VRAM census).
     void qvfr_target_sizes(int32_t (&render)[2], int32_t (&output)[2]) override {
         render[0] = render[1] = output[0] = output[1] = 0;
         safely(host_, "qvfr_target_sizes", [&] {

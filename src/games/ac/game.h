@@ -5,13 +5,14 @@
 // (qvfr_focus_own_targets: the layer offers the periphery's size alone). Since mod 0.9.0 it draws the focus view in each
 // eye's pass by multi-view (NVIDIA's where the service has it, else instancing) into a room of its own beside the eye,
 // and hands the core an atlas of the four views (qvfr_views_atlas_rects), composed by the core's D3D11 compositor
-// (views4_d3d11.cpp, separate views) or, with [experiment] focus_layer, submitted as the runtime's layers (FocusLayerPS).
+// (views4_d3d11.cpp, separate views). The core's focus layer ([quad] focus_layer_on) isn't Assetto Corsa's in 2.0.3
+// (quad/focus_layer_pick.h: ACE and ACC only; ac_release_test holds it off): only [experiment] focus_layer=1, a test,
+// submits the atlas as the runtime's layers (FocusLayerPS).
 //
 // What it has beyond QVFR (GameFeatures, decided from the code 2026-12-09):
-//  - sharpening, and colour correction with it: CAS in the compose shader and in FocusLayerPS, both fed by views4_eye
+//  - sharpening, and colour correction with it: CAS in the compose shader (and FocusLayerPS), fed by views4_eye
 //    from [quad] sharpen_percent, nothing of the game's (ac_w2_warp_test composes the mod's atlas with it);
-//  - helmet: the compositor's, from the layer's own located views (views.cpp) and the atlas's periphery; with
-//    focus_layer on, the frame is composed while it shows (views4_d3d11.cpp);
+//  - helmet: the compositor's, from the layer's own located views (views.cpp) and the atlas's periphery;
 //  - liveResolution with peripheryNextStart: the mod answers qvfr_live_resolution 1 (the focus view's size live inside
 //    its room) and qvfr_periphery_next_start 1 (the game makes its eye targets once, at each race's start);
 //  - multiViewSwitch: the focus view by multi-view in the game's own passes, always on, no player switch (the

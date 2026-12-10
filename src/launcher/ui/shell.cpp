@@ -698,7 +698,7 @@ void topbar(float W) {
     const bool setUp = games::launcher_game().externalStart;
     const std::wstring launchFull = running   ? trf(L"{game} is running", {{L"game", short_name()}})
                                     : noGames ? tr(L"Choose games")
-                                    : setUp   ? trf(L"Set Up {game}", {{L"game", short_name()}})
+                                    : setUp   ? trf(L"Set up {game}", {{L"game", short_name()}})
                                               : trf(L"Launch {game}", {{L"game", short_name()}});
     std::wstring launchLabel = launchFull;  // without the game's name when there's no room (its tip keeps it)
     float launchPad = 20;  // Launch's side padding
@@ -737,7 +737,7 @@ void topbar(float W) {
     if (tabs_width(tabPad) + right_width() > room)
         tabPad = 10;
     if (tabs_width(tabPad) + right_width() > room)
-        launchLabel = running ? tr(L"Game running") : noGames ? tr(L"Games") : setUp ? tr(L"Set Up") : tr(L"Launch");
+        launchLabel = running ? tr(L"Game running") : noGames ? tr(L"Games") : setUp ? tr(L"Set up") : tr(L"Launch");
     if (tabs_width(tabPad) + right_width() > room)  // then the status's words (its tip keeps the sentence)
         statusW = std::max(8.0f, room - tabs_width(tabPad) - (right_width() - statusW));
     if (tabs_width(tabPad) + right_width() > room) {  // the narrowest windows (880): all four tabs still fit

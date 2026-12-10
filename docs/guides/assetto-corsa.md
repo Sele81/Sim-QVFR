@@ -45,7 +45,7 @@ Install CSP from Content Manager (**Settings › Custom Shaders Patch**) if you 
 
 ### 3. Enable Sim-QVFR for Assetto Corsa
 
-1. In the launcher, pick **Assetto Corsa** in the game list on the left, then **Set Up AC** (top right), or open the
+1. In the launcher, pick **Assetto Corsa** in the game list on the left, then **Set up AC** (top right), or open the
    **Game** tab.
 2. Click **Enable for Assetto Corsa** on the card **Start AC from Content Manager**.
 
