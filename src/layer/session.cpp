@@ -951,8 +951,7 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.helmetPiecesLoaded = false;
         }
     }
-    if (joinChain)
-        next.DestroySwapchain(joinChain);  // the layer's own: the game never sees it
+    if (joinChain) next.DestroySwapchain(joinChain);  // the layer's own: the game never sees it
     XrSwapchain measured = swapchain;
     measuredEyeChain.compare_exchange_strong(measured, XR_NULL_HANDLE);
     game->swapchain_destroyed(swapchain);

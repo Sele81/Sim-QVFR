@@ -21,14 +21,11 @@ enum class EyeChainFit {
 constexpr double kEyeAspectTolerance = 0.03;
 inline EyeChainFit eye_chain_fit(uint32_t width, uint32_t height, uint32_t arraySize, uint32_t sampleCount,
                                  uint32_t offeredW, uint32_t offeredH, bool colour) {
-    if (!colour || !width || !height || !offeredW || !offeredH)
-        return EyeChainFit::NotEye;
+    if (!colour || !width || !height || !offeredW || !offeredH) return EyeChainFit::NotEye;
     const double wanted = static_cast<double>(offeredW) / offeredH;
     const double aspect = static_cast<double>(width) / height;
-    if (std::abs(aspect / wanted - 1) > kEyeAspectTolerance)
-        return EyeChainFit::NotEye;
-    if (arraySize != 1 || sampleCount != 1)
-        return EyeChainFit::Refused;
+    if (std::abs(aspect / wanted - 1) > kEyeAspectTolerance) return EyeChainFit::NotEye;
+    if (arraySize != 1 || sampleCount != 1) return EyeChainFit::Refused;
     return EyeChainFit::Eye;
 }
 
@@ -56,10 +53,8 @@ struct EyePair {
     // way round, `swapped` then true).
     bool match_views(uint64_t view0, uint64_t view1, bool& swapped) {
         swapped = false;
-        if (!chain[0] || !chain[1])
-            return false;
-        if (view0 == chain[0] && view1 == chain[1])
-            return true;
+        if (!chain[0] || !chain[1]) return false;
+        if (view0 == chain[0] && view1 == chain[1]) return true;
         if (view0 == chain[1] && view1 == chain[0]) {
             const uint64_t t = chain[0];
             chain[0] = chain[1];
@@ -74,9 +69,9 @@ struct EyePair {
 // A frame's releases of the two eye images: the first is held until the second, then both are joined. A second release
 // of the eye already held (the other eye never came) gives the held one back unjoined.
 enum class EyeRelease {
-    Hold,        // the first eye of the frame: held
-    Join,        // the second eye: join both, then release both
-    ReleaseHeld, // the held eye released again before the other: give the held one back alone, hold this one
+    Hold,         // the first eye of the frame: held
+    Join,         // the second eye: join both, then release both
+    ReleaseHeld,  // the held eye released again before the other: give the held one back alone, hold this one
 };
 struct EyeReleases {
     int held = -1;  // the eye held, or -1
@@ -85,8 +80,7 @@ struct EyeReleases {
             held = eye;
             return EyeRelease::Hold;
         }
-        if (held == eye)
-            return EyeRelease::ReleaseHeld;  // (held stays this eye: its new image is held)
+        if (held == eye) return EyeRelease::ReleaseHeld;  // (held stays this eye: its new image is held)
         held = -1;
         return EyeRelease::Join;
     }

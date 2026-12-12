@@ -64,7 +64,7 @@ public:
     bool take_off_notice() override { return i_.take_off_notice(); }
     bool separate_eyes() override { return i_.separate_eyes(); }
 
-private:
+  private:
     simqvfr::FocusImages& i_;
 };
 

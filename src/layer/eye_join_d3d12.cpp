@@ -20,8 +20,8 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr int kRecordSlots = 3;               // command allocators in flight (one per frame)
-constexpr uint64_t kJoinLogEveryFrames = 900; // the running counts, every this many joins
+constexpr int kRecordSlots = 3;                // command allocators in flight (one per frame)
+constexpr uint64_t kJoinLogEveryFrames = 900;  // the running counts, every this many joins
 
 struct EyeChain {
     XrSwapchain chain = XR_NULL_HANDLE;
@@ -35,16 +35,16 @@ struct EyeJoin {
     std::mutex mutex;
     bool asked = false, wanted = false;  // whether the game's mod asked for it (read once per session)
     XrSession session = XR_NULL_HANDLE;
-    EyeChain eyes[2];                    // by EyePair order (left, right)
+    EyeChain eyes[2];  // by EyePair order (left, right)
     EyePair pair;
     EyeReleases releases;
     XrSwapchain joinChain = XR_NULL_HANDLE;
     std::vector<ID3D12Resource*> joinImages;
     uint32_t joinAcquired = 0;
-    bool joinHeld = false;               // the join image is acquired, waiting for eye_join_finish
-    int passedEye = -1;                  // an eye given back unjoined at this release
+    bool joinHeld = false;  // the join image is acquired, waiting for eye_join_finish
+    int passedEye = -1;     // an eye given back unjoined at this release
     bool joinedThisFrame = false;
-    bool failed = false;                 // the join chain or the copy failed: the game's eyes go out as they are
+    bool failed = false;  // the join chain or the copy failed: the game's eyes go out as they are
     uint64_t joins = 0, unjoined = 0;
     // The copy's command recording, on the game's queue (Quad::queue).
     ComPtr<ID3D12CommandAllocator> allocators[kRecordSlots];
@@ -57,7 +57,9 @@ struct EyeJoin {
 
 EyeJoin join;
 
-uint64_t handle(XrSwapchain c) { return reinterpret_cast<uint64_t>(c); }
+uint64_t handle(XrSwapchain c) {
+    return reinterpret_cast<uint64_t>(c);
+}
 
 // Under join.mutex: whether the game's mod asked for separate eyes (its focus images' separate_eyes), once a session.
 bool wanted_locked() {
@@ -66,18 +68,17 @@ bool wanted_locked() {
         FocusImages* images = focus_images();
         join.wanted = (experiment.views4Compose || experiment.replayCompose) && images && images->separate_eyes();
         if (join.wanted)
-            log_line("eye join: the game's mod submits each eye in a swapchain of its own (separate_eyes): its two eye "
-                     "chains are joined into one double-wide chain for the compositor");
+            log_line(
+                "eye join: the game's mod submits each eye in a swapchain of its own (separate_eyes): its two eye "
+                "chains are joined into one double-wide chain for the compositor");
     }
     return join.wanted;
 }
 
 bool make_recorder_locked(ID3D12Device* device) {
-    if (join.list)
-        return true;
+    if (join.list) return true;
     for (auto& a : join.allocators)
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))))
-            return false;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, join.allocators[0].Get(), nullptr,
                                          IID_PPV_ARGS(&join.list))) ||
         FAILED(join.list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&join.fence))))
@@ -92,8 +93,10 @@ void make_join_chain_locked(const XrSwapchainCreateInfo& eyeInfo) {
     const EyeChain& l = join.eyes[0];
     const EyeChain& r = join.eyes[1];
     if (!eye_chains_match(l.width, l.height, l.format, r.width, r.height, r.format)) {
-        logf("eye join: the eye chains differ (%ux%u format %lld, %ux%u format %lld); not joined, the game runs unchanged",
-             l.width, l.height, static_cast<long long>(l.format), r.width, r.height, static_cast<long long>(r.format));
+        logf(
+            "eye join: the eye chains differ (%ux%u format %lld, %ux%u format %lld); not joined, the game runs "
+            "unchanged",
+            l.width, l.height, static_cast<long long>(l.format), r.width, r.height, static_cast<long long>(r.format));
         join.failed = true;
         return;
     }
@@ -114,38 +117,40 @@ void make_join_chain_locked(const XrSwapchainCreateInfo& eyeInfo) {
     info.arraySize = 1;
     info.mipCount = 1;
     info.sampleCount = 1;
-    info.usageFlags |= XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
-                       XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    info.usageFlags |=
+        XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     XrSwapchain chain = XR_NULL_HANDLE;
     XrResult r2 = next.CreateSwapchain(join.session, &info, &chain);
     uint32_t count = 0;
-    if (XR_SUCCEEDED(r2))
-        r2 = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
+    if (XR_SUCCEEDED(r2)) r2 = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
     std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
     if (XR_SUCCEEDED(r2) && count)
-        r2 = next.EnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+        r2 = next.EnumerateSwapchainImages(chain, count, &count,
+                                           reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
     if (XR_FAILED(r2) || !count) {
-        logf("eye join: the join chain %ux%u failed (%d); not joined, the game runs unchanged", info.width, info.height, r2);
-        if (chain)
-            next.DestroySwapchain(chain);
+        logf("eye join: the join chain %ux%u failed (%d); not joined, the game runs unchanged", info.width, info.height,
+             r2);
+        if (chain) next.DestroySwapchain(chain);
         join.failed = true;
         return;
     }
     join.joinChain = chain;
     join.joinImages.clear();
-    for (const auto& image : images)
-        join.joinImages.push_back(image.texture);
-    logf("eye join: eye chains %p (left) and %p (right), %ux%u format %lld, one slice, one sample -> join chain %p %ux%u "
-         "(%u images), adopted as the eye chain",
-         static_cast<void*>(l.chain), static_cast<void*>(r.chain), l.width, l.height, static_cast<long long>(l.format),
-         static_cast<void*>(chain), info.width, info.height, count);
+    for (const auto& image : images) join.joinImages.push_back(image.texture);
+    logf(
+        "eye join: eye chains %p (left) and %p (right), %ux%u format %lld, one slice, one sample -> join chain %p "
+        "%ux%u "
+        "(%u images), adopted as the eye chain",
+        static_cast<void*>(l.chain), static_cast<void*>(r.chain), l.width, l.height, static_cast<long long>(l.format),
+        static_cast<void*>(chain), info.width, info.height, count);
     quad_adopt_joined_chain(join.session, &info, chain);
     std::lock_guard guard(quad.mutex);
     if (quad.appChain == chain) {
         quad.appImages = join.joinImages;
     } else {
-        log_line("eye join: the quad pipeline did not adopt the join chain (its log line above says why); the eyes still "
-                 "go out joined");
+        log_line(
+            "eye join: the quad pipeline did not adopt the join chain (its log line above says why); the eyes still "
+            "go out joined");
     }
 }
 
@@ -157,18 +162,15 @@ bool copy_eyes_locked() {
         std::lock_guard guard(quad.mutex);
         queue = quad.queue;
     }
-    if (!queue || !join.joinChain)
-        return false;
+    if (!queue || !join.joinChain) return false;
     for (const EyeChain& e : join.eyes)
-        if (e.acquired >= e.images.size() || !e.images[e.acquired])
-            return false;
+        if (e.acquired >= e.images.size() || !e.images[e.acquired]) return false;
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     uint32_t index = 0;
     XrResult r = next.AcquireSwapchainImage(join.joinChain, &acquireInfo, &index);
     XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     waitInfo.timeout = XR_INFINITE_DURATION;
-    if (XR_SUCCEEDED(r))
-        r = next.WaitSwapchainImage(join.joinChain, &waitInfo);
+    if (XR_SUCCEEDED(r)) r = next.WaitSwapchainImage(join.joinChain, &waitInfo);
     if (XR_FAILED(r) || index >= join.joinImages.size()) {
         static bool logged = false;
         if (!logged) {
@@ -192,7 +194,8 @@ bool copy_eyes_locked() {
     ID3D12Resource* target = join.joinImages[index];
     // Swapchain images rest in RENDER_TARGET between acquire and release (XR_KHR_D3D12_enable).
     D3D12_RESOURCE_BARRIER to[3] = {};
-    ID3D12Resource* sources[2] = {join.eyes[0].images[join.eyes[0].acquired], join.eyes[1].images[join.eyes[1].acquired]};
+    ID3D12Resource* sources[2] = {join.eyes[0].images[join.eyes[0].acquired],
+                                  join.eyes[1].images[join.eyes[1].acquired]};
     for (int i = 0; i < 3; ++i) {
         to[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         to[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -207,8 +210,7 @@ bool copy_eyes_locked() {
         const JoinRect at = joined_rect(e, {}, join.eyes[e].width);
         join.list->CopyTextureRegion(&dst, static_cast<UINT>(at.x), 0, 0, &src, nullptr);
     }
-    for (auto& b : to)
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    for (auto& b : to) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     join.list->ResourceBarrier(3, to);
     join.list->Close();
     ID3D12CommandList* lists[] = {join.list.Get()};
@@ -221,8 +223,7 @@ bool copy_eyes_locked() {
 void release_image(XrSwapchain chain, const XrSwapchainImageReleaseInfo* info) {
     XrSwapchainImageReleaseInfo plain{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     const XrResult r = next.ReleaseSwapchainImage(chain, info ? info : &plain);
-    if (XR_FAILED(r))
-        logf("eye join: releasing swapchain %p failed (%d)", static_cast<void*>(chain), r);
+    if (XR_FAILED(r)) logf("eye join: releasing swapchain %p failed (%d)", static_cast<void*>(chain), r);
 }
 
 void count_unjoined_locked(const char* why) {
@@ -235,27 +236,28 @@ void count_unjoined_locked(const char* why) {
 
 bool eye_join_created(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain chain) {
     std::lock_guard guard(join.mutex);
-    if (!wanted_locked() || join.failed || join.joinChain)
-        return false;
+    if (!wanted_locked() || join.failed || join.joinChain) return false;
     uint32_t offeredW = 0, offeredH = 0;
     {
         std::lock_guard q(quad.mutex);
-        if (!quad.device)
-            return false;  // not a D3D12 session (OpenComposite's first, D3D11 one): nothing to join
+        if (!quad.device) return false;  // not a D3D12 session (OpenComposite's first, D3D11 one): nothing to join
         offeredW = quad.reportedW;
         offeredH = quad.reportedH;
     }
     const bool colour = (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0;
     switch (eye_chain_fit(info->width, info->height, info->arraySize, info->sampleCount, offeredW, offeredH, colour)) {
-    case EyeChainFit::NotEye:
-        return false;
-    case EyeChainFit::Refused:
-        logf("eye join: eye chain %ux%u has array=%u samples=%u, which the compositor cannot read; not joined, the game "
-             "runs unchanged", info->width, info->height, info->arraySize, info->sampleCount);
-        join.failed = true;
-        return false;
-    case EyeChainFit::Eye:
-        break;
+        case EyeChainFit::NotEye:
+            return false;
+        case EyeChainFit::Refused:
+            logf(
+                "eye join: eye chain %ux%u has array=%u samples=%u, which the compositor cannot read; not joined, the "
+                "game "
+                "runs unchanged",
+                info->width, info->height, info->arraySize, info->sampleCount);
+            join.failed = true;
+            return false;
+        case EyeChainFit::Eye:
+            break;
     }
     const int eye = join.pair.chain[0] ? 1 : 0;  // creation order until a frame names them
     join.pair.chain[eye] = handle(chain);
@@ -264,8 +266,7 @@ bool eye_join_created(XrSession session, const XrSwapchainCreateInfo* info, XrSw
     logf("eye join: eye chain %p %ux%u format %lld (offered %ux%u per eye), taken as the %s eye until a frame says",
          static_cast<void*>(chain), info->width, info->height, static_cast<long long>(info->format), offeredW, offeredH,
          eye == 0 ? "left" : "right");
-    if (eye == 1)
-        make_join_chain_locked(*info);
+    if (eye == 1) make_join_chain_locked(*info);
     return true;
 }
 
@@ -274,35 +275,31 @@ void eye_join_images(XrSwapchain chain, const XrSwapchainImageD3D12KHR* images, 
     for (EyeChain& e : join.eyes)
         if (e.chain && e.chain == chain) {
             e.images.clear();
-            for (uint32_t i = 0; i < count; ++i)
-                e.images.push_back(images[i].texture);
+            for (uint32_t i = 0; i < count; ++i) e.images.push_back(images[i].texture);
         }
 }
 
 void eye_join_acquired(XrSwapchain chain, uint32_t index) {
     std::lock_guard guard(join.mutex);
     for (EyeChain& e : join.eyes)
-        if (e.chain && e.chain == chain)
-            e.acquired = index;
+        if (e.chain && e.chain == chain) e.acquired = index;
 }
 
 EyeJoinStep eye_join_release(XrSwapchain chain) {
     std::lock_guard guard(join.mutex);
-    if (!join.wanted || !join.joinChain)
-        return EyeJoinStep::NotEye;
+    if (!join.wanted || !join.joinChain) return EyeJoinStep::NotEye;
     const int eye = join.pair.eye_of(handle(chain));
-    if (eye < 0)
-        return EyeJoinStep::NotEye;
+    if (eye < 0) return EyeJoinStep::NotEye;
     join.passedEye = -1;
     switch (join.releases.on_release(eye)) {
-    case EyeRelease::Hold:
-        return EyeJoinStep::Held;
-    case EyeRelease::ReleaseHeld:
-        join.passedEye = eye;  // its previous image goes back now (eye_join_finish), the new one is held
-        count_unjoined_locked("the same eye released twice before the other");
-        return EyeJoinStep::Passed;
-    case EyeRelease::Join:
-        break;
+        case EyeRelease::Hold:
+            return EyeJoinStep::Held;
+        case EyeRelease::ReleaseHeld:
+            join.passedEye = eye;  // its previous image goes back now (eye_join_finish), the new one is held
+            count_unjoined_locked("the same eye released twice before the other");
+            return EyeJoinStep::Passed;
+        case EyeRelease::Join:
+            break;
     }
     if (join.failed || !copy_eyes_locked()) {
         join.passedEye = 1 - eye;  // the held one goes back with this one, unjoined
@@ -335,10 +332,8 @@ XrResult eye_join_finish(XrSwapchain chain, const XrSwapchainImageReleaseInfo* i
             other = join.eyes[1 - eye].chain;  // joined: the held eye goes back too
         join.passedEye = -1;
     }
-    if (joinChain)
-        release_image(joinChain, nullptr);
-    if (other && other != chain)
-        release_image(other, nullptr);
+    if (joinChain) release_image(joinChain, nullptr);
+    if (other && other != chain) release_image(other, nullptr);
     return next.ReleaseSwapchainImage(chain, info);
 }
 
@@ -353,8 +348,7 @@ const XrFrameEndInfo* eye_join_frame_end(const XrFrameEndInfo* info) {
     bool joined = false;
     {
         std::lock_guard guard(join.mutex);
-        if (!join.wanted || !join.joinChain)
-            return info;
+        if (!join.wanted || !join.joinChain) return info;
         if (join.releases.held >= 0) {  // the other eye never came this frame
             heldChain = join.eyes[join.releases.held].chain;
             join.releases.held = -1;
@@ -365,34 +359,31 @@ const XrFrameEndInfo* eye_join_frame_end(const XrFrameEndInfo* info) {
         joinChain = join.joinChain;
         eyeW = join.eyes[0].width;
     }
-    if (heldChain)
-        release_image(heldChain, nullptr);
-    if (!joined || !info)
-        return info;
+    if (heldChain) release_image(heldChain, nullptr);
+    if (!joined || !info) return info;
     layers.assign(info->layers, info->layers + info->layerCount);
     projections.clear();
     views.clear();
     projections.reserve(info->layerCount);
     views.reserve(info->layerCount);
     for (uint32_t i = 0; i < info->layerCount; ++i) {
-        if (!layers[i] || layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION)
-            continue;
+        if (!layers[i] || layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
         const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(layers[i]);
-        if (proj->viewCount != 2)
-            continue;
+        if (proj->viewCount != 2) continue;
         bool swapped = false;
         int half[2] = {0, 1};  // the half each view's eye was copied into this frame (the pair's order at the copy)
         {
             std::lock_guard guard(join.mutex);
             half[0] = join.pair.eye_of(handle(proj->views[0].subImage.swapchain));
             half[1] = join.pair.eye_of(handle(proj->views[1].subImage.swapchain));
-            if (!join.pair.match_views(handle(proj->views[0].subImage.swapchain), handle(proj->views[1].subImage.swapchain),
-                                       swapped))
+            if (!join.pair.match_views(handle(proj->views[0].subImage.swapchain),
+                                       handle(proj->views[1].subImage.swapchain), swapped))
                 continue;
             if (swapped) {
                 std::swap(join.eyes[0], join.eyes[1]);
-                log_line("eye join: the frame's views name the eye chains the other way round: left and right swapped "
-                         "from the next frame");
+                log_line(
+                    "eye join: the frame's views name the eye chains the other way round: left and right swapped "
+                    "from the next frame");
             }
         }
         auto& copy = views.emplace_back(proj->views, proj->views + 2);
@@ -414,12 +405,10 @@ const XrFrameEndInfo* eye_join_frame_end(const XrFrameEndInfo* info) {
 
 XrSwapchain eye_join_destroyed(XrSwapchain chain) {
     std::lock_guard guard(join.mutex);
-    if (join.pair.eye_of(handle(chain)) < 0)
-        return XR_NULL_HANDLE;
+    if (join.pair.eye_of(handle(chain)) < 0) return XR_NULL_HANDLE;
     const XrSwapchain joinChain = join.joinChain;
     log_line("eye join: the game destroyed an eye chain: the join chain goes with it, the next pair is joined afresh");
-    for (EyeChain& e : join.eyes)
-        e = {};
+    for (EyeChain& e : join.eyes) e = {};
     join.pair = {};
     join.releases = {};
     join.joinChain = XR_NULL_HANDLE;
@@ -432,14 +421,13 @@ XrSwapchain eye_join_destroyed(XrSwapchain chain) {
 void eye_join_session_ended() {
     std::lock_guard guard(join.mutex);
     if (join.wanted)
-        logf("eye join: session ended (%llu frames joined, %llu eyes unjoined)", static_cast<unsigned long long>(join.joins),
-             static_cast<unsigned long long>(join.unjoined));
+        logf("eye join: session ended (%llu frames joined, %llu eyes unjoined)",
+             static_cast<unsigned long long>(join.joins), static_cast<unsigned long long>(join.unjoined));
     if (join.fence && join.fenceEvent && join.fence->GetCompletedValue() < join.fenceValue) {
         join.fence->SetEventOnCompletion(join.fenceValue, join.fenceEvent);
         WaitForSingleObject(join.fenceEvent, 1000);
     }
-    for (EyeChain& e : join.eyes)
-        e = {};
+    for (EyeChain& e : join.eyes) e = {};
     join.pair = {};
     join.releases = {};
     join.joinChain = XR_NULL_HANDLE;  // (the runtime's: gone with the session)
@@ -447,16 +435,13 @@ void eye_join_session_ended() {
     join.joinHeld = join.joinedThisFrame = join.failed = join.asked = join.wanted = false;
     join.passedEye = -1;
     join.joins = join.unjoined = 0;
-    for (auto& a : join.allocators)
-        a.Reset();
+    for (auto& a : join.allocators) a.Reset();
     join.list.Reset();
     join.fence.Reset();
     join.fenceValue = 0;
-    for (auto& v : join.slotValue)
-        v = 0;
+    for (auto& v : join.slotValue) v = 0;
     join.slot = 0;
-    if (join.fenceEvent)
-        CloseHandle(join.fenceEvent);
+    if (join.fenceEvent) CloseHandle(join.fenceEvent);
     join.fenceEvent = nullptr;
 }
 

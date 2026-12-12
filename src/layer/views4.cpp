@@ -691,8 +691,7 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
     // Separate eyes (eye_join_d3d12.h): the frame's first eye waits for the second; at the second both are joined into
     // the adopted chain's acquired image, composed below as a double-wide game's image is.
     const EyeJoinStep joinStep = eye_join_release(swapchain);
-    if (joinStep == EyeJoinStep::Held)
-        return XR_SUCCESS;
+    if (joinStep == EyeJoinStep::Held) return XR_SUCCESS;
     const bool joined = joinStep == EyeJoinStep::Joined;
     if (experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);

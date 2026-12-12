@@ -12,7 +12,7 @@ using namespace simqvfr;
 namespace {
 
 class SeparateEyes final : public sqvfr::FocusImages {
-public:
+  public:
     bool separate_eyes() override { return true; }
 };
 
@@ -23,7 +23,8 @@ int SIM_QVFR_TEST_MAIN() {
     check(eye_chain_fit(5190, 4168, 1, 1, 5190, 4168, true) == EyeChainFit::Eye, "fit: an eye at the offered size");
     check(eye_chain_fit(3892, 3126, 1, 1, 5190, 4168, true) == EyeChainFit::Eye,
           "fit: an eye scaled by the game's own resolution setting (same shape)");
-    check(eye_chain_fit(4, 4, 1, 1, 5190, 4168, true) == EyeChainFit::NotEye, "fit: OpenComposite's 4x4 chain is no eye");
+    check(eye_chain_fit(4, 4, 1, 1, 5190, 4168, true) == EyeChainFit::NotEye,
+          "fit: OpenComposite's 4x4 chain is no eye");
     check(eye_chain_fit(10380, 4168, 1, 1, 5190, 4168, true) == EyeChainFit::NotEye,
           "fit: a double-wide chain is no separate eye (the double-wide path takes it)");
     check(eye_chain_fit(5190, 4168, 1, 1, 5190, 4168, false) == EyeChainFit::NotEye, "fit: a depth chain is no eye");
@@ -73,7 +74,8 @@ int SIM_QVFR_TEST_MAIN() {
           "abi: separate_eyes is the table's last entry");
     SeparateEyes images;
     const SqvfrFocusImages table = sqvfr::focus_images_table(images);
-    check(table.separate_eyes && table.separate_eyes(table.self) == 1, "abi: the SDK's table answers the mod's override");
+    check(table.separate_eyes && table.separate_eyes(table.self) == 1,
+          "abi: the SDK's table answers the mod's override");
     sqvfr::FocusImages plain;
     const SqvfrFocusImages plainTable = sqvfr::focus_images_table(plain);
     check(plainTable.separate_eyes(plainTable.self) == 0, "abi: a mod that doesn't override answers double-wide");
