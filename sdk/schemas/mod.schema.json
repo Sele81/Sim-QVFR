@@ -32,6 +32,10 @@
       "description": "true when the mod patches the game's own code or memory (hooks its functions, writes to its memory or exe, reads or writes its data by offsets). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Patching is the mod author's choice; this flag is required for it in every game. Not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
       "type": "boolean"
     },
+    "experimental": {
+      "description": "Optional (2.0.2 and later; older launchers ignore it): true marks the mod as experimental. The launcher shows an Experimental pill on it in Settings > Mods and an Experimental chip on the Game tab card of each game it covers. A marker only: it changes nothing about loading, trust or online rules. Default false.",
+      "type": "boolean"
+    },
     "abi": {
       "description": "The mod ABI (SQVFR_ABI_VERSION) of the SDK it was built with. Written by sqvfr_add_mod; don't set it.",
       "type": "integer",

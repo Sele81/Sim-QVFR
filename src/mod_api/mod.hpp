@@ -115,6 +115,76 @@ inline bool view_rect(const SqvfrHost* host, int32_t view, uint32_t targetWidth,
     return host->view_rect(host, view, targetWidth, targetHeight, &out) != 0;
 }
 
+// Where view `view` sits inside its own eye's image, for separate views with room beside each eye
+// (SqvfrHost::view_rect_in_image): false before qvfr_start, for another layout, or from a core without the entry.
+inline bool view_rect_in_image(const SqvfrHost* host, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                               SqvfrRect& out) {
+    out = sized<SqvfrRect>();
+    if (!host || host->size < offsetof(SqvfrHost, view_rect_in_image) + sizeof(host->view_rect_in_image) ||
+        !host->view_rect_in_image)
+        return false;
+    return host->view_rect_in_image(host, view, imageWidth, imageHeight, &out) != 0;
+}
+
+// Two regions of the game's textures compared, the result a line in the session log a few frames later
+// (SqvfrHost::compare_regions): false when not queued, or from a core without the entry. `textureA` null: only the
+// reads that came back are logged (once a frame while compares wait).
+inline bool compare_regions(const SqvfrHost* host, void* context, void* textureA, const int32_t (&rectA)[4],
+                            void* textureB, const int32_t (&rectB)[4], const char* tag) {
+    if (!host || host->size < offsetof(SqvfrHost, compare_regions) + sizeof(host->compare_regions) ||
+        !host->compare_regions)
+        return false;
+    return host->compare_regions(context, textureA, rectA, textureB, rectB, tag) > 0;
+}
+inline int32_t compare_regions_poll(const SqvfrHost* host, void* context) {
+    if (!host || host->size < offsetof(SqvfrHost, compare_regions) + sizeof(host->compare_regions) ||
+        !host->compare_regions)
+        return 0;
+    return host->compare_regions(context, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+// The oldest compare result for `tag` that came back (SqvfrHost::compare_result), taken: false when none, or from a core
+// without the entry.
+inline bool compare_result(const SqvfrHost* host, void* context, const char* tag, SqvfrCompareResult& out) {
+    out = sized<SqvfrCompareResult>();
+    if (!host || host->size < offsetof(SqvfrHost, compare_result) + sizeof(host->compare_result) || !host->compare_result)
+        return false;
+    return host->compare_result(context, tag, &out) > 0;
+}
+// A region of a game texture saved as a PNG in the captures folder (SqvfrHost::save_region): a developer's diagnostic,
+// never on by default. False when not queued, or from a core without the entry.
+inline bool save_region(const SqvfrHost* host, void* context, void* texture, const int32_t (&rect)[4], const char* tag) {
+    if (!host || host->size < offsetof(SqvfrHost, save_region) + sizeof(host->save_region) || !host->save_region)
+        return false;
+    return host->save_region(context, texture, rect, tag) > 0;
+}
+
+// Texture widening (SqvfrHost::texture_widen): the game's textures matching `rule` made wider at their creation from
+// now on (null clears). False when refused (the log says why), or from a core without the entry.
+inline bool texture_widen(const SqvfrHost* host, const SqvfrTextureWidenRule* rule) {
+    if (!host || host->size < offsetof(SqvfrHost, texture_widen) + sizeof(host->texture_widen) || !host->texture_widen)
+        return false;
+    return host->texture_widen(rule) != 0;
+}
+// Whether a texture (any interface of it) was widened by the rule, its sizes in `out` (SqvfrHost::texture_widened).
+// False: not widened, or a core without the entry.
+inline bool texture_widened(const SqvfrHost* host, void* texture, SqvfrTextureWidened& out) {
+    out = sized<SqvfrTextureWidened>();
+    if (!host || host->size < offsetof(SqvfrHost, texture_widened) + sizeof(host->texture_widened) ||
+        !host->texture_widened || !texture)
+        return false;
+    return host->texture_widened(texture, &out) != 0;
+}
+
+// The multi-view twins' remap slots (SqvfrHost::multi_view_shaders_slots; mod_multi_view.hpp), before
+// multi_view_shaders_install. False when refused, or from a core without the entry (an older core: the vertex twins
+// read slot 13, kMultiViewRemapSlot).
+inline bool multi_view_shaders_slots(const SqvfrHost* host, uint32_t vertexRemapSlot, uint32_t pixelRemapSlot) {
+    if (!host || host->size < offsetof(SqvfrHost, multi_view_shaders_slots) + sizeof(host->multi_view_shaders_slots) ||
+        !host->multi_view_shaders_slots)
+        return false;
+    return host->multi_view_shaders_slots(vertexRemapSlot, pixelRemapSlot) != 0;
+}
+
 // "Sim-QVFR is off" (SqvfrHost::qvfr_off): your QVFR gave up for this launch and the game renders as without it (you do
 // the pass-through; this shows the headset's notice once and logs `detail`). `reason` SQVFR_QVFR_OFF_GAME_BUILD (the
 // game updated: a build you don't know) or SQVFR_QVFR_OFF_RENDERING (the build was fine, the frames aren't what you
@@ -275,6 +345,11 @@ public:
     // Convergence's aim (appended to ABI 1): the left eye's tangents to read the scene depth along for
     // qvfr_fixation_m, with no convergence (`valid` false: none, read at the focus box's centre). Before qvfr_set_gaze.
     virtual void qvfr_set_fixation_aim(const float (&)[2], bool) {}
+
+    // The periphery's size at the next start (appended to ABI 1 on 2026-12-08): with live resolution, 1 when the game
+    // makes its eye targets once (the periphery and the eye scale apply at its next start, the focus sizes live); the
+    // headset menu says so. kDefault: 0.
+    virtual int32_t qvfr_periphery_next_start() { return kDefault; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -471,6 +546,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         static const float none[2] = {0, 0};
         as_mod(s).qvfr_set_fixation_aim(*reinterpret_cast<const float(*)[2]>(tan ? tan : none), tan && valid != 0);
     };
+    t.qvfr_periphery_next_start = [](void* s) { return as_mod(s).qvfr_periphery_next_start(); };
     return t;
 }
 

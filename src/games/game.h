@@ -64,6 +64,14 @@ struct GameFeatures {
     // quad views itself when the runtime offers XR_VARJO_quad_views (ACE since 0.10) gets them on any runtime: the launcher
     // lists the extension in the launch's layer manifest, the layer runs the game's quad view session over a stereo one.
     bool quadViewsOffer = false;
+    // With liveResolution: the focus views' sizes are live, the periphery's resolution applies at the game's next start
+    // (a game that makes its eye images once per start: Assetto Corsa, a new acs.exe per race; its mod answers
+    // qvfr_periphery_next_start 1). The launcher then says so for the periphery, as the headset menu's note does,
+    // instead of "live up to the launch's". Appended 2026-12-09: false for every other game.
+    // With fovCrop too, the FOV crop waits for the next start as well (the game takes its projection once, at its start):
+    // the layer holds the launch's crop (layer/live_ini.cpp crop_held), the headset menu's View page and the launcher
+    // say so.
+    bool peripheryNextStart = false;
 };
 
 // Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;
@@ -132,6 +140,10 @@ struct GameInfo {
     // starts a small program that then starts the process the layer recognises (a mod's mod.json "launchExe": AMS2.exe
     // starting AMS2AVX.exe). The launcher then follows exeName's process, as through an anti-cheat's bootstrapper.
     const wchar_t* launchExe = nullptr;
+    // The launcher never starts it; another program does (Content Manager starts a new acs.exe per session), and the
+    // layer's implicit registration loads it there (launcher/implicit_layer.h). The layer then sets itself up from its
+    // own folder (layer/implicit_start.h); every other process without the launcher's variables leaves it inert.
+    bool externalStart = false;
 };
 
 // The game's id as the ini and the launcher's maps hold it (ids are ASCII: widened char by char).
@@ -233,8 +245,20 @@ const GameInfo& launcher_game();
 void set_launcher_game(const GameInfo& game);
 // The game whose exe is `fileName` (no folder; any case); null for none.
 const GameInfo* game_for_exe(const wchar_t* fileName);
-// The game whose exe is the current process's; null for none.
+// The game whose exe is the current process's; null for none. Without the launcher's variables (SIM_QVFR_INI at the
+// first call) only a built-in externalStart game counts, and only once the implicit start set it up
+// (mark_implicit_start): any other process the implicit registration loads the layer into is no game, with no mods
+// folder read.
 const GameInfo* current_game();
+// The built-in game (kGames only, never a mod's) the launcher never starts, whose exe is `fileName`; null for none.
+const GameInfo* external_start_game(const wchar_t* fileName);
+// current_game's decision for the exe `fileName`: with the launcher's variables any game (game_for_exe), without them
+// only external_start_game.
+const GameInfo* gate_game(const wchar_t* fileName, bool launcherVariables);
+// SIM_QVFR_INI is set in this process's environment (the launcher's launch, or the implicit start's).
+bool launcher_variables_set();
+// The implicit start (layer/implicit_start.h) set this process up: current_game names its externalStart game.
+void mark_implicit_start();
 // `sha256` (lowercase hex) is one of the game's builds.
 bool supported_build(const GameInfo& game, const std::string& sha256);
 // One of the game's anti-cheat processes (GameInfo::antiCheat) is running or started this process; its name in `found`.

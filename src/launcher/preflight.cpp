@@ -58,6 +58,28 @@ std::wstring toolkit_app_key(const std::wstring& exe) {
 
 }  // namespace
 
+std::wstring local_guide(const std::wstring& launcherFolder, const std::wstring& url) {
+    static constexpr wchar_t kRepoMain[] = L"https://github.com/Williem3/Sim-QVFR/blob/main/";
+    const size_t prefix = std::wcslen(kRepoMain);
+    if (launcherFolder.empty() || url.size() <= prefix || url.compare(0, prefix, kRepoMain) != 0)
+        return {};
+    const size_t anchor = url.find(L'#');
+    std::wstring relative = url.substr(prefix, anchor == std::wstring::npos ? std::wstring::npos : anchor - prefix);
+    // docs\... only, a .md file, no way out of the folder.
+    if (relative.size() < 9 || relative.compare(0, 5, L"docs/") != 0 || relative.find(L"..") != std::wstring::npos ||
+        relative.find_first_of(L"\\:?*\"<>|%") != std::wstring::npos ||
+        _wcsicmp(relative.c_str() + relative.size() - 3, L".md") != 0)
+        return {};
+    for (wchar_t& c : relative)
+        if (c == L'/')
+            c = L'\\';
+    const fs::path file = fs::path(launcherFolder) / relative;
+    const DWORD a = GetFileAttributesW(file.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+        return {};
+    return file.wstring();
+}
+
 bool launcher_elevated() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
@@ -164,6 +186,12 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                 trf(L"{exe} could not be read: {path}", {{L"exe", exe}, {L"path", in.gameExe}}));
             break;
         case BuildState::Unsupported: {
+            if (game.anyBuild && game.buildCount == 0) {  // none pinned: nothing of the game's code is used (Assetto Corsa)
+                add("build", CheckTone::Ok, tr(L"Any game build"),
+                    trf(L"Sim-QVFR doesn’t depend on {exe}’s build: it works from what OpenXR and Direct3D show.",
+                        {{L"exe", exe}}));
+                break;
+            }
             if (game.anyBuild && game.fingerprinted) {  // QVFR runs on it if its fingerprints match (ACE)
                 Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
                                trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. Sim-QVFR "
@@ -359,7 +387,8 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                                {{L"game", shortName}}));
             c.fix = CheckFix::OpenGuide;
             c.fixLabel = tr(L"Open the guide");
-            c.fixTarget = kOpenCompositeGuideUrl;
+            // Assetto Corsa's file is in system\x64: its own guide's steps, not ACC's.
+            c.fixTarget = game.externalStart ? kAcOpenCompositeGuideUrl : kOpenCompositeGuideUrl;
             c.confirm = method;
         }
     }

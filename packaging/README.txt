@@ -11,6 +11,9 @@ multiplayer won't kick or ban you for running it (league racing, convoys, online
 Ultimate starts offline by default; its opt-in Run with anti-cheat may get your account banned (see
 Le Mans Ultimate below, and docs/guides/online-play.md on the project page).
 
+The players' guides are in docs\guides\ in this folder (one per game, and online-play.md); the
+launcher's guide buttons open the copy here when there is one, else the project page.
+
 Requirements
 ------------
 - One of the games: Le Mans Ultimate (1.4.2.0, Steam), Assetto Corsa EVO (Steam, its current build

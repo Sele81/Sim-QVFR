@@ -231,8 +231,26 @@ enum {
     SQVFR_D3D11_CS_SET_CONSTANT_BUFFERS1 = 25, /* bind (with first / num) */
     SQVFR_D3D11_PS_SET_SHADER_RESOURCES = 26,  /* bind */
     SQVFR_D3D11_CS_SET_SHADER_RESOURCES = 27,  /* bind */
-    SQVFR_D3D11_CLEAR_STATE = 28               /* bind (count 0, items null) */
+    SQVFR_D3D11_CLEAR_STATE = 28,              /* bind (count 0, items null) */
+    /* Appended 2026-12-07 (the copies; SqvfrD3D11Observers' copy / copy_after after bind). Not asked: those functions
+     * aren't hooked at all, the copies go on as they always did. */
+    SQVFR_D3D11_COPY_RESOURCE = 29,            /* copy / copy_after */
+    SQVFR_D3D11_COPY_SUBRESOURCE_REGION = 30,  /* copy / copy_after */
+    SQVFR_D3D11_COPY_SUBRESOURCE_REGION1 = 31  /* copy / copy_after (ID3D11DeviceContext1's, its CopyFlags in `flags`) */
 };
+
+/* A copy's arguments (SqvfrD3D11Observers::copy, copy_after; appended 2026-12-07). `dst` and `src` ID3D11Resource*, `box`
+ * a D3D11_BOX or null; CopyResource's subresources, place and box 0 / null. */
+typedef struct SqvfrCopyCall {
+    uint32_t size;
+    int32_t entry; /* SQVFR_D3D11_COPY_RESOURCE, _COPY_SUBRESOURCE_REGION or _COPY_SUBRESOURCE_REGION1 */
+    void* dst;
+    uint32_t dstSub, dstX, dstY, dstZ;
+    void* src;
+    uint32_t srcSub;
+    const void* box;
+    uint32_t flags; /* CopySubresourceRegion1's CopyFlags (0 for the others) */
+} SqvfrCopyCall;
 
 /* A draw's arguments (SqvfrD3D11Observers::draw_replace, draw_call_after). */
 typedef struct SqvfrDrawCall {
@@ -284,6 +302,15 @@ typedef struct SqvfrD3D11Observers {
     void (*clear_depth)(void* context, void* dsv, uint32_t flags, float depth, uint32_t stencil);
     void (*bind)(void* context, int32_t entry, uint32_t start, uint32_t count, void* const* items, const uint32_t* first,
                  const uint32_t* num);
+    /* Appended 2026-12-07 (each null unless the mod wants it; an older mod's struct ends before them). copy: a copy
+     * (SQVFR_D3D11_COPY_*, its bit asked) before it goes on: nonzero when the mod did it itself (its own calls inside the
+     * observer go straight on), the game's call is then not passed on; 0 lets it through. copy_after: after it went on
+     * or was answered (`replaced` 1). resolve_replace: ResolveSubresource (SQVFR_D3D11_RESOLVE_SUBRESOURCE), after
+     * `resolve`: nonzero when the mod resolved in the game's place (the game's call not passed on; `resolved` still
+     * runs). */
+    int32_t (*copy)(void* context, const SqvfrCopyCall* call);
+    void (*copy_after)(void* context, const SqvfrCopyCall* call, int32_t replaced);
+    int32_t (*resolve_replace)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
 } SqvfrD3D11Observers;
 
 /* A view's pixel rect in the game's target (SqvfrHost::view_rect). */
@@ -300,6 +327,21 @@ typedef struct SqvfrGpuLoad {
     double busy, game;
 } SqvfrGpuLoad;
 
+/* A compare's numbers (SqvfrHost::compare_result; appended 2026-12-06). B / A ratios as in compare_regions' line; the
+ * luminance measures linear Rec. 709 over each region as compared (A's size). Doubles; booleans none. */
+typedef struct SqvfrCompareResult {
+    uint32_t size;
+    int32_t width, height;        /* the compared size */
+    int32_t dx, dy;               /* the best alignment */
+    double brightness;            /* mean luminance B / A */
+    double cellMedian;            /* median of the 16 x 16 cells' B / A */
+    double differingPct;          /* cells off the brightness ratio by more than `tolerance`, percent */
+    double tolerance;             /* 0.10 */
+    double meanA, meanB;          /* luminance means */
+    double p10A, p50A, p90A;      /* A's luminance percentiles */
+    double p10B, p50B, p90B;      /* B's */
+} SqvfrCompareResult;
+
 /* What NVAPI's multi-view supports on a device (SqvfrHost::nvapi_query). */
 typedef struct SqvfrNvapiSupport {
     uint32_t size;
@@ -312,7 +354,64 @@ enum {
     SQVFR_MVS_POSITION_TWINS = 0,  /* mvr_probe_position_twins */
     SQVFR_MVS_OWN_PIXEL_LOADS = 1, /* mvr_probe_own_pixel_loads */
     SQVFR_MVS_TINT_ROWS = 2,       /* mvr_probe_tint_rows */
-    SQVFR_MVS_CB_ROWS = 3          /* mvr_probe_cb_rows */
+    SQVFR_MVS_CB_ROWS = 3,         /* mvr_probe_cb_rows */
+    /* Appended 2026-12-06 (an older core ignores it: no pixel twins). Off by default. On (before the game makes its
+     * pixel shaders): every pixel shader that reads SV_Position carries its pixel-position twin
+     * (mod_multi_view.hpp kMultiViewPixelPositionTwin), which reads the remap at the pixel slot
+     * (multi_view_shaders_slots; 12 by default). */
+    SQVFR_MVS_PIXEL_POSITION_TWINS = 4,
+    /* Appended 2026-12-06 (an older core ignores it: the hooks go at the first xrCreateSession as before). Off by
+     * default. On (before multi_view_shaders_install): D3D11's device creation stays hooked past xrCreateSession for
+     * the process's life, for a game that makes the device it renders with after its first OpenXR session (Assetto
+     * Corsa through OpenComposite), so that device's shaders are seen from its creation. Before the first session every
+     * device is hooked as always; after it, only a device made by the game's own code (a module in the game's folder
+     * that is no OpenXR runtime, API layer or OpenVR shim): the runtime's devices are left alone. */
+    SQVFR_MVS_KEEP_DEVICE_HOOKS = 5,
+    /* Appended 2026-12-06 (an older core ignores it: no such twins). Off by default. On (before the game makes its pixel
+     * shaders): every pixel shader that asks a multisampled texture its size (resinfo on a Texture2DMS: GetDimensions)
+     * carries its MS-dims twin (mod_multi_view.hpp kMultiViewMsDimsTwin), which reads those sizes from the pixel slot's
+     * constant buffer instead (MultiViewPixelConstants), for a texture widened by texture_widen whose reader must see
+     * the size the game asked for. Shaders without that pattern get none. */
+    SQVFR_MVS_MS_DIMS_TWINS = 6,
+    /* Appended 2026-12-07 (an older core ignores it: such a device is seen only from its session, hooked late). Off by
+     * default. On (before multi_view_shaders_install), for a game that makes its D3D11 device before the layer is loaded
+     * (Assetto Corsa: its device first, then OpenVR -> OpenComposite -> OpenXR), whose creation no hook can see: at the
+     * install the service hooks D3D11's own CreateInputLayout, CreateVertexShader, CreatePixelShader, CreateTexture2D and
+     * CreateTexture2D1 (once, for the process's life), and the game's existing device is adopted at its first such call
+     * made by the game's own code (a module in the game's folder that is no OpenXR runtime, API layer or OpenVR shim, as
+     * with SQVFR_MVS_KEEP_DEVICE_HOOKS): from then on its shaders get their twins and its textures the texture_widen rule,
+     * as on a device hooked at its creation. Calls by the runtime, other tools or Sim-QVFR on devices not adopted go
+     * straight on. Shaders and textures made on it before that first call aren't seen. Use with
+     * SQVFR_MVS_KEEP_DEVICE_HOOKS. */
+    SQVFR_MVS_ADOPT_EXISTING_DEVICE = 7,
+    /* Appended 2026-12-07 (an older core ignores it: no shader carries the mark, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN
+     * answers 0). Off by default. On (before the game makes its shaders): every vertex and pixel shader whose creation
+     * the service examines (on a device hooked at its creation, hooked late or adopted) carries the mark
+     * mod_multi_view.hpp kMultiViewShaderSeen, so a mod can tell a shader the service saw made from one made before it
+     * hooked or adopted the device (whose twins and marks it can't have). The service's own twins don't carry it. */
+    SQVFR_MVS_MARK_SEEN = 8,
+    /* Appended 2026-12-08 (an older core ignores it: nothing written). Off by default; a developer's diagnostic. On
+     * (before the game makes its shaders): every vertex and pixel shader whose creation the service examines has its
+     * bytecode written once to <captures_dir>\shaders\vs-<hash>.dxbc or ps-<hash>.dxbc (<hash> the 16 hex digits the
+     * service's log names shaders by, mod_multi_view.hpp MultiViewShaderIdentity::hash; at most 4096 files a process; a
+     * file already there is left as it is; a failed write is skipped). SQVFR_MVS_COUNT_SHADERS_DUMPED counts them. */
+    SQVFR_MVS_DUMP_SHADERS = 9,
+    /* Appended 2026-12-08 (an older core ignores it: no such twins). Off by default. On (before the game makes its pixel
+     * shaders): every pixel shader that samples a texture it declares as a plain Texture2D is marked with those registers
+     * (mod_multi_view.hpp kMultiViewSampleScaleRegisters) and carries its sample-scale twin (kMultiViewSampleScaleTwin),
+     * which scales each such address by its register's row of the pixel slot's constant buffer
+     * (MultiViewPixelConstantsScaled), for a widened multisampled texture bound where the shader declares a Texture2D. */
+    SQVFR_MVS_SAMPLE_SCALE_TWINS = 10,
+    /* Appended 2026-12-08 (an older core ignores it: no record). Off by default. On (before the game makes its shaders):
+     * every vertex and pixel shader whose creation the service examines carries the texture registers its bytecode
+     * declares (mod_multi_view.hpp kMultiViewShaderResources). */
+    SQVFR_MVS_SHADER_RESOURCES = 11,
+    /* Appended 2026-12-08 (an older core ignores it: no echo; SQVFR_MVS_COUNT_INPUT_ECHOES answers 0). Off by default.
+     * On (before the game makes its vertex shaders): every vertex shader whose creation the service examines carries
+     * what an input-echo probe needs (mod_multi_view.hpp kMultiViewInputEchoStride, kMultiViewInputEcho,
+     * kMultiViewInputEchoStreamOut): a mod can measure whether a draw through an input layout made before the device was
+     * seen (no kMultiViewLayoutKind) reads per-instance data. Two more small shader objects a vertex shader. */
+    SQVFR_MVS_INPUT_ECHO = 12
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
 /* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
@@ -323,8 +422,74 @@ enum {
     SQVFR_MVS_COUNT_LAYOUTS_TO_CHECK = 3,        /* mvr_probe_layouts_to_check (0/1) */
     SQVFR_MVS_COUNT_LAYOUT_GENERATION = 4,       /* mvr_probe_layout_generation */
     SQVFR_MVS_COUNT_SHADER_GENERATION = 5,       /* mvr_shader_generation */
-    SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6  /* mvr_pixel_shader_generation */
+    SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6, /* mvr_pixel_shader_generation */
+    SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS = 7,    /* appended 2026-12-06: pixel shaders given a pixel-position twin */
+    /* Appended 2026-12-06 (an older core answers 0): */
+    SQVFR_MVS_COUNT_TEXTURES_WIDENED = 8,        /* textures texture_widen's rule widened (the process's) */
+    SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES = 9,     /* their extra memory, bytes (formats the core doesn't know count 0) */
+    SQVFR_MVS_COUNT_MS_DIMS_TWINS = 10,          /* pixel shaders given an MS-dims twin (SQVFR_MVS_MS_DIMS_TWINS) */
+    SQVFR_MVS_COUNT_MS_DIMS_SHADERS = 11,        /* pixel shaders seen with that pattern (kMultiViewMsDimsRegisters) */
+    /* Appended 2026-12-07 (an older core answers 0): the last session's device (multi_view_shaders_device) */
+    SQVFR_MVS_COUNT_SESSION_DEVICE = 12,         /* how it was seen: SQVFR_MVS_DEVICE_* (0: none known) */
+    SQVFR_MVS_COUNT_SESSION_DEVICE_QPC = 13,     /* when it was hooked or adopted (QueryPerformanceCounter ticks) */
+    SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS = 14, /* its vertex shaders seen since then */
+    SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS = 15,  /* its pixel shaders seen since then */
+    SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS = 16,  /* its input layouts seen since then */
+    SQVFR_MVS_COUNT_SESSION_TEXTURES = 17,       /* its CreateTexture2D(1) calls seen since then (while a rule was set) */
+    SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC = 18,  /* when texture_widen's rule first matched a creation (ticks; 0: never) */
+    SQVFR_MVS_COUNT_ADOPTION = 19,               /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: 0 not asked, 1 hooks in, 2 refused */
+    SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES = 20, /* d3d11 vtable entries another hooker had overwritten (of 5) */
+    /* Appended 2026-12-07 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN = 21, /* shaders given kMultiViewShaderSeen (SQVFR_MVS_MARK_SEEN; the process's) */
+    /* Appended 2026-12-07 (an older core answers 0): texture_widen's reportAskedDesc at the function level. At the rule's
+     * first widened creation d3d11's own ID3D11Texture2D::GetDesc / ID3D11Texture2D1::GetDesc1 functions are hooked (for
+     * the process's life; never without reportAskedDesc), so a widened texture answers the asked size however GetDesc is
+     * reached; each caller reaching the function past the texture's own vtable entry is said once in the core's log. */
+    SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK = 22,  /* 0 not asked yet, 1 hooked, 2 refused (the core's log says why) */
+    SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE = 23, /* GetDesc(1) calls on widened textures through their own vtable entry */
+    SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE = 24,    /* those that reached d3d11's function another way (answered asked) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SHADERS_DUMPED = 25,         /* bytecode files written (SQVFR_MVS_DUMP_SHADERS; the process's) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS = 26,     /* pixel shaders given a sample-scale twin (SQVFR_MVS_SAMPLE_SCALE_TWINS) */
+    SQVFR_MVS_COUNT_SAMPLE_SCALE_SHADERS = 27,   /* pixel shaders seen sampling a Texture2D (kMultiViewSampleScaleRegisters) */
+    SQVFR_MVS_COUNT_SHADER_RESOURCES = 28,       /* shaders given kMultiViewShaderResources (SQVFR_MVS_SHADER_RESOURCES) */
+    /* Appended 2026-12-08 (an older core answers 0) */
+    SQVFR_MVS_COUNT_INPUT_ECHOES = 29            /* vertex shaders given kMultiViewInputEchoStride (SQVFR_MVS_INPUT_ECHO) */
 };
+/* SQVFR_MVS_COUNT_SESSION_DEVICE's answers (appended 2026-12-07) */
+enum {
+    SQVFR_MVS_DEVICE_NONE = 0,
+    SQVFR_MVS_DEVICE_HOOKED_AT_CREATION = 1,
+    SQVFR_MVS_DEVICE_HOOKED_LATE = 2, /* at its session: what was made on it before isn't seen */
+    SQVFR_MVS_DEVICE_ADOPTED = 3      /* SQVFR_MVS_ADOPT_EXISTING_DEVICE: at the game's first call on it */
+};
+
+/* SqvfrHost::texture_widen's rule (appended 2026-12-06; sized: a side reads only what `size` covers). A creation of a
+ * texture (ID3D11Device::CreateTexture2D / ID3D11Device3::CreateTexture2D1) on a device the multi-view shader service
+ * hooked matches when it has at least `minSamples` samples, is exactly `width` x `height` (0, 0: the eye size the core
+ * last offered the game, SqvfrMod::views_offered), one array layer and one mip level, and has any of `bindAny`'s
+ * D3D11_BIND_* bits; it is then made `extraWidth` wider and `extraHeight` taller (past 16384, or refused by D3D11: made as
+ * asked, logged). The core's own creations and the mod's pass as asked. */
+typedef struct SqvfrTextureWidenRule {
+    uint32_t size;
+    uint32_t minSamples;      /* 2: multisampled only */
+    uint32_t width, height;   /* the exact size asked that is widened; 0, 0: the size last offered (views_offered) */
+    uint32_t bindAny;         /* D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL; 0xFFFFFFFF: any bind flags (a
+                                 multisampled texture always has some: D3D11 refuses one with none) */
+    uint32_t extraWidth, extraHeight; /* pixels added */
+    int32_t reportAskedDesc;  /* 1: GetDesc / GetDesc1 on a widened texture answer the size the game asked for (through
+                                 its vtable and, from 2026-12-07, at d3d11's functions: SQVFR_MVS_COUNT_GETDESC_*) */
+} SqvfrTextureWidenRule;
+
+/* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
+typedef struct SqvfrTextureWidened {
+    uint32_t size;
+    uint32_t askedWidth, askedHeight; /* what the game asked for */
+    uint32_t width, height;           /* what it got */
+    uint32_t format;                  /* DXGI_FORMAT */
+    uint32_t samples;
+} SqvfrTextureWidened;
 
 /* What the core settles at the session's start, for a mod that renders the focus views itself at the D3D12 level
  * (SqvfrFocusImages). `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents (both null in `early`).
@@ -635,6 +800,88 @@ typedef struct SqvfrHost {
      * draw them (SqvfrMod::framegen_view) only then. Any thread; the same answer for the whole launch. sqvfr::framegen_wanted
      * (mod.hpp) wraps it. A vector helper (the core making vectors from depth and camera matrices) is planned. */
     int32_t (*framegen_wanted)(void);
+
+    /* ---- Appended to ABI 1 (2026-12-06): multi-view for a game drawn as separate views ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer as without them). A mod
+     * that can't do without one sets "minSimQvfr" to the first release that has them in its mod.json. */
+
+    /* The constant buffer slots the multi-view twins read their remap from (mod_multi_view.hpp): `vertexRemapSlot` for
+     * the vertex shaders' twins (kMultiViewTwin, kMultiViewInstancedTwin; default 13, kMultiViewRemapSlot) and
+     * `pixelRemapSlot` for the pixel twins that read a remap of their own (default 12, kMultiViewPixelRemapSlot), each a
+     * D3D11 slot 0-13 the game's shaders don't declare (a shader that declares it gets no twin). Call it before
+     * multi_view_shaders_install: 1 taken; 0 refused (a slot outside 0-13, the service already installed, or twins
+     * already made), the log saying why, and the slots stay as they were. Not called: the defaults, for every twin
+     * exactly as before. sqvfr::multi_view_shaders_slots (mod.hpp) wraps it. */
+    int32_t (*multi_view_shaders_slots)(uint32_t vertexRemapSlot, uint32_t pixelRemapSlot);
+    /* For a game whose views are separate images with room for each focus view beside its eye (qvfr_separate_views
+     * with the multi-view layout: the core offers each eye an image of the outer view's shape, beside_scale times its
+     * size): where view `view` (0, 1 the eyes; 2, 3 their focus views) sits inside its own eye's image of `imageWidth`
+     * x `imageHeight`. The eye at the image's top-left, its focus view beside it from the eye's right edge, top-aligned;
+     * at the launch's sizes, or the live ones from the last qvfr_set_live_layout. `out` an out struct. 1, or 0 (`out`
+     * untouched) before qvfr_start, for a view outside 0-3, or when the game's layout isn't separate views with that
+     * room (view_rect answers the double-wide and eye-column layouts). `host` is this table.
+     * sqvfr::view_rect_in_image (mod.hpp) wraps it. */
+    int32_t (*view_rect_in_image)(const struct SqvfrHost* host, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                                  SqvfrRect* out);
+
+    /* ---- Appended to ABI 1 (2026-12-06): comparing two regions of the game's images ---- */
+
+    /* A diagnostic for a mod changing how the game draws: how alike two regions of D3D11 textures are, in the session
+     * log, without stalling the frame. Call on the thread that draws with the hooked immediate context `context`
+     * (inside your observers; d3d11_hooks_install first): region `rectA` (x, y, width, height) of `textureA` and
+     * `rectB` of `textureB` (ID3D11Texture2D*, one layer; colour formats RGBA8/BGRA8 (gamma-encoded 8-bit decoded as
+     * sRGB), R11G11B10_FLOAT, RGBA16F; multisampled ones resolved; each readable by shaders) are copied now into the
+     * core's own textures, B resampled to A's size with a linear filter (both made at most 512 pixels on their longer
+     * side, box-filtered), and read back at later polls. Then one line: "compare <tag>: <w>x<h> ..., best alignment
+     * dx,dy, brightness ratio (B / A), cell median ratio, differing <p>% of the cells (each of 16 x 16 cells whose B / A
+     * ratio is off the brightness ratio by more than 10%)". `tag` (UTF-8, may be null) names the line. 1 queued; 0 not
+     * (another context than the hooked one, no hooks, a texture or rect it can't read, or 8 compares already waiting: a
+     * counted line says so), with nothing done. `textureA` null (a poll): no compare; the reads that came back are
+     * logged, tried from the second poll after their compare on and never waiting on the GPU; returns how many. Poll
+     * once a frame while compares wait. Everything is let go at d3d11_hooks_uninstall. sqvfr::compare_regions and
+     * sqvfr::compare_regions_poll (mod.hpp) wrap it. */
+    int32_t (*compare_regions)(void* context, void* textureA, const int32_t rectA[4], void* textureB,
+                               const int32_t rectB[4], const char* tag);
+
+    /* ---- Appended to ABI 1 (2026-12-06): a compare's numbers back, and a region saved to look at ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer false). */
+
+    /* The oldest compare_regions result for `tag` that came back and wasn't taken yet, into `out` (an out struct: its
+     * `size` set by the mod; filled as far as it reaches), and taken: 1; 0 when none (not back yet, never queued, or a
+     * null tag). The service keeps the last 64 results of all tags (older ones dropped). The compare's line also gives,
+     * after the measures above, the luminance mean and 10th/50th/90th percentiles of each region as compared (linear
+     * Rec. 709, B at A's size): an exposure change reads as a clean ratio of those where the cells don't. Call on the
+     * thread that draws with the hooked context `context`, e.g. after the poll. sqvfr::compare_result (mod.hpp) wraps it. */
+    int32_t (*compare_result)(void* context, const char* tag, struct SqvfrCompareResult* out);
+    /* A diagnostic for a developer's switch only, never on by default (the project makes no captures by itself): region
+     * `rect` (x, y, width, height) of `texture` (as compare_regions reads it: multisampled resolved) saved as a PNG in
+     * captures_dir, at most 1024 pixels on its longer side (box-filtered), without stalling the frame: copied now, read
+     * back and written at a later compare_regions poll. 8-bit colour is written as it is (decoded for the filter,
+     * sRGB-encoded again); float colour tonemapped simply: each channel x / (1 + x), then sRGB-encoded. The file is
+     * "<tag>-<n>.png" (the tag's characters other than letters, digits, '-' and '_' as '_'; n counts the process's
+     * saves); one line in the log names it. At most 4 saves wait at once and 64 files are written per process. 1 queued;
+     * 0 not (as compare_regions refuses, or past those bounds: logged). sqvfr::save_region (mod.hpp) wraps it. */
+    int32_t (*save_region)(void* context, void* texture, const int32_t rect[4], const char* tag);
+
+    /* ---- Appended to ABI 1 (2026-12-06): textures created wider than the game asks ----
+     *
+     * A core older than these has a `size` that doesn't reach them (mod.hpp's wrappers answer false). */
+
+    /* For a mod that draws more into the game's own targets than the game does (a focus view beside each eye, in the
+     * same multisampled scene targets): the game's multisampled targets of one size are made wider at their creation,
+     * the game drawing and reading them at the size it asked for (its viewports; Load at integer pixels doesn't move).
+     * Needs the multi-view shader service installed with SQVFR_MVS_KEEP_DEVICE_HOOKS (the textures are seen at their
+     * creation on the devices it hooked). `rule` (sized; null clears it: creations from then on as asked) takes effect
+     * for creations from now on, any thread. 1 taken; 0 not (the log says why: no service, the option off, a rule that
+     * widens nothing). A widened texture's GetDimensions in a shader answers its real size: a reader that scales by it
+     * needs its MS-dims twin (SQVFR_MVS_MS_DIMS_TWINS). sqvfr::texture_widen (mod.hpp) wraps it. */
+    int32_t (*texture_widen)(const SqvfrTextureWidenRule* rule);
+    /* Whether `texture` (an ID3D11Texture2D* or any interface of it, e.g. a view's GetResource) was widened by the rule:
+     * 1 with its sizes in `out` (an out struct: its `size` set by the mod), else 0 (`out` untouched). Any thread.
+     * sqvfr::texture_widened (mod.hpp) wraps it. */
+    int32_t (*texture_widened)(void* texture, SqvfrTextureWidened* out);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */
@@ -870,6 +1117,16 @@ typedef struct SqvfrMod {
      * Read here, not at qvfr_set_gaze's converged centre: that centre moves with the distance found, so at a depth edge
      * the read chased its own result (0.67 <-> 2.2 m every 120-230 ms, the boxes swinging 2 degrees). */
     void (*qvfr_set_fixation_aim)(void* self, const float tan[2], int32_t valid);
+
+    /* ---- Appended to ABI 1 (2026-12-08): the periphery's size at the next start ----
+     *
+     * An older core's reading of this table stops before it: its headset menu shows no such note, nothing else
+     * changes. */
+
+    /* (query) With qvfr_live_resolution 1: the periphery's size (its resolution and the eye scale) applies only when the
+     * game next starts (a game that makes its eye targets once, at its start), while the focus sizes stay live: the
+     * headset menu says so on its resolution rows. Default 0: the periphery as live as qvfr_live_resolution says. */
+    int32_t (*qvfr_periphery_next_start)(void* self);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

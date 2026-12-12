@@ -1,0 +1,17 @@
+{
+  "settings": [
+    {
+      "type": "section",
+      "id": "focus",
+      "label": "Assetto Corsa: focus view",
+      "help": "Draws the sharp focus view in each eye's own pass (NVIDIA's multi-view rendering on RTX 20 or newer) with the game's own look. Needs Custom Shaders Patch with single-pass stereo off, and OpenComposite. Periphery resolution applies at the next race; focus size and density at once."
+    },
+    {
+      "key": "ac_w3_follow",
+      "type": "toggle",
+      "label": "Focus box follows",
+      "help": "On: the focus box goes where Sim-QVFR puts it: where you look with eye tracking, set at the distance you look at. Off: fixed straight ahead in each eye. Changes at once.",
+      "default": true
+    }
+  ]
+}

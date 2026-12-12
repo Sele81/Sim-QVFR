@@ -198,6 +198,63 @@ struct EyeTrace {
 };
 EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options = {});
 
+// add_ms_dims is for a texture made wider than the game asked (engine/texture_widen.h): a pixel shader that asks a
+// multisampled texture its size (resinfo, any return type: float, _uint, _rcpFloat, on a Texture2DMS or
+// Texture2DMSArray: HLSL's GetDimensions) and scales a coordinate by it reads the widened size and lands elsewhere
+// (Assetto Corsa's depth copy: resinfo_uint on t1, times TEXCOORD, ftoi, ldms). The twin keeps every resinfo and then
+// overwrites the components that came from the width and height with constants of the constant buffer at `cbSlot`:
+// row `firstRow + t` for texture register t holds (width, height as uint, 1 / width, 1 / height as float), each
+// return type reading its own (_uint the uints, float the uints converted, _rcpFloat the floats), through the same
+// swizzle; the other components (array size, mip count) stay as resinfo answered. sampleinfo and everything else are
+// untouched. Refused when the shader declares that constant buffer slot, or isn't a pixel shader; "no resinfo on a
+// multisampled texture" for a shader without the pattern (then `reads` 0).
+struct MsDimsOptions {
+    uint32_t cbSlot = 12;
+    uint32_t firstRow = 4;  // after the pixel-position remap's four rows (sqvfr::MultiViewPixelConstants)
+};
+struct MsDims {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int reads = 0;                  // resinfo instructions on multisampled textures (found even when refused)
+    uint32_t registers[4] = {};     // the texture registers they ask (bit t % 32 of registers[t / 32])
+    uint32_t rows = 0;              // the constant buffer's rows the twin declares (firstRow + the highest register + 1)
+};
+MsDims add_ms_dims(const uint8_t* data, size_t size, const MsDimsOptions& options = {});
+
+// add_sample_scale is for a multisampled texture made wider than the game asked (engine/texture_widen.h) that a pixel
+// shader declares as a plain Texture2D and samples by normalized coordinates (Assetto Corsa's side passes: sample_l at
+// TEXCOORD on a Texture2D the game binds a Texture2DMS view to): the hardware reads such a view as a 2D texture of the
+// REAL width, so UV 0..1 spans the room too and the eye arrives squeezed. The twin multiplies the address of every
+// sample and gather on a Texture2D register t (sample, sample_b, sample_l, sample_c, sample_c_lz, gather4, gather4_c,
+// gather4_po, gather4_po_c) by row `firstRow + t` of the constant buffer at `cbSlot` (x, y the scale; z, w 1) through a
+// temp of its own, so texel coordinates and filter weights are the asked texture's. Texel offsets (in texels) and the
+// implicit gradients follow. Refused: not a pixel shader; no such sample ("no sample on a Texture2D"); sample_d on a
+// Texture2D register (explicit gradients not scaled); a resource indexed at run time; the slot declared; an instruction
+// grown past its length field. `samples` the instructions changed (found even when refused), `registers` their
+// Texture2D registers (bit t % 32 of registers[t / 32]).
+struct SampleScaleOptions {
+    uint32_t cbSlot = 12;
+    uint32_t firstRow = 132;  // after the MS-dims rows (sqvfr::MultiViewPixelConstants: 4 + 128)
+};
+struct SampleScale {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int samples = 0;
+    uint32_t registers[4] = {};
+    uint32_t rows = 0;  // the constant buffer's rows the twin declares (firstRow + the highest register + 1)
+};
+SampleScale add_sample_scale(const uint8_t* data, size_t size, const SampleScaleOptions& options = {});
+
+// The texture registers (t#) a shader declares, any kind (dcl_resource of any dimension, raw and structured buffers),
+// and those declared Texture2DMS / Texture2DMSArray: bit t % 32 of word t / 32. `ok` false: the program couldn't be
+// walked, or declares a register past t127 or one it indexes as a range (nothing known then).
+struct ShaderResources {
+    bool ok = false;
+    uint32_t declared[4] = {};
+    uint32_t multisampled[4] = {};
+};
+ShaderResources shader_resources(const uint8_t* data, size_t size);
+
 struct OwnPixelLoads {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;
@@ -285,5 +342,32 @@ struct PositionRemap {
     int rectRow = -1, sizeRow = -1;  // -1: none
 };
 PositionRemap add_position_remap(const uint8_t* data, size_t size, const PositionRemapOptions& options = {});
+
+// What a vertex or pixel shader's bytecode does, from one walk of its instructions (sqvfr::kMultiViewFact* bits of
+// mod_multi_view.hpp: resinfo on any / on a multisampled texture, sampleinfo, samplepos, ld, ld2dms, a load with an
+// immediate texel offset, sample / gather, a pixel shader's SV_Position input; kMultiViewFactVertex for a vertex
+// shader). 0 when the bytecode can't be walked (not DXBC, no program, another stage); kMultiViewFactExamined otherwise.
+uint32_t shader_facts(const uint8_t* data, size_t size);
+
+// make_input_echo (appended 2026-12-08, Assetto Corsa's input layouts made before the layer loaded): a vertex shader
+// that writes every input the given vertex shader reads from its input layout (its input signature's elements that
+// aren't system values: SV_VertexID / SV_InstanceID come from no buffer) to an output of its own, bit for bit (`mov`),
+// element k to ECHO<k> in register k with the element's own components; for stream output (`fields`: the declaration's
+// entries in order, `stride` the bytes a vertex writes). Its input signature is the given shader's, so any input layout
+// the given shader can draw with links to it. D3D11 can't say what a layout made before its device was seen holds; drawn
+// with that layout, one vertex at instance offsets 0, 1 and 65537 and every vertex buffer slot reading a pattern, the
+// echo's three outputs differ exactly where the shader reads per-instance data (sqvfr::kMultiViewInputEcho*).
+struct InputEchoField {
+    uint32_t semanticIndex = 0;  // ECHO<semanticIndex>
+    uint8_t startComponent = 0, componentCount = 0;
+};
+struct InputEcho {
+    std::vector<uint8_t> bytecode;  // empty: nothing to echo (readsNothing) or refused (`error`)
+    std::string error;
+    bool readsNothing = false;      // a vertex shader that reads no input from its layout (only system values, or none)
+    std::vector<InputEchoField> fields;
+    uint32_t stride = 0;            // bytes per vertex streamed out
+};
+InputEcho make_input_echo(const uint8_t* data, size_t size);
 
 }  // namespace simqvfr::dxbc

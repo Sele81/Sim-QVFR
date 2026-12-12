@@ -8,6 +8,10 @@
 ;   Apps (per-user).
 ; - Optionally copies the settings of an existing portable Sim-QVFR folder (sim-qvfr.ini, profiles\, games\, sessions\), never
 ;   its program files or mods. /COPYFROM="<folder>" does the same from the command line (silent installs).
+; - Assetto Corsa's implicit OpenXR registration (src/launcher/implicit_layer.h) names this folder's
+;   layer\XR_APILAYER_SIM_qvfr.json: an update or Go back keeps that path (files are replaced in place), so it stays
+;   valid; the uninstaller takes it out first (the launcher's own --unregister-implicit, by its ledger), and the
+;   machine-wide one too when there is one (Windows asks for administrator rights for that alone).
 ; - Updates stay the launcher's own (update_check.h, install.h): the install folder is the user's own, so it can.
 ; - The uninstaller removes the program, everything an update left (update\, new files), mods\ included; it asks
 ;   whether to keep the settings and logs (sim-qvfr.ini, profiles\, games\, logs\; kept by default and in a silent
@@ -197,11 +201,38 @@ end;
 
 // After the files Setup installed are gone: everything else the program or its updates left in the install folder
 // (update\, mods\, files a later release added), all but the user's data when kept.
+// Assetto Corsa's registration of this folder's layer as an implicit OpenXR layer (src/launcher/implicit_layer.h).
+const
+  ImplicitKey = 'SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit';
+
+// Before any file goes: the launcher takes out what it registered (only values its ledger lists that still hold
+// DWORD 0), this user's always (nothing to do when there is none), the machine-wide one only when it is there.
+procedure UnregisterImplicit;
+var
+  App, Manifest: String;
+  Code: Integer;
+begin
+  App := ExpandConstant('{app}');
+  Manifest := AddBackslash(App) + 'layer\XR_APILAYER_SIM_qvfr.json';
+  if not FileExists(AddBackslash(App) + 'sim-qvfr-launcher.exe') then
+    exit;
+  if RegValueExists(HKCU, ImplicitKey, Manifest) then
+    if not Exec(AddBackslash(App) + 'sim-qvfr-launcher.exe', '--unregister-implicit', App, SW_HIDE,
+                ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Log('The implicit OpenXR registration (HKCU) was not taken out: ' + Manifest);
+  if RegValueExists(HKLM64, ImplicitKey, Manifest) then
+    if not ShellExec('runas', AddBackslash(App) + 'sim-qvfr-launcher.exe', '--unregister-implicit-machine', App, SW_HIDE,
+                     ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Log('The machine-wide implicit OpenXR registration (HKLM) was not taken out: ' + Manifest);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   App: String;
   Rec: TFindRec;
 begin
+  if CurUninstallStep = usUninstall then
+    UnregisterImplicit;
   if CurUninstallStep <> usPostUninstall then
     exit;
   App := ExpandConstant('{app}');

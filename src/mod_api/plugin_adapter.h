@@ -50,6 +50,7 @@ public:
     void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool gazeSample) override;
     void qvfr_set_live_layout(const Views4Layout& live) override;
     bool qvfr_live_resolution() const override;
+    bool qvfr_periphery_next_start() const override;
     void qvfr_set_live(double focusFraction, double focusFractionY, double cullScale, bool gaze) override;
     void qvfr_set_focus_mask(bool on, const FocusArea& area, int marginTexels) override;
     void qvfr_set_focus_visible(const float (&visible)[4]) override;

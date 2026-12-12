@@ -296,6 +296,35 @@ void c_bind(void* c, int32_t e, uint32_t start, uint32_t count, void* const* ite
                       reinterpret_cast<const UINT*>(first), reinterpret_cast<const UINT*>(num));
 }
 
+CopyCall copy_of(const SqvfrCopyCall* call) {
+    SqvfrCopyCall s = {};  // (as far as the core's own size reaches)
+    std::memcpy(&s, call, call->size < sizeof s ? call->size : sizeof s);
+    CopyCall cc;
+    cc.entry = static_cast<Entry>(s.entry);
+    cc.dst = static_cast<ID3D11Resource*>(s.dst);
+    cc.dstSub = s.dstSub;
+    cc.dstX = s.dstX;
+    cc.dstY = s.dstY;
+    cc.dstZ = s.dstZ;
+    cc.src = static_cast<ID3D11Resource*>(s.src);
+    cc.srcSub = s.srcSub;
+    cc.box = static_cast<const D3D11_BOX*>(s.box);
+    cc.flags = s.flags;
+    return cc;
+}
+int32_t c_copy(void* c, const SqvfrCopyCall* call) {
+    return modObservers.copy(static_cast<ID3D11DeviceContext*>(c), copy_of(call)) ? 1 : 0;
+}
+void c_copy_after(void* c, const SqvfrCopyCall* call, int32_t replaced) {
+    modObservers.copy_after(static_cast<ID3D11DeviceContext*>(c), copy_of(call), replaced != 0);
+}
+int32_t c_resolve_replace(void* c, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t f) {
+    return modObservers.resolve_replace(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(dst), dstSub,
+                                        static_cast<ID3D11Resource*>(src), srcSub, static_cast<DXGI_FORMAT>(f))
+               ? 1
+               : 0;
+}
+
 }  // namespace
 
 bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& observers) {
@@ -327,6 +356,9 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
     o.clear_target = observers.clear_target ? c_clear_target : nullptr;
     o.clear_depth = observers.clear_depth ? c_clear_depth : nullptr;
     o.bind = observers.bind ? c_bind : nullptr;
+    o.copy = observers.copy ? c_copy : nullptr;
+    o.copy_after = observers.copy_after ? c_copy_after : nullptr;
+    o.resolve_replace = observers.resolve_replace ? c_resolve_replace : nullptr;
     return fn(context, wanted, &o) != 0;
 }
 bool retarget(ID3D11DeviceContext* context) { return SQVFR_CALL(d3d11_hooks_retarget, 0, context) != 0; }

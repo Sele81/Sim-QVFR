@@ -19,6 +19,7 @@
 #include "probe/pix_capture.h"
 #include "xr.h"
 #include "layer/xr_clock.h"
+#include "layer/implicit_start.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
 
@@ -214,18 +215,19 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         std::strcmp(layerInfo->nextInfo->layerName, kLayerName) != 0)
         return XR_ERROR_INITIALIZATION_FAILED;
     instanceReachedLayer = true;
-    // This layer's node, with the layers the launcher asked it to chain (SIM_QVFR_CHAIN) linked below it.
-    const XrApiLayerNextInfo* own = chain_layers_below(layerInfo->nextInfo);
     XrApiLayerCreateInfo nextLayerInfo = *layerInfo;
-    nextLayerInfo.nextInfo = own->next;
-    PFN_xrGetInstanceProcAddr gipa = own->nextGetInstanceProcAddr;
-    // Registered as an implicit layer, so it loads into every OpenXR app: stay silent and
-    // pass-through everywhere except a supported game (src/games).
+    // Registered as an implicit layer, so it loads into every OpenXR app: stay silent and pass-through everywhere except
+    // a supported game (src/games), before anything of ours runs (the chain below logs and loads other layers' DLLs).
     const games::GameInfo* thisGame = games::current_game();
     if (!thisGame) {
-        next = Dispatch{gipa};
-        return own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+        next = Dispatch{layerInfo->nextInfo->nextGetInstanceProcAddr};
+        nextLayerInfo.nextInfo = layerInfo->nextInfo->next;
+        return layerInfo->nextInfo->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     }
+    // This layer's node, with the layers the launcher asked it to chain (SIM_QVFR_CHAIN) linked below it.
+    const XrApiLayerNextInfo* own = chain_layers_below(layerInfo->nextInfo);
+    nextLayerInfo.nextInfo = own->next;
+    PFN_xrGetInstanceProcAddr gipa = own->nextGetInstanceProcAddr;
     // Quad views offered to the game (GameFeatures::quadViewsOffer, offered_quad.cpp): the launcher listed
     // XR_VARJO_quad_views in this launch's manifest; when the game enables it and the runtime doesn't offer it, it is
     // this layer's alone, taken off what goes down. The runtime asked itself past the layers between (as native quad views
@@ -549,6 +551,9 @@ xrNegotiateLoaderApiLayerInterface(const XrNegotiateLoaderInfo* loaderInfo, cons
         loaderInfo->minInterfaceVersion > XR_CURRENT_LOADER_API_LAYER_VERSION ||
         loaderInfo->maxInterfaceVersion < XR_CURRENT_LOADER_API_LAYER_VERSION)
         return XR_ERROR_INITIALIZATION_FAILED;
+    // A game another program starts (Assetto Corsa from Content Manager): the layer makes the launcher's context itself,
+    // before the first log line and before anything reads the SIM_QVFR_* variables (layer/implicit_start.h).
+    simqvfr::layer::implicit::run();
     request->layerInterfaceVersion = XR_CURRENT_LOADER_API_LAYER_VERSION;
     request->layerApiVersion = XR_API_VERSION_1_0;
     request->getInstanceProcAddr = &simqvfr::layer::Guarded<&simqvfr::layer::layerGetInstanceProcAddr>::call;

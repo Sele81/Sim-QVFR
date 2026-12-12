@@ -21,7 +21,7 @@ using Microsoft::WRL::ComPtr;
 
 // d3d11.h order: IUnknown 3 + ID3D11DeviceChild 4, then ID3D11DeviceContext's own.
 constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 57, 14, 48, 41,
-                                      42, 38, 50, 53, 7, 16, 71, 124, 8, 67, 110};
+                                      42, 38, 50, 53, 7, 16, 71, 124, 8, 67, 110, 47, 46, 115};
 constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTargetsAndUnorderedAccessViews",
                                          "DrawIndexed",          "Draw",
                                          "DrawIndexedInstanced", "DrawInstanced",
@@ -36,7 +36,9 @@ constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTar
                                          "ClearDepthStencilView", "VSSetConstantBuffers",
                                          "PSSetConstantBuffers", "CSSetConstantBuffers",
                                          "CSSetConstantBuffers1", "PSSetShaderResources",
-                                         "CSSetShaderResources", "ClearState"};
+                                         "CSSetShaderResources", "ClearState",
+                                         "CopyResource",         "CopySubresourceRegion",
+                                         "CopySubresourceRegion1"};
 constexpr int kFunctions = 4;  // per entry: LMU's measurements found 4 on WARP and an RTX 5070 Ti
 
 struct Functions {
@@ -124,6 +126,26 @@ struct Detours {
                     replaced = g.observers.dispatch_replace(context, std::get<0>(args), std::get<1>(args), std::get<2>(args));
                 }
             }
+            if constexpr (E == kResolveSubresource) {
+                if (g.observers.resolve_replace) {
+                    const auto args = std::make_tuple(a...);
+                    replaced = g.observers.resolve_replace(context, std::get<0>(args), std::get<1>(args),
+                                                           std::get<2>(args), std::get<3>(args), std::get<4>(args));
+                }
+            }
+            if constexpr (E == kCopyResource || E == kCopySubresourceRegion || E == kCopySubresourceRegion1) {
+                if (g.observers.copy || g.observers.copy_after) {
+                    const CopyCall cc = copy_call<E>(a...);
+                    if (g.observers.copy)
+                        replaced = g.observers.copy(context, cc);
+                    if (!replaced)
+                        real(context, a...);
+                    if (g.observers.copy_after)
+                        g.observers.copy_after(context, cc, replaced);
+                    --depth;
+                    return;
+                }
+            }
             if (!replaced)
                 real(context, a...);
             if constexpr (E == kResolveSubresource) {
@@ -201,6 +223,31 @@ struct Detours {
             d.startInstance = std::get<3>(args);
         }
         return d;
+    }
+
+    // A copy's arguments (CopyResource: dst, src; CopySubresourceRegion: dst, sub, x, y, z, src, sub, box; the 1 form
+    // with its flags last).
+    template <Entry X>
+    static CopyCall copy_call(A... a) {
+        const auto args = std::make_tuple(a...);
+        CopyCall cc;
+        cc.entry = X;
+        if constexpr (X == kCopyResource) {
+            cc.dst = std::get<0>(args);
+            cc.src = std::get<1>(args);
+        } else {
+            cc.dst = std::get<0>(args);
+            cc.dstSub = std::get<1>(args);
+            cc.dstX = std::get<2>(args);
+            cc.dstY = std::get<3>(args);
+            cc.dstZ = std::get<4>(args);
+            cc.src = std::get<5>(args);
+            cc.srcSub = std::get<6>(args);
+            cc.box = std::get<7>(args);
+            if constexpr (X == kCopySubresourceRegion1)
+                cc.flags = std::get<8>(args);
+        }
+        return cc;
     }
 
     // Any draw's arguments, with its entry (indirect: the buffer and offset, counts 0; DrawAuto: none).
@@ -392,6 +439,13 @@ void* detour_for(int e, int n) {
         case kCSSetShaderResources:
             return Detours<kCSSetShaderResources, UINT, UINT, ID3D11ShaderResourceView* const*>::get(n);
         case kClearState: return Detours<kClearState>::get(n);
+        case kCopyResource: return Detours<kCopyResource, ID3D11Resource*, ID3D11Resource*>::get(n);
+        case kCopySubresourceRegion:
+            return Detours<kCopySubresourceRegion, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT,
+                           const D3D11_BOX*>::get(n);
+        case kCopySubresourceRegion1:
+            return Detours<kCopySubresourceRegion1, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT,
+                           const D3D11_BOX*, UINT>::get(n);
         default: return nullptr;
     }
 }

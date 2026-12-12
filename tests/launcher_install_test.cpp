@@ -936,6 +936,29 @@ int SIM_QVFR_TEST_MAIN() {
                                  m, error) && m.updatesRepo.empty(),
               "community updates: a first-party mod's come from Sim-QVFR's releases only");
 
+        // "experimental" (appended to mod.json, optional): true marks the mod and its game; anything else is no marker
+        // and never a reason to refuse the manifest (older launchers ignore the field).
+        {
+            const std::string head = R"({"id":"demo","version":"0.1.0","dll":"demo.dll","source":"https://github.com/someone/demo-mod","license":"MIT")";
+            simqvfr::launcher::ModEntry e;
+            check(simqvfr::launcher::parse_mod_manifest(head + R"(,"experimental":true})", e, error) && e.experimental,
+                  "mod.json experimental: true marks it");
+            e = {};
+            check(simqvfr::launcher::parse_mod_manifest(head + R"(,"experimental":"yes"})", e, error) && !e.experimental,
+                  "mod.json experimental: not true: no marker, the manifest still reads");
+            e = {};
+            check(simqvfr::launcher::parse_mod_manifest(head + "}", e, error) && !e.experimental, "mod.json experimental: absent: none");
+            // Assetto Corsa's mod as built: experimental, its own version and floor, its game.
+            wchar_t self[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, self, MAX_PATH);
+            std::string text;
+            e = {};
+            const bool read = read_file((fs::path(self).parent_path() / L"mods" / L"ac" / L"mod.json").wstring(), text);
+            check(read && simqvfr::launcher::parse_mod_manifest(text, e, error) && e.id == L"ac" && e.experimental &&
+                      !e.minSimQvfr.empty() && e.games.size() == 1 && e.games[0] == L"ac" && e.version != L"dev" &&
+                      text.find("\"description\"") != std::string::npos,
+                  "mod.json experimental: Assetto Corsa's mod is marked experimental, with its version, floor and description");
+        }
         const std::string dl = "https://github.com/someone/demo-mod/releases/download/";
         check(community_download(dl + "v0.2.0/community-demo-beta-0.2.0.zip", L"someone/demo-mod") &&
                   !community_download(dl + "v0.2.0/../x.zip", L"someone/demo-mod") &&

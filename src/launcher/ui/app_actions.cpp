@@ -16,6 +16,7 @@
 #include "../preflight.h"
 #include "../report.h"
 #include "../game_tabs.h"
+#include "../implicit_layer.h"
 #include "../settings.h"
 #include "../safe_mode.h"
 #include "../session_history.h"
@@ -186,8 +187,12 @@ void push_live() {
     const std::wstring running = running_live_ini(runtime_info_path());
     if (running.empty() || !save_live_settings(running, app.s))
         return;
-    // QVFR resolution applies live up to the launch size; more at the next launch.
-    app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path())) ? Live::Applied : Live::NextLaunch;
+    // QVFR resolution applies live up to the launch size; more at the next launch (and the periphery's at the next start
+    // for a game that makes its eye images once per start: GameFeatures::peripheryNextStart).
+    app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path()),
+                           !games::launcher_game().features.peripheryNextStart)
+                   ? Live::Applied
+                   : Live::NextLaunch;
 }
 
 // The ini's bytes: follow_ini compares them, not the write time, which can miss a change (a read between
@@ -511,7 +516,7 @@ std::vector<FocusStop> drawn_order(bool panel = false, const std::vector<Hit>& h
         // (a panel's ✕ and its Done: one control, two stops, Done its option 1)
         const bool several = h.id == kCardMenu || h.id == kMore || h.id == kHotkeyKey || h.id == kHotkeyPad ||
                              h.id == kPanelClose || h.id == kModDetailClose ||
-                             h.id == kCheckFix || h.id == kCheckOff || h.id == kGameShown ||
+                             h.id == kCheckFix || h.id == kCheckOff || h.id == kImplicitAction || h.id == kGameShown ||
                              h.id == kColorGame || h.id == kColorPreset ||
                              h.id == kOverviewCard || (h.id >= kProfileUse && h.id <= kProfileRevert);
         // A layer's switch and moves: one stop, the list (the arrows pick a row, Space and Ctrl+arrows act on it).
@@ -562,6 +567,14 @@ void start_launch();
 void launch() {
     if (!game_available(games::launcher_game())) {  // a nightly with no game mod installed yet: Choose games
         open_game_picker();
+        return;
+    }
+    // A game another program starts (Content Manager): nothing to launch from here (implicit_layer.h); the button is
+    // Set up, and opens the card that enables it.
+    if (games::launcher_game().externalStart) {
+        jump_to({tr(L"Sim-QVFR for Assetto Corsa"),
+                 trf(L"Start {game} from Content Manager", {{L"game", games::launcher_game().shortName}}), Pane::Game});
+        InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
     }
     if (!app.iniFound) {

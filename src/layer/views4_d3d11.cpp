@@ -17,6 +17,7 @@
 #include "quad/compositor.h"
 #include "quad/even_rect.h"
 #include "quad/focus_turn.h"
+#include "quad/fov_crop.h"
 #include "quad/helmet.h"
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
@@ -661,6 +662,55 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     return true;
 }
 
+// A crop asked tighter than the one the game renders with (live_ini.cpp crop_shown_apply: Assetto Corsa, whose crop
+// waits for its next race): each composed eye submitted as its part inside the crop shown now, with the FOV that part
+// covers (fov_crop.h shown_rect, rounded inward, nothing stretched), so the runtime shows nothing past it, as it shows
+// nothing past a crop the game rendered. The composed image is the same; colour correction and sharpening as before.
+// Not with the helmet on: its shell is drawn past the launch's crop and stays as it is (the asked crop shows at the next
+// race). experiment.cropMasked is never set for any other game: nothing changes there.
+void v4d3d11_crop_mask(std::vector<XrCompositionLayerProjectionView>& copy, bool helmetOn) {
+    static FovCrop said;
+    static bool saidHelmet = false, saidOn = false;
+    if (!experiment.cropMasked || copy.size() < 2) {
+        saidOn = false;
+        return;
+    }
+    const FovCrop launch = experiment.crop(), shown = experiment.crop_shown();
+    if (helmetOn) {
+        if (!saidHelmet)
+            log_line("views4 d3d11: the asked FOV crop isn't masked live with the helmet on (its shell covers past the "
+                     "launch's crop as before); it applies at the next race");
+        saidHelmet = true;
+        return;
+    }
+    saidHelmet = false;
+    ShownRect rects[2];
+    for (uint32_t v = 0; v < 2; ++v) {
+        float image[4], view[4];
+        fov_tangents(copy[v].fov, image);
+        shown_tangents(image, launch, shown, static_cast<int>(v), view);
+        const XrRect2Di r = copy[v].subImage.imageRect;
+        rects[v] = shown_rect(image, r.extent.width, r.extent.height, view);
+        if (rects[v].w <= 0 || rects[v].h <= 0)
+            return;  // nothing left (never with kCropMax): as composed
+    }
+    for (uint32_t v = 0; v < 2; ++v) {
+        XrRect2Di& r = copy[v].subImage.imageRect;
+        r.offset.x += rects[v].x;
+        r.offset.y += rects[v].y;
+        r.extent = {rects[v].w, rects[v].h};
+        copy[v].fov = tangents_fov(rects[v].tan);
+    }
+    if (!saidOn || shown.top != said.top || shown.bottom != said.bottom || shown.outer != said.outer ||
+        shown.inner != said.inner) {
+        logf("views4 d3d11: the asked FOV crop shown as a mask: eye 0 submitted as %dx%d at %d,%d of its composed image, "
+             "eye 1 %dx%d at %d,%d",
+             rects[0].w, rects[0].h, rects[0].x, rects[0].y, rects[1].w, rects[1].h, rects[1].x, rects[1].y);
+        said = shown;
+        saidOn = true;
+    }
+}
+
 // focus_layer, for a frame with four views (under v4d3d11.mutex and quad.mutex): each focus view drawn texel for
 // texel into the focus chain, its feather in alpha, and `focus` pointed at them with the focus cameras' poses and
 // FOVs; `copy` (the periphery) keeps the game's own images, cut to the outer views as rendered, with their FOV (never
@@ -1143,6 +1193,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         copy[v].subImage.imageRect = {{slices ? 0 : static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
         copy[v].subImage.imageArrayIndex = slices ? v : 0;
     }
+    v4d3d11_crop_mask(copy, helmet.on);
     return true;
 }
 

@@ -132,6 +132,9 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
         error = L"mod.json's patchesGameCode isn't true or false";
         return false;
     }
+    // A marker only, never a reason to refuse the manifest.
+    const json::Value* experimental = root.find("experimental");
+    mod.experimental = experimental && experimental->type == json::Value::Type::Bool && experimental->boolean;
     mod.abi = 0;
     if (const json::Value* abi = root.find("abi"); abi && abi->type == json::Value::Type::Number &&
                                                    abi->text.size() <= 4 && abi->text.find_first_not_of("0123456789") == std::string::npos)

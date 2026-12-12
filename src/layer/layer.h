@@ -36,6 +36,11 @@ XrResult XRAPI_CALL layerSuggestInteractionProfileBindings(XrInstance instance,
 XrResult XRAPI_CALL layerAttachSessionActionSets(XrSession session, const XrSessionActionSetsAttachInfo* info);
 void gaze_attach_alone(XrSession session);
 XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event);
+// The sessions alive and attached, for the interaction profile changes layerPollEvent lets through (xrCreateSession,
+// xrDestroySession, a successful xrAttachSessionActionSets by the game or gaze_attach_alone).
+void profile_events_session_created(XrSession session);
+void profile_events_session_destroyed(XrSession session);
+void profile_events_attached(XrSession session);
 XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo* info);
 
 // gaze.cpp

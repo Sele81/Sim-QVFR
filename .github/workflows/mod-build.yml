@@ -26,7 +26,7 @@ on:
       mod:
         description: The mod to build
         type: choice
-        options: [scs, xplane, ace, lmu, rf2, acc]
+        options: [scs, xplane, ace, lmu, rf2, acc, ac]
         required: true
       ref:
         description: The branch, tag or commit to build
@@ -69,7 +69,7 @@ jobs:
           INPUT_MOD: ${{ inputs.mod }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $folders = @{ scs = 'scssoftware'; xplane = 'xplane'; ace = 'ace'; lmu = 'lmu'; rf2 = 'rf2'; acc = 'acc' }
+          $folders = @{ scs = 'scssoftware'; xplane = 'xplane'; ace = 'ace'; lmu = 'lmu'; rf2 = 'rf2'; acc = 'acc'; ac = 'ac' }
           if ($env:EVENT -eq 'push') {
             if ($env:TAG -notmatch '^ci-mod-([a-z0-9]+)-v(\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?)$') { throw "The tag $env:TAG isn't ci-mod-<id>-v<version>" }
             $mod = $Matches[1]; $tagVersion = $Matches[2]

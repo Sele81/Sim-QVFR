@@ -325,6 +325,17 @@ try {
         $from = if ($source -like 'build\Release\*') { Join-Path $releaseFolder $source.Substring(14) } else { Join-Path $work $source }
         Copy-Item -LiteralPath $from -Destination (Join-Path $stage $files[$source])
     }
+    # The players' guides (docs\guides\*.md), beside the launcher in docs\guides\: the launcher's cards open the
+    # package's own copy before GitHub's (src/launcher/preflight.h local_guide; a game's guide that isn't on GitHub's
+    # main branch yet, Assetto Corsa's, would be a 404 there). The ones the cards open must be there.
+    $guidesStaged = Join-Path $stage 'docs\guides'
+    New-Item -ItemType Directory -Path $guidesStaged | Out-Null
+    $guides = @(Get-ChildItem -LiteralPath (Join-Path $work 'docs\guides') -Filter '*.md' -File)
+    foreach ($needed in @('assetto-corsa.md')) {
+        if (-not ($guides | Where-Object { $_.Name -eq $needed })) { throw "docs\guides\$needed is missing: the launcher's card opens it" }
+    }
+    foreach ($guide in $guides) { Copy-Item -LiteralPath $guide.FullName -Destination (Join-Path $guidesStaged $guide.Name) }
+    Write-Host "  guides: $($guides.Count) in docs\guides"
     # Sim-QVFR's own game mods, each from this build (mods\<id>\, src/mod_api).
     $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json', 'mods\scs\layout.json',
                         'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json', 'mods\xplane\layout.json',
@@ -332,7 +343,8 @@ try {
                         'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json', 'mods\lmu\layout.json',
                         'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json',
                         'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json',
-                        'mods\acc\settings.json')
+                        'mods\acc\settings.json',
+                        'mods\ac\sim-qvfr-ac.dll', 'mods\ac\mod.json', 'mods\ac\settings.json')
     foreach ($file in $firstPartyMods) {
         $target = Join-Path $stage $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null

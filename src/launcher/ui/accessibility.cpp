@@ -22,6 +22,7 @@
 #include <ole2.h>
 #include <UIAutomation.h>
 
+#include "../../games/game.h"
 #include "window_state.h"
 #include "controls.h"
 
@@ -155,7 +156,9 @@ std::wstring own_name(const Hit& h) {
     case kProfileMenu: return tr(L"Profile menu");
     case kThemeToggle: return tr(L"Theme");
     case kLanguage: return tr(L"Language");
-    case kLaunch: return trf(L"Launch {game}", {{L"game", game_name()}});
+    case kLaunch:
+        return games::launcher_game().externalStart ? trf(L"Set up {game}", {{L"game", game_name()}})
+                                                    : trf(L"Launch {game}", {{L"game", game_name()}});
     case kVersion: return tr(L"About Sim-QVFR");
     case kSettings: return tr(L"Settings");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");

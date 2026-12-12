@@ -15,6 +15,7 @@
 // eyes' post-processing reads only their own corner of the targets.
 #pragma once
 
+#include "../../engine/image_compare.h"
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -322,18 +323,8 @@ ID3D11Texture2D* mvr_focus_image(int eye, unsigned long long& composites);
 // (the game's final blit replayed, its overlays doubled into it): that region of the target.
 bool mvr_focus_final(int eye, unsigned& x, unsigned& y, unsigned& width, unsigned& height);
 
-struct MvrComparison {
-    bool ok = false;
-    int shiftX = 0, shiftY = 0;  // b's offset that matches a best (b(x + dx, y + dy) ~ a(x, y)); 0, 0: aligned
-    double meanDiff = 0;         // mean |luminance a - b| at that offset, over mean luminance a
-    double brightness = 0;       // mean luminance b / a
-    double cellMedian = 0;       // median over 16 x 16 cells of b / a
-    double differingPct = 0;     // pixels whose luminance differs by more than 10%
-    // mvr_compare_bgra8 only, at that offset: the largest and mean colour-channel difference (of 255), and the pixels
-    // with a channel more than 4 off.
-    int maxByte = 0;
-    double meanByte = 0, bytesOverPct = 0;
-};
+// The measures (engine/image_compare.h, where they moved from here unchanged).
+using MvrComparison = simqvfr::ImageComparison;
 // a and b: RGBA16F as halves, w x h each; b searched +-range pixels for the best alignment (on every 4th pixel).
 MvrComparison mvr_compare(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, unsigned w, unsigned h,
                           int range = 4);

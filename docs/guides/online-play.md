@@ -27,6 +27,7 @@ still installed, always stays off with this option on.
 
 ## The other games
 
-Assetto Corsa EVO, Assetto Corsa Competizione, X-Plane 12, American Truck Simulator and Euro Truck Simulator 2 have no
+Assetto Corsa, Assetto Corsa EVO, Assetto Corsa Competizione, X-Plane 12, American Truck Simulator and Euro Truck
+Simulator 2 have no
 online option in the launcher. If you play them online with Sim-QVFR running, you do so at your own risk: a game or
 multiplayer service may kick or ban you, and Sim-QVFR makes no promise that it won't.

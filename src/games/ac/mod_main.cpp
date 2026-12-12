@@ -1,0 +1,528 @@
+// sim-qvfr-ac.dll: Sim-QVFR's own mod for Assetto Corsa (acs.exe, D3D11, VR through OpenVR -> OpenComposite -> OpenXR),
+// built with the mod SDK alone (mod_api.h, mod.hpp) like any community mod: it reaches the core only through the host
+// table. Stage W0 of its QVFR, "widened MSAA buffers only" (mod_w0.h): the layer offers the game the periphery's eye
+// size (qvfr_focus_own_targets) and the game renders each eye exactly as it natively would at that size; only its
+// eye-size multisampled textures are created wider (the room a focus view will take); the headset shows the eyes as the
+// game drew them (no atlas: nothing composed). The multi-view shader service is installed with device creation kept
+// hooked, its twins at slots 8 and 9 (counted, not bound), the MS-dims twins swapped in for the game's readers of a
+// widened texture's size, asked-size copies for the game's shaders the service never saw made (its seen marks), and the
+// game's copies and resolves between a widened texture and one of the asked size done on the eye's part (D3D11 drops
+// them). The log-only probe (mod_probe.h) stays as a diagnostic: its first frames off by default
+// (ac_probe), two driving frames described by default (ac_probe_at, an ini-only key: "600,1500" unless set; "none" for
+// none). [mod_ac] keys: settings.json.
+//
+// Stage W1 (0.4.0, ac_w1, default 0; mod_w1_logic.h): every scene draw into the widened targets also draws a second view
+// into the room beside the eye (NVIDIA's multi-view rendering through the twins at vertex slot 8, or instancing), with
+// the eye's own camera, checked against the eye's part; the eye's part, and the headset, stay as W0's (stock).
+//
+// Stage W3 (0.6.0, ac_w3 with ac_w2, default 0; mod_w3_logic.h): the box follows the core's every frame (gaze and
+// convergence), the focus view's size follows the headset menu live (qvfr_live_resolution 1) inside a room sized once,
+// and W3's compares judge what the player sees.
+//
+// Stage W4 (0.7.0, ac_w4 with ac_w2, default 0; mod_w4_logic.h): the focus picture by the game's own post-processing
+// replayed on the focus view (each eye's post passes recognised, their pixel shaders run again at the focus view's size
+// with the eye's glare, exposure and dither), W3's transfer only where the chain isn't the known one.
+//
+// 0.8.0: W4's passes recognised by their structure where the shaders aren't the known ones (proven by a replay check
+// before they're shown), the game's ResolveSubresource taken as the resolve, every fall-back reason counted; W3's focus
+// compare tells detail from look. Stage W5 (ac_w5, default 0; mod_w5_logic.h): instancing ready for the headset: what it
+// can't double redrawn for the second view, every scene draw counted by kind and way, the ones left to the eye alone
+// named, the backend A/B (ac_w5_ab_frames) and the same-session fallback test (ac_w5_refuse_after).
+//
+// 0.8.1: input layouts the game made before the layer loaded measured (mod_layout_probe.h, the core's input echoes:
+// ac_w5_layout_probe, on with ac_w5): a per-vertex one doubles by instancing instead of being redrawn; the redrawn draws
+// counted by reason; the refusal test's frame with the A/B said; W3's focus compare's mean told detail from look (with
+// the interior's signed offset beside it); the box's latency logged (ac_w3_box_at_eye, default 0: take the box again at
+// the first eye's scene start when a newer locate came).
+//
+// 0.9.0, release preparation: the shipped behaviour by default with a clean [mod_ac] (W2..W5 on: the focus view drawn
+// with the eye by multi-view, NVIDIA's or instancing, the box following, live sizes, the game's post replayed, the
+// instancing fallback ready; ac_w3_box_at_eye 1); every stage switch an ini-only developer override; the player's page
+// (settings.json) only "Focus box follows"; the self-checks, summaries, verdicts, A/B frames, GPU timings, the probe's
+// described frames and the saves off unless ac_checks=1 (or their own keys), a health line instead; the setups it can't
+// run on refused before QVFR starts (no CSP, CSP's single-pass stereo, no multi-view service) and a session given up when
+// its targets weren't widened or nothing composed (mod_release_logic.h), each with "Sim-QVFR is off" and one log line;
+// W3's judge in linear light, the look's offset and the seam beyond detail (mod_w3_logic.h).
+//
+// Stage W2 (0.5.0, ac_w2, default 0; mod_w2_logic.h): that second view is the FOCUS VIEW (the eye's camera, its projection
+// narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
+// of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
+// record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
+#include <atomic>
+#include <cmath>
+#include <cstring>
+
+#include <windows.h>
+#include <d3d11.h>
+#include <shlobj.h>
+
+#include "mod.hpp"
+#include "mod_hooks.h"
+#include "mod_probe.h"
+#include "mod_release_logic.h"
+#include "mod_w0.h"
+
+namespace {
+
+constexpr const char* kGameId = "ac";
+constexpr const char* kVersion = "0.9.3";
+// The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
+// slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
+// both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
+constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
+// 0.9.0: the ini-only developer keys of [mod_ac] (settings.json shows only ac_w3_follow): named in the start line when
+// the ini sets them, so a support log says the launch wasn't the shipped one.
+constexpr const char* kDeveloperKeys[] = {
+    "ac_checks", "ac_widen", "ac_room_percent", "ac_widen_report_asked", "ac_unseen_copy", "ac_widen_any_bind",
+    "ac_copy_fix", "ac_depth_copy_fix", "ac_stretch_measure", "ac_sample_scale", "ac_sample_scale_fail",
+    "ac_dump_shaders", "ac_save", "ac_probe", "ac_probe_frames", "ac_probe_every", "ac_probe_at", "ac_w1",
+    "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
+    "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
+    "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
+    "ac_without_csp"};
+
+// Each entry the core calls is wrapped: nothing thrown crosses the ABI.
+template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
+    try {
+        f();
+    } catch (...) {
+        if (host && host->log) {
+            const std::string line = std::string("ac: an exception in ") + where + ": ignored";
+            host->log(SQVFR_LOG_INFO, line.c_str());
+        }
+    }
+}
+
+// ---- 0.9.0: the setup checks before QVFR starts (mod_release_logic.h) ----
+
+// The process is the game (acs.exe): the checks read the game's folder (a test program isn't the game).
+bool is_game_process(std::wstring* folder) {
+    wchar_t path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return false;
+    std::wstring p(path, n);
+    const size_t slash = p.find_last_of(L"\\/");
+    if (folder)
+        *folder = slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+    const std::wstring name = slash == std::wstring::npos ? p : p.substr(slash + 1);
+    return _wcsicmp(name.c_str(), L"acs.exe") == 0;
+}
+
+// CSP's setup (csp_setup.h, shared with the launcher's card).
+acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) { return acmod::read_csp_setup(game, userFile); }
+
+// The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
+bool core_has_w0(const SqvfrHost* h) {
+    return h && h->size >= offsetof(SqvfrHost, texture_widened) + sizeof(h->texture_widened) && h->texture_widen &&
+           h->texture_widened && h->d3d11_hooks_install && h->d3d11_hooks_uninstall && h->d3d11_hooks_rescan;
+}
+
+class AssettoCorsa final : public sqvfr::Mod {
+public:
+    explicit AssettoCorsa(const SqvfrHost* host) : host_(host), probe_(host), w0_(host) {}
+
+    // QVFR (W0): on with a core that has the entries it needs, else the game as stock.
+    int32_t has_qvfr() override { return core_has_w0(host_) ? 1 : 0; }
+    // Composed by the D3D11 compositor, as separate views (one image per eye, submitted full-rect by OpenComposite), the
+    // focus views the mod's own images: the layer offers the periphery's size alone. W0/W1 hand no atlas (null each
+    // frame): the headset shows the two eyes as the game drew them. W2 (ac_w2) hands the four views and their record.
+    int32_t qvfr_composable() override { return 0; }
+    int32_t qvfr_compose_d3d11() override { return 1; }
+    int32_t qvfr_separate_views() override { return 1; }
+    int32_t qvfr_focus_own_targets() override { return 1; }
+    void* qvfr_views_atlas_rects(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) override {
+        void* atlas = nullptr;
+        safely(host_, "qvfr_views_atlas_rects", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                atlas = w0_.w2_atlas(eyes, rects, uv);
+        });
+        return atlas;
+    }
+    // The atlas's cell (0.9.1): W2's atlas is two cells wide and high, each view's region inside one, held at the
+    // largest focus view the room takes. The core's focus layer (a test's [experiment] focus_layer=1 only for this game
+    // in 2.0.3) reads it to know a scene atlas and to size the focus views' own swapchain once; the run report names it
+    // (output 0: no VRAM census).
+    void qvfr_target_sizes(int32_t (&render)[2], int32_t (&output)[2]) override {
+        render[0] = render[1] = output[0] = output[1] = 0;
+        safely(host_, "qvfr_target_sizes", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                w0_.w2_atlas_cell(render);
+        });
+    }
+    bool qvfr_take_frame(SqvfrViews4Frame& frame) override {
+        bool ok = false;
+        safely(host_, "qvfr_take_frame", [&] { ok = w0Attached_ && w0_.w2_settings().on && w0_.w2_take_frame(frame, true); });
+        return ok;
+    }
+    bool qvfr_latest_frame(SqvfrViews4Frame& frame) override {
+        bool ok = false;
+        safely(host_, "qvfr_latest_frame",
+               [&] { ok = w0Attached_ && w0_.w2_settings().on && w0_.w2_take_frame(frame, false); });
+        return ok;
+    }
+    void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
+        safely(host_, "qvfr_note_views", [&] { w0_.w2_note_views(views, count); });
+    }
+    void qvfr_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample) override {
+        safely(host_, "qvfr_set_gaze", [&] { w0_.w2_set_gaze(tan, valid, sample); });
+    }
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override {
+        safely(host_, "qvfr_set_fixation_aim", [&] { w0_.w2_set_aim(tan, valid); });
+    }
+    double qvfr_fixation_m() override {
+        double m = 0;
+        safely(host_, "qvfr_fixation_m", [&] { m = w0_.w2_fixation_m(); });
+        return m;
+    }
+    int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
+    // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
+    // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
+    int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }
+    // ... and the periphery (its resolution, the eye scale) at the next race start: the game makes its eye targets once,
+    // at its start (the headset menu's note on its resolution rows; a core before 2026-12-08 shows none).
+    int32_t qvfr_periphery_next_start() override { return liveSizes_.load() ? 1 : 0; }
+    void qvfr_set_live_layout(const SqvfrLayout& live) override {
+        safely(host_, "qvfr_set_live_layout", [&] {
+            if (!liveSizes_.load())
+                return;
+            w0_.w3_set_focus_scales(live.focus, live.focusHeight);
+            if (!liveLayoutSaid_) {
+                liveLayoutSaid_ = true;
+                log(acmod::printf_string("ac mvr: W3 live sizes: the focus view's scales %.3f x %.3f of the native eye taken "
+                                         "from the headset menu from the next frame (the periphery and the eye scale stay "
+                                         "at the launch's: Assetto Corsa makes its eye targets once, at the race's start; "
+                                         "a change there applies at the next race start)",
+                                         live.focus, live.focusHeight));
+            }
+        });
+    }
+    void qvfr_set_live(double focusFraction, double focusFractionY, double, bool) override {
+        safely(host_, "qvfr_set_live", [&] {
+            if (!liveSizes_.load())
+                return;
+            w0_.w3_set_box(focusFraction, focusFractionY);
+            // The mod's live switches (its page in the headset menu writes them; the core calls here after each change).
+            w0_.w3_set_live_switches(toggle("ac_w3_follow"), sqvfr::setting_int(host_, "ac_w2_residual", -1));
+            w0_.w4_set_live(toggle("ac_w4"));
+        });
+    }
+    // OpenComposite games destroy swapchains off the frame thread in some runtimes (ACC); AC's measured runs did it on
+    // the frame thread, where this changes nothing (the core defers only a destroy on another thread).
+    int32_t defer_swapchain_destroy() override { return 1; }
+    int32_t observes_d3d11() override { return 1; }
+
+    void instance_created(const wchar_t* ini, const wchar_t* mode) override {
+        safely(host_, "instance_created", [&] {
+            configure();
+            install_multi_view(ini);
+            std::string at;
+            for (uint64_t n : probe_.at_pending())
+                at += acmod::printf_string("%s%llu", at.empty() ? "" : ",", static_cast<unsigned long long>(n));
+            log(acmod::printf_string("ac: mod %s (SDK, ABI %u): W0, the eye-size multisampled textures widened (%s); W1 %s; "
+                                     "W2 %s; "
+                                     "the core's mode %ls; probe %s, scene frames described (ac_probe_at) %s",
+                                     kVersion, SQVFR_ABI_VERSION,
+                                     core_has_w0(host_) ? "the game renders each eye at the periphery's size, as stock"
+                                                        : "off: this core lacks entries it needs",
+                                     w0_.w1_settings().on ? "on (a second view into the room)" : "off (ac_w1 0)",
+                                     w0_.w2_settings().on ? "on (ac_w2 1: the second view is the focus view, its picture "
+                                                            "a colour transfer of the eye's post, composed by the core)"
+                                                          : "off (ac_w2 0: the headset shows the eyes as stock)",
+                                     mode && *mode ? mode : L"?", probe_.settings().on ? "on" : "off",
+                                     at.empty() ? "none" : at.c_str()));
+        });
+    }
+    bool qvfr_start(const SqvfrQvfrStart& start) override {
+        bool ok = false;
+        safely(host_, "qvfr_start", [&] {
+            configure();
+            ok = core_has_w0(host_);
+            if (!ok) {
+                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
+                return;
+            }
+            // 0.9.0: the setups this mod can't run on refuse QVFR here, before the layer offers a size: the game then
+            // renders as without Sim-QVFR (mod_release_logic.h).
+            std::wstring game, userFile;
+            const bool isGame = is_game_process(&game);
+            const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
+            const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
+            if (isGame)
+                log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
+                                         "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
+                                         "unset)",
+                                         csp.installed ? "installed" : "NOT installed",
+                                         acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
+                                         acmod::csp_single_pass(csp) ? "ON" : "off", csp.basicDefaults, csp.spsDefaults,
+                                         csp.basicUser, csp.spsUser));
+            const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
+            if (!refusal.empty()) {
+                ok = false;
+                log("ac: QVFR not started: " + refusal + "; the game renders as without Sim-QVFR");
+                sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, ("ac: " + refusal).c_str());
+                return;
+            }
+            acmod::LayoutScales l;
+            if (start.layout) {
+                const SqvfrLayout lay = sqvfr::read_sized(start.layout);
+                l = {lay.outer, lay.focus, lay.focusHeight, lay.cropWidth > 0 ? lay.cropWidth : 1.0,
+                     lay.cropHeight > 0 ? lay.cropHeight : 1.0};
+            }
+            w0_.started(l);
+            w0_.w2_start(start.focusFraction, start.focusFractionY);
+            // 0.9.0: what this launch runs, and any developer key the ini sets in [mod_ac] (a clean ini: none).
+            std::string overrides;
+            for (const char* key : kDeveloperKeys) {
+                std::string v;
+                if (sqvfr::setting(host_, key, v))
+                    overrides += (overrides.empty() ? "" : ", ") + std::string(key) + "=" + v;
+            }
+            log(acmod::printf_string(
+                "ac: QVFR started (mod %s): %s; self-checks and verdicts %s; developer keys set: %s", kVersion,
+                w0_.w2_settings().on
+                    ? "the focus view drawn with each eye by multi-view (NVIDIA's on an RTX 20 or newer, else instancing; "
+                      "[experiment] multi_view_software=1 asks for instancing), composed by Sim-QVFR, its look by the "
+                      "game's own post-processing replayed (the colour transfer where that chain isn't recognised), the "
+                      "box following the core's, the focus size live"
+                    : "the focus view OFF (ac_w2 0): the eyes as the game drew them",
+                w0_.settings().checks ? "ON (ac_checks 1: compares, GPU timings, summaries)" : "off (a health line instead)",
+                overrides.empty() ? "none" : overrides.c_str()));
+            const acmod::W0Settings& s = w0_.settings();
+            log(acmod::printf_string("ac: QVFR started: W0 (periphery %.2f, focus %.2f x %.2f of the native eye, crop %.2f x "
+                                     "%.2f); ac_widen %d, ac_room_percent %u, ac_widen_report_asked %d, ac_save %d, "
+                                     "ac_unseen_copy %d, ac_widen_any_bind %d, ac_copy_fix %d, ac_depth_copy_fix %d, "
+                                     "ac_stretch_measure %d, ac_dump_shaders %d, ac_sample_scale %d%s",
+                                     l.outer, l.focus, l.focusHeight, l.cropWidth, l.cropHeight, s.widen ? 1 : 0,
+                                     s.roomPercent, s.reportAsked ? 1 : 0, s.save ? 1 : 0, s.unseenCopy ? 1 : 0,
+                                     s.anyBind ? 1 : 0, s.copyFix ? 1 : 0, s.depthCopyFix ? 1 : 0,
+                                     s.stretchMeasure ? 1 : 0, s.dumpShaders ? 1 : 0, s.sampleScale ? 1 : 0,
+                                     s.sampleScaleFail ? " (ac_sample_scale_fail 1: the twin bound with scale 1, a test)"
+                                                       : ""));
+            const acmod::W1Settings& w1 = w0_.w1_settings();
+            log(acmod::printf_string("ac: W1: ac_w1 %d, ac_w1_instancing %d, ac_w1_ab %d, ac_w1_views_per_draw %d, "
+                                     "ac_w1_pixel_twins %d",
+                                     w1.on ? 1 : 0, w1.instancing ? 1 : 0, w1.ab ? 1 : 0, w1.viewsPerDraw ? 1 : 0,
+                                     w1.pixelTwins ? 1 : 0));
+            const acmod::W2Settings& w2 = w0_.w2_settings();
+            log(acmod::printf_string("ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
+                                     "of each eye's tangents)%s",
+                                     w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0,
+                                     start.focusFraction, start.focusFractionY,
+                                     w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
+            const acmod::W3Settings& w3 = w0_.w3_settings();
+            log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s, ac_w3_box_at_eye %d%s",
+                                     w3.on ? 1 : 0, w3.follow ? 1 : 0, w3.roomCapMiB,
+                                     w3.roomCapMiB ? "" : " (automatic)", w3.boxAtEye ? 1 : 0,
+                                     w3.on && !w2.on ? " (ac_w2 is 0: W3 needs it, so W3 is off)" : ""));
+            const acmod::W4Settings& w4 = w0_.w4_settings();
+            log(acmod::printf_string("ac: W4: ac_w4 %d, ac_w4_structure %d%s%s", w4.on ? 1 : 0, w4.structure ? 1 : 0,
+                                     w4.shaders.empty() ? "" : (", ac_w4_shaders " + w4.shaders).c_str(),
+                                     w4.on && !w2.on ? " (ac_w2 is 0: W4 needs it, so W4 is off)" : ""));
+            const acmod::W5Settings& w5 = w0_.w5_settings();
+            log(acmod::printf_string("ac: W5: ac_w5 %d, ac_w5_redraw %d, ac_w5_ab_frames %u, ac_w5_refuse_after %llu, "
+                                     "ac_w5_layout_probe %d (input echoes given so far %llu)%s",
+                                     w5.on ? 1 : 0, w5.redraw ? 1 : 0, w5.abFrames,
+                                     static_cast<unsigned long long>(w5.refuseAfter), w5.layoutProbe ? 1 : 0,
+                                     static_cast<unsigned long long>(
+                                         host_->size >= offsetof(SqvfrHost, multi_view_shaders_count) + sizeof(void*) &&
+                                                 host_->multi_view_shaders_count
+                                             ? host_->multi_view_shaders_count(SQVFR_MVS_COUNT_INPUT_ECHOES)
+                                             : 0),
+                                     w5.on && !w1.on ? " (ac_w1 is 0: W5 needs it, so W5 is off)" : ""));
+        });
+        return ok;
+    }
+    void views_offered(uint32_t width, uint32_t height) override {
+        safely(host_, "views_offered", [&] {
+            probe_.offered(width, height);
+            log(acmod::printf_string("ac mvr: the layer offered %ux%u per eye (the periphery's size; the game draws each "
+                                     "eye over all of it)",
+                                     width, height));
+            if (core_has_w0(host_) && w0_.active())
+                log("ac mvr: " + w0_.offered(width, height));
+        });
+    }
+    void d3d11_session(void* device) override {
+        safely(host_, "d3d11_session", [&] {
+            configure();  // again: each session reads the settings
+            auto* d = static_cast<ID3D11Device*>(device);
+            if (!d)
+                return;
+            if (mvsInstalled_ && host_->multi_view_shaders_device)
+                host_->multi_view_shaders_device(device);
+            if (acmod::hooks_installed() || context_)  // a session that never ended: start clean
+                end_session();
+            d->GetImmediateContext(&context_);
+            if (!context_)
+                return;
+            const bool w0On = w0_.active();
+            if (w0On)
+                w0_.attach(d, context_);
+            w0Attached_ = w0On;
+            probe_.set_cut(w0On ? &w0_ : nullptr);
+            probeAttached_ = probe_.attach(d, context_);
+            if (!w0Attached_ && !probeAttached_) {
+                end_session();
+                return;
+            }
+            if (!acmod::hooks_install(host_, context_, w0Attached_ ? &w0_ : nullptr, probeAttached_ ? &probe_ : nullptr)) {
+                log("ac: the core refused the D3D11 hooks (its log says why): W0 doesn't observe this session");
+                end_session();
+                return;
+            }
+            log(acmod::printf_string("ac: session %u: observing the game's immediate context (%s%s%s)", ++sessions_,
+                                     w0Attached_ ? "W0" : "", w0Attached_ && probeAttached_ ? ", " : "",
+                                     probeAttached_ ? "the probe" : ""));
+        });
+    }
+    void session_destroyed() override {
+        safely(host_, "session_destroyed", [&] { end_session(); });
+    }
+    void frame_end() override {
+        safely(host_, "frame_end", [&] {
+            probe_.frame_end();
+            w0_.frame_end();
+            if (mvsInstalled_ && host_->multi_view_shaders_frame_end)
+                host_->multi_view_shaders_frame_end();
+            if (!acmod::hooks_installed())
+                return;
+            if (probeAttached_ && probe_.finished() && !w0Attached_) {
+                end_session();
+                log("ac probe: finished: hooks removed for the rest of the session");
+                return;
+            }
+            host_->d3d11_hooks_rescan();
+        });
+    }
+
+private:
+    // The settings: at xrCreateInstance and again at each session's start, from the launch's ini (the run's settings
+    // copy doesn't change while the game runs: a change in the launcher reaches the next launch).
+    void configure() {
+        acmod::ProbeSettings p = acmod::probe_settings(toggle("ac_probe"), sqvfr::setting_int(host_, "ac_probe_frames", -1),
+                                                       sqvfr::setting_int(host_, "ac_probe_every", -1));
+        std::string at;
+        if (sqvfr::setting(host_, "ac_probe_at", at))
+            p.at = acmod::probe_at(at);
+        probe_.configure(p);
+        w0_.configure(acmod::w0_settings(toggle("ac_widen"), sqvfr::setting_int(host_, "ac_room_percent", -1),
+                                         toggle("ac_widen_report_asked"), toggle("ac_save"), toggle("ac_unseen_copy"),
+                                         toggle("ac_widen_any_bind"), toggle("ac_copy_fix"),
+                                         toggle("ac_depth_copy_fix"), toggle("ac_stretch_measure"),
+                                         toggle("ac_dump_shaders"), toggle("ac_sample_scale"),
+                                         toggle("ac_sample_scale_fail"), toggle("ac_checks")));
+        w0_.save_at(p.at);
+        w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
+                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
+        w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
+                                            sqvfr::setting_int(host_, "ac_w3_room_mb", -1), toggle("ac_w3_box_at_eye")));
+        w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
+        std::string w4Shaders;
+        sqvfr::setting(host_, "ac_w4_shaders", w4Shaders);
+        w0_.configure_w4(acmod::w4_settings(toggle("ac_w4"), w4Shaders, toggle("ac_w4_structure")));
+        w0_.configure_w5(acmod::w5_settings(toggle("ac_w5"), toggle("ac_w5_redraw"),
+                                            sqvfr::setting_int(host_, "ac_w5_ab_frames", -1),
+                                            sqvfr::setting_int(host_, "ac_w5_refuse_after", -1),
+                                            toggle("ac_w5_layout_probe")));
+        w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
+        liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
+        // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
+        const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");
+        w0_.configure_w1(acmod::w1_settings(w1On, toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
+                                            toggle("ac_w1_views_per_draw"), toggle("ac_w1_pixel_twins")));
+    }
+    int toggle(const char* key) const {
+        std::string v;
+        if (sqvfr::setting(host_, key, v) && (v == "1" || v == "0"))
+            return v == "1";
+        return -1;
+    }
+    // The multi-view shader service, once per process, before the game uses its device again: the game's device was
+    // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is
+    // adopted at the first call its own code makes on it (SQVFR_MVS_ADOPT_EXISTING_DEVICE); device creation kept hooked
+    // past the first session for any device it makes later; the twins at slots 8 and 9, pixel-position twins and
+    // MS-dims twins on, and every shader it sees made marked (SQVFR_MVS_MARK_SEEN: an unmarked one was made before the
+    // adoption, W0's asked-size copies serve it). W0 binds none of the scene twins.
+    void install_multi_view(const wchar_t* ini) {
+        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
+            return;
+        mvsTried_ = true;
+        const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
+        if (host_->multi_view_shaders_option) {
+            host_->multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1);
+            host_->multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1);
+            // ac_sample_scale (0.3.7): the sample-scale twins and the shaders' declared registers (an older core ignores
+            // both: the stretch alone, as 0.3.6).
+            if (w0_.settings().sampleScale) {
+                host_->multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1);
+                host_->multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1);
+            }
+            // ac_dump_shaders (ini only, a developer's): every shader the service sees made written to the captures
+            // folder's shaders folder (an older core ignores the option).
+            if (w0_.settings().dumpShaders)
+                host_->multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1);
+            // ac_w5 with ac_w5_layout_probe (0.8.1): each vertex shader's input echo, to measure the input layouts the
+            // game made before the layer loaded (an older core ignores the option: those layouts redrawn, as 0.8.0).
+            if (w0_.w5_settings().on && w0_.w5_settings().layoutProbe)
+                host_->multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1);
+        }
+        mvsInstalled_ = host_->multi_view_shaders_install(ini, 1, 0) != 0;
+        log(acmod::printf_string("ac mvr: multi-view shader service %s (twins at vertex slot %u, pixel slot %u%s; the "
+                                 "game's existing device adopted at its first call; device creation kept hooked past the "
+                                 "first session; pixel-position and MS-dims twins on%s, shaders seen made marked%s); the "
+                                 "scene twins bound only by W1 (ac_w1)",
+                                 mvsInstalled_ ? "installed" : "not installed (the core's log says why)", kVertexRemapSlot,
+                                 kPixelRemapSlot, slots ? "" : ": the slots were refused, the core's defaults stay",
+                                 w0_.settings().sampleScale ? ", sample-scale twins and resource records on (ac_sample_scale)"
+                                                            : "",
+                                 w0_.settings().dumpShaders
+                                     ? "; ac_dump_shaders 1: every shader seen made written to the captures folder's "
+                                       "shaders folder as vs-/ps-<hash>.dxbc"
+                                     : ""));
+    }
+    void end_session() {
+        acmod::hooks_uninstall(host_);  // the observers waited out: the parts are let go after it
+        if (probeAttached_)
+            probe_.detach();
+        if (w0Attached_)
+            w0_.detach();
+        probeAttached_ = w0Attached_ = false;
+        probe_.set_cut(nullptr);
+        if (context_) {
+            context_->Release();
+            context_ = nullptr;
+        }
+    }
+    void log(const std::string& line) const {
+        if (host_ && host_->log)
+            host_->log(SQVFR_LOG_INFO, line.c_str());
+    }
+
+    const SqvfrHost* host_;
+    acmod::Probe probe_;
+    acmod::W0 w0_;
+    ID3D11DeviceContext* context_ = nullptr;
+    bool probeAttached_ = false, w0Attached_ = false, mvsInstalled_ = false, mvsTried_ = false;
+    std::atomic<bool> liveSizes_{false};  // W3's live sizes this launch (qvfr_live_resolution)
+    bool liveLayoutSaid_ = false;
+    uint32_t sessions_ = 0;
+};
+
+}  // namespace
+
+extern "C" __declspec(dllexport) const SqvfrMod* sqvfr_mod_entry(const SqvfrHost* host) {
+    if (!host || host->abi != SQVFR_ABI_VERSION || host->size < sizeof(uint32_t) * 3 || !host->gameId ||
+        std::strcmp(host->gameId, kGameId) != 0)
+        return nullptr;
+    try {
+        static AssettoCorsa mod(host);
+        static const SqvfrMod table = sqvfr::mod_table(mod, kGameId);
+        return &table;
+    } catch (...) {
+        return nullptr;
+    }
+}

@@ -2,6 +2,7 @@
 // writing the menu's changes back.
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -39,13 +40,70 @@ namespace {
 FocusMaskHanded liveMaskHanded;
 bool liveMaskHandedAny = false;
 
+// A game that takes its field of view once per start (GameFeatures fovCrop with peripheryNextStart: Assetto Corsa,
+// whose projection is taken when the race starts, a new acs.exe per race): the FOV crop it launched with stays until
+// its next start (fov_crop.h held_crop). A live change would move the FOV the layer locates and composes while the game
+// kept drawing the launch's frustum.
+// [mod_ac] ac_crop_live_probe=1 (development builds, config.cpp): not held, live as for any other game (a probe of whether
+// the game follows a crop changed while it runs: the mod's crop check says).
+bool crop_held() {
+    const games::GameFeatures f = game_features();
+    return experiment.views4 && f.fovCrop && f.peripheryNextStart && !experiment.cropLiveProbe;
+}
+
+const char* sides_text(const FovCrop& c, char (&out)[96]) {
+    std::snprintf(out, sizeof(out), "top %.0f%%, bottom %.0f%%, outer %.0f%%, inner %.0f%%", c.top * 100, c.bottom * 100,
+                  c.outer * 100, c.inner * 100);
+    return out;
+}
+
+// The crop asked while it is held (crop_held): shown at once as a mask wherever it is tighter than the launch's (each
+// side the larger: fov_crop.h shown_crop; views4_d3d11.cpp submits that part of the composed eyes, views.cpp keeps the
+// focus boxes inside it); a side asked looser than the launch's waits for the game's next start, and so does the
+// tighter crop's pixel saving (the game renders the launch's view until then). One line per change.
+void crop_shown_apply(const FovCrop& asked) {
+    static FovCrop said;
+    static bool saidOnce = false;
+    const FovCrop launch = experiment.crop();
+    const FovCrop shown = shown_crop(asked, launch);
+    const bool masked = crop_masks(shown, launch), waits = crop_waits(asked, launch);
+    experiment.set_crop_shown(shown, masked);
+    const bool same = saidOnce && asked.top == said.top && asked.bottom == said.bottom && asked.outer == said.outer &&
+                      asked.inner == said.inner;
+    said = asked;
+    if (same || (!saidOnce && !masked && !waits)) {
+        saidOnce = true;
+        return;
+    }
+    saidOnce = true;
+    char a[96], l[96], s[96];
+    std::string waiting;
+    const auto wait = [&](double x, double y, const char* side) {
+        if (x < y - 1e-9)
+            waiting += waiting.empty() ? side : std::string(", ") + side;
+    };
+    wait(asked.top, launch.top, "top");
+    wait(asked.bottom, launch.bottom, "bottom");
+    wait(asked.outer, launch.outer, "outer");
+    wait(asked.inner, launch.inner, "inner");
+    logf("live: FOV crop asked %s; the launch's (what %ls renders until its next start) %s; shown %s%s; %s", sides_text(asked, a),
+         game->info()->shortName, sides_text(launch, l), sides_text(shown, s),
+         masked ? " (a mask over the composed eyes now)" : " (as the launch's)",
+         waits ? ("the next race for the side" + std::string(waiting.find(',') != std::string::npos ? "s " : " ") +
+                  waiting + " (less crop than at the start)")
+                     .c_str()
+               : "no side waits for the next race");
+}
+
 // Live resolution (views4): periphery_scale and focus_density resize the views inside ACE's target,
 // up to their launch size (views4_live). A larger focus box at the same density needs more pixels;
 // beyond the launch size the density gives.
 void live_resolution(const LiveSettings& l) {
     const Views4Layout& launch = experiment.views4Layout;
     const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
-    const double cw = l.crop.kept_width(), ch = l.crop.kept_height();  // the outer views take the live crop
+    // The outer views take the live crop (the launch's where it is held).
+    const FovCrop crop = held_crop(l.crop, experiment.crop(), crop_held());
+    const double cw = crop.kept_width(), ch = crop.kept_height();
     // One view size (X-Plane) or separate views (LMU): periphery and focus each sized on its own inside the launch
     // layers. Eye columns (ACC): each pair its own width within the launch column, the outer and focus rows sharing
     // the height.
@@ -118,7 +176,11 @@ void live_apply(const LiveSettings& l) {
                  kVisorPositionNames[static_cast<int>(l.helmet.visor)], l.helmet.debugLight ? ", showing its light" : "");
         helmetSettings = l.helmet;
     }
-    if (experiment.views4 || experiment.replayCompose) {
+    if (crop_held()) {
+        // What the game renders stays the launch's until its next start (the change is in the ini for it); the asked crop
+        // shows as a mask where it is tighter.
+        crop_shown_apply(l.crop);
+    } else if (experiment.views4 || experiment.replayCompose) {
         const FovCrop before = experiment.crop();
         experiment.set_crop(l.crop);
         if (before.top != l.crop.top || before.bottom != l.crop.bottom || before.outer != l.crop.outer ||

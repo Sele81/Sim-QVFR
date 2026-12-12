@@ -31,6 +31,7 @@
 #include "quad/settings_menu.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/menu_features.h"
 #include "probe/hang_watch.h"
 
 namespace simqvfr::layer {
@@ -73,20 +74,22 @@ MenuLaunch menu_launch_sizes() {
     }
     m.cropWidth = l.cropWidth * 100;  // the launch crop
     m.cropHeight = l.cropHeight * 100;
+    {  // ... side by side (the View page's note for a game whose crop waits for its next start)
+        const FovCrop c = experiment.crop();
+        m.cropLaunchTop = static_cast<int>(std::lround(c.top * 100));
+        m.cropLaunchBottom = static_cast<int>(std::lround(c.bottom * 100));
+        m.cropLaunchOuter = static_cast<int>(std::lround(c.outer * 100));
+        m.cropLaunchInner = static_cast<int>(std::lround(c.inner * 100));
+    }
     const games::GameFeatures features = game_features();  // what the game has: the rest is left out
-    m.cropPage = features.fovCrop;
-    m.helmetPage = features.helmet;
-    m.objectDetail = features.objectDetail;  // X-Plane only
-    m.sharpening = features.sharpening;
+    // The pages and rows its features give (menu_features.h), then this run's own below.
+    menu_game_features(m, features, game && game->qvfr_periphery_next_start());
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
-    m.eyeOff = features.eyeOff;
-    m.showcase = features.showcase;
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
     m.carLightReady = m.carLighting && experiment.carLightAtLaunch;
     m.carLightFlowOff = m.carLighting && experiment.carLightFlowOff;  // greyed: the optical flow took the cars' motion
-    m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
     m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
     // Focus layer edge: a development build's test row (dev_build.h), as the Ctrl+Alt+A hotkey
@@ -94,9 +97,8 @@ MenuLaunch menu_launch_sizes() {
     m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
     m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
     m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
-    m.liveResolution = features.liveResolution;
     if (experiment.replayCompose)
-        m.liveResolution = false;  // periphery and density: the next launch
+        m.liveResolution = m.peripheryNextStart = false;  // periphery and density: the next launch
     if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
         m.liveResolution = true;
         m.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include "../feature_rows.h"
 #include "../launcher.h"
 #include "../log_retention.h"
 #include "../settings.h"
@@ -341,8 +342,20 @@ Card diagnostics_card() {
             m.toggle(kDiagBaseline, tr(L"Next launch without QVFR"), app.s.baselineNext,
                      tr(L"Once, with QVFR off and still measured, to compare against."), false, Applies::NextLaunch);
             const std::wstring launches = std::to_wstring(app.s.debugLogs > 0 ? app.s.debugLogs : kDebugLogLaunches);
+            // A game another program starts (Assetto Corsa from Content Manager): no launch here to count, so each of
+            // its starts logs in detail while the switch is on (feature_rows.h detailed_logs_counted).
+            const bool counted = detailed_logs_counted(games::launcher_game());
             m.toggle(kDiagDebugLogs, tr(L"Detailed logs"), app.s.debugLogs > 0,
-                     app.s.debugLogs == 1
+                     !counted
+                         ? (app.s.debugLogs > 0
+                                ? trf(L"Every {game} race logs everything while this is on, for a bug report: switch it "
+                                      L"off once it’s sent ({game}’s races aren’t launched from here, so they don’t count "
+                                      L"it down).",
+                                      {{L"game", games::launcher_game().shortName}})
+                                : trf(L"For a bug report: every {game} race logs everything until you switch this off "
+                                      L"again.",
+                                      {{L"game", games::launcher_game().shortName}}))
+                     : app.s.debugLogs == 1
                          ? std::wstring(
                                tr(L"The next launch logs everything, for a bug report; then normal logs again."))
                      : app.s.debugLogs > 1

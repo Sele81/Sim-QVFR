@@ -1263,7 +1263,29 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         }
     }
     if (section == MenuItem::HeadView) {
-        // The FOV follows at once; the views' pixels only without DLSS (and up to the launch size).
+        // The FOV follows at once; the views' pixels only without DLSS (and up to the launch size). A game that takes its
+        // projection once per start: the whole crop at its next start.
+        if (menu.launch.cropNextStart) {
+            if (menu.launch.cropPage) {
+                // A tighter crop shows now as a mask over what the game renders; it renders the smaller view (the
+                // pixel saving) from its next race, and a side with less crop than at the race's start waits for it too.
+                // With the helmet on nothing is masked live (layer/views4_d3d11.cpp): the whole crop at the next race.
+                const MenuValues& v = menu.values;
+                const bool looser = v.crop ? v.cropTop < menu.launch.cropLaunchTop || v.cropBottom < menu.launch.cropLaunchBottom ||
+                                                 v.cropOuter < menu.launch.cropLaunchOuter ||
+                                                 v.cropInner < menu.launch.cropLaunchInner
+                                           : menu.launch.cropLaunchTop > 0 || menu.launch.cropLaunchBottom > 0 ||
+                                                 menu.launch.cropLaunchOuter > 0 || menu.launch.cropLaunchInner > 0;
+                if (v.helmet.on) {
+                    notes.push_back(lang::tr(L"The crop applies at the next launch in this game"));
+                } else {
+                    notes.push_back(lang::tr(L"Shown now; the game renders the smaller view from the next race"));
+                    if (looser)
+                        notes.push_back(lang::tr(L"Less crop than at this race's start applies at the next race"));
+                }
+            }
+            return notes;
+        }
         if (menu.launch.dlssHeld)
             notes.push_back(lang::tr(L"DLSS is on: the view crops now, its pixel savings apply at the next launch"));
         if (menu.values.crop_width() > menu.launch.cropWidth + 0.5 || menu.values.crop_height() > menu.launch.cropHeight + 0.5)
@@ -1292,6 +1314,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     }
     else if (!menu.launch.liveResolution)
         notes.push_back(lang::tr(L"Resolution changes apply at the next launch in this game"));
+    else if (menu.launch.peripheryNextStart)
+        notes.push_back(lang::tr(L"Periphery resolution applies at the next launch in this game; focus density and size "
+                                 L"apply now"));
     const MenuFit f = menu_fit(menu);
     const MenuLaunch& l = menu.launch;
     const bool known = l.nativeWidth > 0 && l.nativeHeight > 0;

@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 #include <deque>
@@ -15,6 +16,7 @@
 #include <sstream>
 #include <vector>
 
+#include "ac/game.h"
 #include "ace/game.h"
 #include "acc/game.h"
 #include "lmu/game.h"
@@ -33,9 +35,12 @@ namespace {
 
 // Every game Sim-QVFR supports. A new game adds its game.h here (src/games/README.md).
 constexpr const GameInfo* kGames[] = {&::ace::kGame, &::acc::kGame, &::xplane::kGame, &::lmu::kGame, &::ats::kGame,
-                                     &::ets2::kGame, &::rf2::kGame};
+                                     &::ets2::kGame, &::rf2::kGame, &::ac::kGame};
 
 const GameInfo* chosen = &::ace::kGame;
+
+// The implicit start set this process up (mark_implicit_start): current_game may name its game without the launcher.
+std::atomic<bool> implicitStarted{false};
 
 // ---- Games from mods ----
 
@@ -379,13 +384,41 @@ const GameInfo* game_for_exe(const wchar_t* fileName) {
     return nullptr;
 }
 
+const GameInfo* external_start_game(const wchar_t* fileName) {
+    if (!fileName)
+        return nullptr;
+    for (const GameInfo* g : kGames)  // the built-in list only: no mods folder is looked at
+        if (g->externalStart && _wcsicmp(fileName, g->exeName) == 0)
+            return g;
+    return nullptr;
+}
+
+const GameInfo* gate_game(const wchar_t* fileName, bool launcherVariables) {
+    return launcherVariables ? game_for_exe(fileName) : external_start_game(fileName);
+}
+
+bool launcher_variables_set() {
+    wchar_t ini[8] = {};
+    const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_INI", ini, static_cast<DWORD>(std::size(ini)));
+    return n > 0;  // (a value longer than the buffer still counts as set)
+}
+
+void mark_implicit_start() { implicitStarted.store(true); }
+
 const GameInfo* current_game() {
     wchar_t path[MAX_PATH] = {};
     const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (n == 0 || n >= MAX_PATH)
         return nullptr;
     const wchar_t* name = wcsrchr(path, L'\\');
-    return game_for_exe(name ? name + 1 : path);
+    name = name ? name + 1 : path;
+    // Decided at the first use (the layer's negotiation, after the implicit start): the implicit registration loads the
+    // layer into every OpenXR app, so without the launcher's variables only a built-in externalStart game the implicit
+    // start set up counts, before any mods folder is read.
+    static const bool launcherVariables = launcher_variables_set();
+    if (!launcherVariables && !implicitStarted.load())
+        return nullptr;
+    return gate_game(name, launcherVariables);
 }
 
 bool supported_build(const GameInfo& game, const std::string& sha256) {

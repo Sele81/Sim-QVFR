@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 
 #include "../log.h"
+#include "../engine/texture_widen_record.h"
 
 namespace simqvfr {
 namespace {
@@ -104,7 +105,7 @@ ID3D11ShaderResourceView* D3D11DepthProbe::view_of(ID3D11Texture2D* depth) {
     viewTexture_ = depth;
     viewMs_ = false;
     D3D11_TEXTURE2D_DESC d;
-    depth->GetDesc(&d);
+    simqvfr::widen::real_texture_desc(depth, d);  // a widened texture's real size (texture_widen.h)
     const DXGI_FORMAT f = depth_view_format(d.Format);
     if (f == DXGI_FORMAT_UNKNOWN || d.ArraySize != 1 || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
         if (!refusedLogged_)

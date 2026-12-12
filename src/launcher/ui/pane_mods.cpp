@@ -502,6 +502,8 @@ std::vector<PillSpec> row_pills(size_t i) {
     }
     if (m.patchesGameCode)  // whatever else it is: said first
         p.push_back({1, tr(L"Patches game code"), kIconWarn, false});
+    if (m.experimental)
+        p.push_back({1, tr(L"Experimental"), nullptr, false});
     if (m.developer) {
         p.push_back({1, tr(L"Developer folder · offline only"), nullptr, false});
         return p;
@@ -1989,6 +1991,16 @@ bool mod_game_approved(const games::GameInfo& game) {
     return false;
 }
 
+bool shown_game_experimental() {
+    ensure_read();
+    const std::wstring game = games::wide_id(games::launcher_game());
+    for (const ModEntry& m : app.mods)
+        if (m.error.empty() && m.experimental &&
+            std::any_of(m.games.begin(), m.games.end(), [&](const std::wstring& g) { return _wcsicmp(g.c_str(), game.c_str()) == 0; }))
+            return true;
+    return false;
+}
+
 bool mod_game_card(Card& card) {
     const games::GameInfo& game = games::launcher_game();
     const games::ModGame* mg = games::mod_game(&game);
@@ -2032,6 +2044,8 @@ bool mod_game_card(Card& card) {
             b.note(tr(L"It doesn’t run until you approve it in Settings > Mods."));
         if (m.patchesGameCode)
             b.chip(1, tr(L"Patches game code: offline only, never while an anti-cheat runs"));
+        if (m.experimental)
+            b.chip(1, tr(L"Experimental"));
         if (!m.source.empty())
             b.action(tr(L"Source code"), m.source + (m.license.empty() ? L"" : L" (" + m.license + L")"),
                      static_cast<Ctl>(kModSource0 + static_cast<int>(index)), tr(L"View source"));
@@ -2145,6 +2159,8 @@ std::vector<Card> tab_cards(Tab tab) {
     const ModPage* page = layout_page(tab, custom);
     // The Game tab: Sim-QVFR's own on every game, a game a mod adds led by its mod's card.
     if (tab == Tab::Game) {
+        if (Card own; external_start_card(own))  // a game another program starts: how it starts, first
+            cards.push_back(std::move(own));
         if (Card own; mod_game_card(own))
             cards.push_back(std::move(own));
         for (const CoreCardId& c : kCoreCards)

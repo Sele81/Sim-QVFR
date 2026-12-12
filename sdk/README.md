@@ -289,6 +289,9 @@ can try it with the demo's own zip.
   see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's
   anti-cheat is active, signed or not, and can't be allowed online; it is never listed as verified. Leaving the flag
   out of a mod that does patch the game's code or memory misleads players: don't.
+- **An experimental mod can say so** (2.0.2 and later): `"experimental": true` in `mod.json` puts an
+  **Experimental** pill on it in Settings > Mods and an Experimental chip on its game's card. A marker only; older
+  launchers ignore it, so say it in `description` too if it matters.
 - **Players' reports go to you.** On the game your mod adds, Get help > Report an issue… opens a new issue in your
   repository (mod.json `"issues"`: `repo`, default your source's; `template`, your form; `fields`, your form's ids for
   ours), its fields filled in, and saves the logs as a zip for the player to drag in. Copy

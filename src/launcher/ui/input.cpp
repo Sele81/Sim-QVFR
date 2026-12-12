@@ -147,6 +147,7 @@ void activate(Ctl id, int option) {
         if (option >= 0 && option < static_cast<int>(app.checks.size()))
             turn_off_for(app.checks[option]);
         return;
+    case kImplicitAction: implicit_action(option); return;
     case kDiagCapture: app.s.cpuProfile = !app.s.cpuProfile; changed(); return;
     case kDiagFrameCapture: app.s.frameCapture = !app.s.frameCapture; changed(); return;
     case kDiagBaseline: app.s.baselineNext = !app.s.baselineNext; changed(); return;
@@ -517,6 +518,7 @@ bool push_button(Ctl id) {
     case kProfilePaste:
     case kCheckFix:
     case kCheckOff:
+    case kImplicitAction:
     case kChecksBadge:
     case kUndoBadge:
     case kUndoChange:

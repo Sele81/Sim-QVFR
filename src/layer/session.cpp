@@ -11,6 +11,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/texture_widen.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -215,8 +216,11 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         quad.reportedW = views[0].recommendedImageRectWidth;
         quad.reportedH = views[0].recommendedImageRectHeight;
     }
-    if (stereo)
+    if (stereo) {
+        // The size a mod's texture widening rule of 0, 0 means (engine/texture_widen.h): noted before the game hears it.
+        widen::note_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
         game->views_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
+    }
     if (XR_SUCCEEDED(r) && views && countOutput)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
             logf(
@@ -297,6 +301,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     game->session_running(false);  // no views until it begins
     XrResult r = next.CreateSession(instance, info, session);
     logf("xrCreateSession result=%d bindingType=%d", r, binding ? binding->type : 0);
+    if (XR_SUCCEEDED(r))
+        profile_events_session_created(*session);  // before the game can poll an event for it
     if (XR_SUCCEEDED(r))
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
@@ -523,6 +529,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         gaze.attached = false;
         gaze.appSyncs = 0;
     }
+    profile_events_session_destroyed(session);  // a change still queued for it is not the next session's
     log_line("xrDestroySession");
     return next.DestroySession(session);
 }

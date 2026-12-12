@@ -175,6 +175,101 @@ pass and switches them in. What each side does:
   remapped: `(a x + b w, c y + d w, z, w)`, with (a, b, c, d) the first vector of the vertex stage's constant buffer
   in slot 13 (`sqvfr::kMultiViewRemapSlot`). View 0 goes to viewport 0, view 1 to viewport 1. So the focus view shares
   its eye's camera: only the projection's scale and offset differ. That is all a twin knows of a focus view.
+- **Another slot** (appended after ABI 1 froze). A game that binds a constant buffer of its own at slot 13 in the
+  passes you double: `sqvfr::multi_view_shaders_slots(host, vertexSlot, pixelSlot)` before
+  `multi_view_shaders_install` makes the twins read their remap from `vertexSlot` instead (any D3D11 slot 0-13 the
+  game's shaders don't declare; a shader that declares it gets no twin). `pixelSlot` is the pixel twins' (below).
+  Refused (false, the log says why) once the service is installed; an older core has no such entry (false: slot 13).
+  Not called: slot 13, every twin as before.
+- **Pixel-position twins** (appended after ABI 1 froze; off by default). A doubled draw whose pixel shader works out a
+  screen or world position from `SV_Position` with the eye's matrices (screen-space effects, deferred decals, soft
+  particles) computes the focus view's pixels at the wrong place. `multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1)`
+  before the game makes its pixel shaders: every pixel shader that reads `SV_Position` carries
+  `sqvfr::kMultiViewPixelPositionTwin`, which reads `SV_Position.xy` moved to where that pixel lies on the eye's
+  screen inside the focus view's rectangle. Bind `sqvfr::MultiViewPixelRemap` (64 bytes;
+  `sqvfr::multi_view_pixel_remap` fills an area from the viewports and edges) in pixel slot 12
+  (`kMultiViewPixelRemapSlot`, or the `pixelSlot` you chose) and swap the twin in for those draws. An older core
+  ignores the option (no twins: `GetPrivateData` finds none).
+- **A device made after the first session** (appended after ABI 1 froze; off by default). The service hooks D3D11's
+  device creation until the first `xrCreateSession`; a game that makes the device it renders with later (Assetto Corsa
+  through OpenComposite) gets that device hooked only at its own session, and its shaders made before then get no
+  twin. `multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1)` before `multi_view_shaders_install` keeps device
+  creation hooked for the process's life: after the first session a device is hooked from its creation when the
+  game's own code made it (a module in the game's folder that isn't an OpenXR runtime, API layer or OpenVR shim);
+  the runtime's and other tools' devices are left alone (a device made from inside D3D11 itself is judged by its
+  caller on the stack). An older core ignores the option (hooked late, as before).
+- **A device made before the layer loaded** (appended after ABI 1 froze; off by default). A game that makes its device
+  before it starts VR (Assetto Corsa: its device and swap chain, then OpenVR -> OpenComposite -> OpenXR) has no creation
+  to hook. `multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1)` (with `SQVFR_MVS_KEEP_DEVICE_HOOKS`) before
+  `multi_view_shaders_install`: the service hooks D3D11's own shader, input layout and texture creation functions, and
+  adopts the game's existing device at the first such call the game's own code makes on it (the same rule: a module in
+  the game's folder that isn't a runtime, layer or OpenVR shim). From then on it is served like a device hooked at its
+  creation; what was made on it before isn't seen. `multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE)` says how
+  the session's device was seen (`SQVFR_MVS_DEVICE_*`). An older core ignores the option.
+- **Room in the game's own targets** (appended after ABI 1 froze; nothing happens until you ask). A mod that draws its
+  focus views into the game's multisampled scene targets beside each eye: `sqvfr::texture_widen(host, &rule)` (a sized
+  `SqvfrTextureWidenRule`: at least `minSamples` samples, exactly `width` x `height` or 0, 0 for the size offered at
+  `views_offered`, any of the `bindAny` bind flags (`0xFFFFFFFF`: any bind flags at all, so a shader-read-only copy the
+  game keeps of a target matches too), one mip and layer) makes every matching texture the game creates
+  from then on `extraWidth` wider and `extraHeight` taller, on the devices the service hooked (so with
+  `SQVFR_MVS_KEEP_DEVICE_HOOKS` and the service installed; refused otherwise, the log says why). The game draws and
+  reads at the size it asked for (its viewports; `Load` at integer pixels doesn't move); with `reportAskedDesc` the
+  texture's `GetDesc` answers that size too, however it is reached (its vtable, or d3d11's `GetDesc` function called
+  directly through a cached pointer: the core hooks the function at the rule's first widened creation; callers that
+  reach it past the vtable are named in the core's log, `SQVFR_MVS_COUNT_GETDESC_*` count them). `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
+  made before the rule, or on a device not hooked, stay as asked: check the targets you see. Null clears the rule.
+  D3D11 drops a `CopyResource` or `ResolveSubresource` between a widened texture and one of the asked size (the real
+  sizes differ; silently without the debug layer): ask for `SQVFR_D3D11_COPY_RESOURCE`, `_COPY_SUBRESOURCE_REGION`,
+  `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
+  `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
+  call is then not passed on). Not asked, those functions aren't hooked.
+- **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
+  multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
+  `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
+  shader carries `sqvfr::kMultiViewMsDimsRegisters` (the texture registers it asks) and its twin
+  `sqvfr::kMultiViewMsDimsTwin`, which answers those sizes from the pixel slot's constant buffer: bind
+  `sqvfr::MultiViewPixelConstants` there (the pixel-position remap's four rows, then one row per texture register,
+  `sqvfr::multi_view_ms_dims`) with the asked size and swap the twin in for that draw.
+- **Shaders made before the service saw the device** (appended after ABI 1 froze; off by default). An adopted device's
+  (or one hooked late) shaders made before that have no twins and no marks, and their bytecode can't be had.
+  `multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1)` before the game makes its shaders: every vertex and pixel shader
+  whose creation the service examines carries `sqvfr::kMultiViewShaderSeen` (a UINT 1; never the service's own twins),
+  so a shader without it was made unseen. Such a shader that reads a widened texture's size can't be twinned: change
+  what it reads instead (Assetto Corsa's mod binds an asked-size, per-sample copy of the widened texture for its draw,
+  `src/games/ac/mod_asked_copy.h`). `multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN)` counts the marks
+  (0 from an older core, which ignores the option: then treat every shader as seen). With the same option each such
+  shader also carries `sqvfr::kMultiViewShaderIdentity` (appended 2026-12-08; a sized `MultiViewShaderIdentity`: its
+  `hash`, the name the service's log gives it, `sqvfr::multi_view_shader_name`, and `facts`, `kMultiViewFact*`: what a
+  walk of its bytecode found, such as `resinfo` on a multisampled texture in a vertex shader, or a load with a texel
+  offset). An older core leaves it off: `GetPrivateData` fails.
+- **Shader bytecode for offline study** (appended 2026-12-08; a developer's diagnostic, off by default).
+  `multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines is written once to `<captures_dir>\shaders\vs-<hash>.dxbc` / `ps-<hash>.dxbc` (at most
+  4096 a process; `SQVFR_MVS_COUNT_SHADERS_DUMPED` counts them). A game's shaders are its own: keep the files local,
+  never in a repository or a release.
+- **A widened multisampled texture sampled through a Texture2D declaration** (appended 2026-12-08; off by default).
+  A game that binds a multisampled view where its pixel shader declares a plain `Texture2D` and samples it by UV reads
+  it as a 2D texture of the real width: widened, the eye arrives squeezed.
+  `multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1)` before the game makes its pixel shaders: each pixel shader
+  that samples a `Texture2D` carries `sqvfr::kMultiViewSampleScaleRegisters` (those registers) and its twin
+  `sqvfr::kMultiViewSampleScaleTwin`, which multiplies each such address by its register's row of the pixel slot's
+  buffer: bind `sqvfr::MultiViewPixelConstantsScaled` there, `sqvfr::multi_view_sample_scale` (asked / real) in the
+  widened register's row (every other row stays 1). Exact at texel centres; a gather in the eye's last column reaches
+  the room's first texel. `SQVFR_MVS_COUNT_SAMPLE_SCALE_*` count them.
+- **Which texture registers a shader declares** (appended 2026-12-08; off by default).
+  `multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines carries `sqvfr::kMultiViewShaderResources` (its declared registers, and which of them are
+  multisampled): a register a shader doesn't declare is never read, whatever is bound there.
+- **What a layout made before the service saw the device holds, measured** (appended 2026-12-08; off by default).
+  D3D11 can't describe a layout, and one made before the device was hooked or adopted carries no
+  `kMultiViewLayoutKind`. `multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1)` before the game makes its vertex shaders:
+  each vertex shader the service examines carries `sqvfr::kMultiViewInputEchoStride` (0: it reads nothing from its
+  layout, so any layout doubles as it is) and, with a stride, its input echo `kMultiViewInputEcho` and the echo's
+  stream-output shader `kMultiViewInputEchoStreamOut`. Bind the echo and that geometry shader with the game's layout,
+  every vertex buffer slot reading one pattern, stream out one point at `StartInstanceLocation` 0, 1 and 65537: three
+  identical vertices mean the shader reads no per-instance data through that layout (double it as it is); differing ones
+  mean it does (draw it for the eye alone, or again for the second view). Put the game's state back after; read the
+  result a frame later. Assetto Corsa's mod does this (`src/games/ac/mod_layout_probe.*`).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
@@ -183,8 +278,9 @@ pass and switches them in. What each side does:
     end. Draws go on as the game made them.
   - **Instancing:** make every draw with twice its instances (your `draw_replace` observer: a draw without instances
     becomes an instanced one with 2). Where the bound input layout's kind is `kMultiViewLayoutPerInstance`, bind its
-    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device), a
-    per-instance one with no twin, an indirect draw whose count the GPU writes: draw that draw for the eye alone.
+    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device:
+    measurable with `SQVFR_MVS_INPUT_ECHO`, above), a per-instance one with no twin, an indirect draw whose count the GPU
+    writes: draw that draw for the eye alone.
 - **A shader with no twin** (the log says why, at most eight times: `...: no instanced twin: <reason>`) draws in the
   eye alone: with the game's own shader, its draw lands in viewport 0 only. Count them; a few are normal (full-screen
   passes), many mean this game needs passes of your own.
@@ -338,7 +434,7 @@ default and when it's called. Any method you don't override answers "the core's 
 | **QVFR, a moving box** (eye tracking, per-frame sizes) | The focus box where the player looks | Everything above, plus a frame record per frame: `qvfr_take_frame` fills `SqvfrViews4Frame` with what that frame was drawn with (each eye's outer and focus tangents, the focus camera's turn, the views' sizes), in drawing order; `qvfr_latest_frame` the same without taking it. `qvfr_note_views` gives you the FOV the game renders with. |
 | **QVFR with the views in your own textures** (your own DLSS) | The same four views, for a game that renders each view into a texture of its own and whose mod runs its own DLSS or TAA per view (an OpenVR game through OpenComposite) | `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1: the core offers the game only the periphery's size (times `qvfr_offer_scale`, when its targets need room beside the eyes it draws), the game draws its two eyes there, and you draw the focus views into textures of your own. At every xrEndFrame `qvfr_views_atlas_rects` hands the core one texture with all four views (the game's eye images copied in, each eye's region of its submitted image in `rects`) and their places in it. `qvfr_focus_dlss` 1 when your mod runs the focus views' upscaler: the headset menu then offers their DLSS mode and preset, handed to you by `qvfr_set_dlss`. `defer_swapchain_destroy` 1 when the game destroys swapchains on another thread than its frames' (OpenComposite games). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"` (README section 8). The reference for this hand-off is Sim-QVFR's own ACC adapter (`src/games/acc/adapter.cpp` in Sim-QVFR's source: its API route). Since 2.0.1 ACC no longer uses that route by default: it draws the four views inside ACC's own engine, which changes ACC's code (its `mod.json` declares `patchesGameCode`), and the API route stays only behind the developer key `[experiment] acc_rendering_method=api`. The API route is still the one to copy for a mod that works at the API layer. |
 | **QVFR at the D3D12 level** | The same, for a D3D12 game | See section 2, "D3D12 games": what today's core has, and what you build yourself. |
-| **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. |
+| **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. A game whose eye targets are made once while its focus sizes stay live (its periphery and eye scale apply only at its next start): also answer `qvfr_periphery_next_start` with 1 (appended 2026-12-08; an older core ignores it), and the headset menu says so on its Resolution rows. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
 | **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
@@ -469,8 +565,12 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `ini_path`, `log_dir`, `captures_dir`, `core_dir` | The launch's ini (the game's settings copy for this run), the session log's folder, the folder for diagnostic images, and the core's own folder (where the NVIDIA and AMD runtime DLLs it ships sit). Never null. |
 | `mod_setting` | One of your `settings.json` values as text (`sqvfr::setting_on`, `setting_choice`, `setting_float`, `setting_int` wrap it). |
 | `d3d11_hooks_install`, `_uninstall`, `_rescan`, `_bypass`, `_installed`, `_retarget` | The game's D3D11 immediate context observed (the next table). `_installed`: whether hooks are in. `_retarget`: observing moves to another immediate context, for a game whose OpenXR session and renderer use two devices (your `other_targets` observer sees the binds there first). |
-| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
+| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `multi_view_shaders_slots` (appended): the slots the twins read their remap from, before the install. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
 | `view_rect` | Where each of the four views sits in your target (`sqvfr::view_rect`). |
+| `view_rect_in_image` | Appended after ABI 1 froze. Separate views with room beside each eye (`qvfr_separate_views` with the multi-view layout): where each view sits inside its own eye's image, the eye at the top-left and its focus view beside it, at the launch's or the live sizes (`sqvfr::view_rect_in_image`; false for any other layout, or from an older core). |
+| `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
+| `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
+| `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |

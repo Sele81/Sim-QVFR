@@ -11,12 +11,14 @@
 
 #include <windows.h>
 
+#include "games/ac/game.h"
 #include "games/ace/game.h"
 #include "games/acc/game.h"
 #include "games/lmu/game.h"
 #include "games/xplane/game.h"
 #include "ini_put.h"
 #include "lang.h"
+#include "layer/menu_features.h"
 #include "quad/corner_fit.h"
 #include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
@@ -648,6 +650,99 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 next |= n.find(L"next launch") != std::wstring::npos;
             check(menu_pages(g).size() == 4 && !has_page(g, MenuPage::View) && next,
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
+        }
+        {
+            // A game whose focus sizes are live but whose periphery waits for its next start (Assetto Corsa:
+            // GameAdapter::qvfr_periphery_next_start): the Resolution section says so; without the flag (every other
+            // game, an older mod) no such note, as before; without live resolution the old note, not this one.
+            SettingsMenu g = c;
+            const auto noted = [](const SettingsMenu& m, const wchar_t* text) {
+                bool found = false;
+                for (const std::wstring& n : menu_notes(m))
+                    found |= n.find(text) != std::wstring::npos;
+                return found;
+            };
+            const wchar_t* kNote = L"Periphery resolution applies at the next launch in this game; focus density and "
+                                   L"size apply now";
+            check(!noted(g, kNote) && !noted(g, L"next launch"), "live resolution: no next-launch note (as before)");
+            g.launch.peripheryNextStart = true;
+            check(noted(g, kNote) && !noted(g, L"Resolution changes apply at the next launch"),
+                  "the periphery at the next start: its note on the Resolution section");
+            g.launch.liveResolution = false;
+            check(!noted(g, kNote) && noted(g, L"Resolution changes apply at the next launch in this game"),
+                  "no live resolution: the old note, not the periphery's");
+        }
+        {
+            // Assetto Corsa (2026-12-09), its menu from its GameFeatures as the layer takes them (menu_features.h), its
+            // mod answering qvfr_live_resolution 1 and qvfr_periphery_next_start 1: Sharpening after Focus density, the
+            // Color page, the View page with the helmet and (mod 0.9.2) the crop, held to the next start, no eye off or
+            // showcase, and the periphery's note.
+            SettingsMenu g = c;
+            layer::menu_game_features(g.launch, ac::kGame.features, true);
+            const games::GameFeatures& f = ac::kGame.features;
+            check(f.sharpening && f.helmet && f.liveResolution && f.peripheryNextStart && f.multiViewSwitch && f.fovCrop &&
+                      !f.multiView && !f.nativeQuadViews && !f.eyeOff && !f.focusMask && !f.showcase && !f.gpuRegulator &&
+                      !f.objectDetail && !f.sideLoadedDlss && !f.layerMultiView && !f.carLighting && !f.focusCorridor &&
+                      !f.peripheryTextureMatch,
+                  "Assetto Corsa's features: sharpening, the helmet, the FOV crop, live resolution with the periphery at "
+                  "the next start, the multi-view Rendering card; nothing else");
+            check(has(g, MenuItem::Sharpening) && at(g, MenuItem::Sharpening) == at(g, MenuItem::Density) + 1 &&
+                      has_page(g, MenuPage::Color) && has_page(g, MenuPage::View),
+                  "Assetto Corsa: Sharpening after Focus density, a Color page and a View page");
+            bool noted = false;
+            for (const std::wstring& n : menu_notes(g))
+                noted |= n.find(L"Periphery resolution applies at the next launch in this game; focus density and size "
+                                L"apply now") != std::wstring::npos;
+            check(noted, "Assetto Corsa: the Resolution section's note (the periphery at the next race, the focus now)");
+            SettingsMenu v = g;
+            check(go(v, MenuPage::View) && has(v, MenuItem::Helmet) && has(v, MenuItem::Crop) && !has(g, MenuItem::EyeOff),
+                  "Assetto Corsa: the View page holds the helmet and the crop; no eye off");
+            {  // (mod 0.9.3) the crop shown now as a mask, rendered at the next race: the View page says so, in place of
+               // the live crop's notes
+                const auto notes_of = [](const SettingsMenu& m, bool& shown, bool& looser, bool& next, bool& live) {
+                    shown = looser = next = live = false;
+                    for (const std::wstring& n : menu_notes(m)) {
+                        shown |= n == L"Shown now; the game renders the smaller view from the next race";
+                        looser |= n == L"Less crop than at this race's start applies at the next race";
+                        next |= n.find(L"The crop applies at the next launch in this game") != std::wstring::npos;
+                        live |= n.find(L"Less crop than at launch") != std::wstring::npos;
+                    }
+                };
+                bool shown, looser, next, live;
+                notes_of(v, shown, looser, next, live);
+                check(g.launch.cropNextStart && shown && !looser && !next && !live,
+                      "Assetto Corsa: the View page says the crop shows now and renders at the next race");
+                SettingsMenu w = v;  // a race started with 10% top and outer; asked: 20% top, 5% outer
+                w.launch.cropWidth = 50;  // (the live crop's kept-share note never shows here)
+                w.launch.cropLaunchTop = 10;
+                w.launch.cropLaunchOuter = 10;
+                w.values.crop = true;
+                w.values.cropTop = 20;
+                w.values.cropOuter = 5;
+                notes_of(w, shown, looser, next, live);
+                check(shown && looser && !next && !live, "a side looser than the race's start: it waits, said");
+                w.values.cropOuter = 10;
+                notes_of(w, shown, looser, next, live);
+                check(shown && !looser, "every side as tight or tighter: shown now, nothing waits");
+                w.values.crop = false;  // the crop off: every launch side is looser
+                notes_of(w, shown, looser, next, live);
+                check(shown && looser, "the crop turned off mid-race: it waits for the next race");
+                w.values.helmet.on = true;  // nothing masked live with the helmet on: the whole crop at the next race
+                notes_of(w, shown, looser, next, live);
+                check(!shown && !looser && next, "the helmet on: the crop applies at the next launch");
+                SettingsMenu other = c;  // every other game: no such flag, no such note
+                layer::menu_game_features(other.launch, lmu::kGame.features, false);
+                check(!other.launch.cropNextStart, "another game with the crop (LMU): the crop live, as before");
+            }
+            SettingsMenu h = g;
+            check(go(h, MenuPage::Headset) && !has(h, MenuItem::ShowcaseStock), "Assetto Corsa: no showcase on the Headset page");
+            // An older mod (no qvfr_periphery_next_start, 0): live as the other games, no periphery note.
+            SettingsMenu o = c;
+            layer::menu_game_features(o.launch, ac::kGame.features, false);
+            bool oldNote = false;
+            for (const std::wstring& n : menu_notes(o))
+                oldNote |= n.find(L"next launch") != std::wstring::npos;
+            check(!o.launch.peripheryNextStart && !oldNote, "a mod that doesn't say: no periphery note");
         }
         {
             // X-Plane 12, its pages from its GameFeatures as the layer sets them (xr_layer.cpp): no FOV crop or helmet,

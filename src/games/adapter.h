@@ -266,6 +266,10 @@ public:
     // Live resolution works this run (GameInfo::features.liveResolution, unless the adapter knows better once QVFR
     // started: a game whose views resize live only with an experiment on).
     virtual bool qvfr_live_resolution() const { return info() && info()->features.liveResolution; }
+    // With live resolution: the periphery's size (and the eye scale) applies only at the game's next start (it makes its
+    // eye targets once), the focus sizes live; the headset menu says so on its resolution rows. Default: no (every
+    // built-in game, every mod that doesn't answer SqvfrMod::qvfr_periphery_next_start).
+    virtual bool qvfr_periphery_next_start() const { return false; }
     // Live focus box and focus cull, from the next frame the game fills on.
     virtual void qvfr_set_live(double focusFraction, double focusFractionY, double cullScale, bool gaze) = 0;
     // The focus mask ([quad] focus_mask; quad/focus_mask.h), live: the focus shape as the compositor composes it (the

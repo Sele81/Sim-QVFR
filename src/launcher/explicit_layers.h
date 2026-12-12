@@ -45,7 +45,8 @@ struct Ledger {
     bool operator==(const Ledger&) const = default;
 };
 
-std::string ledger_text(const Ledger& ledger);
+// `key`: the key the header names, in full (empty: HKLM's explicit key, the elevated launches').
+std::string ledger_text(const Ledger& ledger, const std::wstring& key = {});
 bool parse_ledger(const std::string& text, Ledger& out);
 
 // Adds a value (REG_DWORD 0) for each of `manifests` under root\subkey, each written into the ledger at
@@ -62,6 +63,10 @@ bool ledger_game_started(const std::wstring& ledgerPath, const ProcessStamp& gam
 // rights) stays listed for the next time. False if any couldn't. Only a .json straight in one of our run folders
 // (a run-* folder beside the ledger's folder) is ever taken out; anything else a ledger lists is ignored, with a note.
 bool unregister_layers(HKEY root, const wchar_t* subkey, const std::wstring& ledgerPath, std::vector<std::wstring>& notes);
+// unregister_layers with `ours` deciding which of the ledger's values may come out (the rest ignored, with a note): the
+// implicit registration's (implicit_layer.h) is this install's own manifest, not a run folder's.
+bool unregister_listed(HKEY root, const wchar_t* subkey, const std::wstring& ledgerPath,
+                       const std::function<bool(const std::wstring&)>& ours, std::vector<std::wstring>& notes);
 
 // Every ledger in `folder` whose launch is over (its game gone; not started and its launcher gone): unregistered.
 void sweep_ledgers(HKEY root, const wchar_t* subkey, const std::wstring& folder, std::vector<std::wstring>& notes,

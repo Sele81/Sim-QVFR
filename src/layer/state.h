@@ -223,6 +223,23 @@ struct Experiment {
         cropOuter = c.outer;
         cropInner = c.inner;
     }
+    // A game whose crop is held at the launch's (live_ini.cpp crop_held: Assetto Corsa): the crop shown now, each side
+    // the larger of the asked and the launch's (fov_crop.h shown_crop); cropMasked when it masks beyond the launch's
+    // (views4_d3d11.cpp submits the composed eyes' shown part; views.cpp keeps the boxes inside it). Never set for any
+    // other game.
+    std::atomic<double> cropShownTop = 0, cropShownBottom = 0, cropShownOuter = 0, cropShownInner = 0;
+    std::atomic<bool> cropMasked = false;
+    FovCrop crop_shown() const { return {cropShownTop, cropShownBottom, cropShownOuter, cropShownInner}; }
+    void set_crop_shown(const FovCrop& c, bool masked) {
+        cropShownTop = c.top;
+        cropShownBottom = c.bottom;
+        cropShownOuter = c.outer;
+        cropShownInner = c.inner;
+        cropMasked = masked;
+    }
+    // [mod_ac] ac_crop_live_probe=1 (development builds; a game whose crop is held): the hold released, the crop live as
+    // for any other game, so the mod's crop check says whether the game follows a crop changed while it runs.
+    bool cropLiveProbe = false;
     // Atomic: live settings (live_reload), changed between frames while other threads read them.
     std::atomic<double> focusFraction = 0.35;  // of the view's tangent-space width (focus_percent)
     std::atomic<double> focusFractionY = 0;    // of its height (focus_height_percent); 0 = the same as the width

@@ -27,6 +27,16 @@ public:
     bool install(void* object, std::size_t minSlots, std::initializer_list<VtableEntry> entries);
     // True while the object still points at the copy (something else may have replaced its vtable pointer since).
     bool installed() const;
+    // More entries replaced later (the copy installed and still pointed at): a new copy with them, published whole as
+    // install does; the old copy stays allocated (a call may be on its way through it). `original` receives the
+    // object's own entry (its module's vtable). False and nothing changed: not installed (or replaced since), an entry
+    // beyond the vtable, or no memory.
+    bool add(std::initializer_list<VtableEntry> entries);
+    // Another object of the same class (its vtable pointer the module's vtable this copy was made of) pointed at the
+    // same copy: one copy shared by many objects, nothing allocated. False: another vtable, or already pointed elsewhere.
+    bool adopt(void* object) const;
+    // The module's vtable this copy was made of (null before install).
+    void* const* own() const { return own_; }
     // The object pointed back at its own vtable if it still points at the copy. The copy stays allocated: a call may
     // be on its way through it.
     void remove();

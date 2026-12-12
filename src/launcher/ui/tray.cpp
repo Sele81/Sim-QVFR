@@ -270,6 +270,11 @@ void count_launch(const games::GameInfo& game) {
 }
 
 bool show_hidden_launcher() {
+    // SIM_QVFR_LAUNCHER_ALONE=1: this window opens whatever else runs (checking a build's window beside a player's own
+    // launcher hidden in the tray, which must not be brought out).
+    wchar_t alone[4] = {};
+    if (GetEnvironmentVariableW(L"SIM_QVFR_LAUNCHER_ALONE", alone, 4) && alone[0] == L'1')
+        return false;
     for (HWND w = FindWindowExW(nullptr, nullptr, L"QvfrLauncher", nullptr); w;
          w = FindWindowExW(nullptr, w, L"QvfrLauncher", nullptr)) {
         if (IsWindowVisible(w))

@@ -1,5 +1,6 @@
 #include "settings.h"
 
+#include <cmath>
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
@@ -58,7 +59,7 @@ LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo) {
     return l;
 }
 
-bool fits_launch(const Settings& s, const LaunchSizes& launch) {
+bool fits_launch(const Settings& s, const LaunchSizes& launch, bool peripheryLive) {
     if (!launch.known)
         return false;
     // The focus views' size against the native eye, as the layer computes it (percent, rounded there).
@@ -67,6 +68,12 @@ bool fits_launch(const Settings& s, const LaunchSizes& launch) {
     int top = 0, bottom = 0, outer = 0, inner = 0;
     swscanf_s(launch.crop.c_str(), L"%d,%d,%d,%d", &top, &bottom, &outer, &inner);
     const double launchWidth = launch.outer * (100 - outer - inner) / 100.0, launchHeight = launch.outer * (100 - top - bottom) / 100.0;
+    if (!peripheryLive && (std::abs(s.outer * s.crop_width() - launchWidth) > 0.5 ||
+                           std::abs(s.outer * s.crop_height() - launchHeight) > 0.5))
+        return false;
+    // ... and its FOV crop, side by side: the layer holds the launch's crop until the next start (layer/live_ini.cpp).
+    if (!peripheryLive && !launch.crop.empty() && crop_key(s) != launch.crop)
+        return false;
     return s.outer * s.crop_width() <= launchWidth + 0.5 && s.outer * s.crop_height() <= launchHeight + 0.5 &&
            focusWidth <= launch.focusWidth + 0.5 && focusHeight <= launch.focusHeight + 0.5;
 }

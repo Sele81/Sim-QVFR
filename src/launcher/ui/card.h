@@ -158,6 +158,13 @@ bool game_core_card(const std::string& id, Card& out);
 // layout.json, that layout's (Picture's and Headset's places; the Game tab is always Sim-QVFR's); then the mods'
 // sections that name that tab, each a card "From <mod>".
 std::vector<Card> tab_cards(Tab tab);
+// A game another program starts (GameInfo::externalStart: Assetto Corsa from Content Manager): first on its Game tab, its
+// implicit registration's state and switches, what the game needs, and what changes when (pane_games.cpp). False for
+// any other game.
+bool external_start_card(Card& out);
+// Its buttons (kImplicitAction's option).
+enum ImplicitAction { kImplicitEnable, kImplicitDisable, kImplicitMoveHere, kImplicitMachineOn, kImplicitMachineOff,
+                      kImplicitGuide, kImplicitOpenComposite, kImplicitMachineMoveHere };
 Card own_fg_card();  // Sim-QVFR's frame generation (LMU, ACE), on the Picture tab (pane_games.cpp)
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any

@@ -211,7 +211,10 @@ enum Ctl {
     kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15,
     // A scrollbar (controls.cpp scroll_marks; option: its ScrollTarget): its thumb dragged, its track clicked a page on.
     // The pointer's only: the wheel and the keyboard scroll as ever, and a screen reader isn't shown it.
-    kScrollbar
+    kScrollbar,
+    // The Game tab's card of a game another program starts (Assetto Corsa; pane_games.cpp external_start_card): an action
+    // (option: ImplicitAction).
+    kImplicitAction
 };
 
 // What a scrollbar scrolls: the page, the open panel, a mod's Details over the Settings panel.
@@ -887,6 +890,9 @@ void capture_poll();
 
 // pane_checks.cpp
 void fix_check(const Check& c);
+// A guide link (preflight.h's kAcGuideUrl, ...): the package's own copy beside the launcher when it has one
+// (local_guide; its default viewer, else Notepad), else the link in the browser.
+void open_guide(const std::wstring& url);
 // A check about a feature that can be turned off (Foveated DLSS, DLSS): what it turns off ("Foveated DLSS"), or empty.
 std::wstring check_feature(const Check& c);
 void turn_off_for(const Check& c);
@@ -930,6 +936,10 @@ bool mod_game_card(Card& card);
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
+// A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
+bool shown_game_experimental();
+// The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.
+void implicit_action(int action);
 // A game with a tab unless hidden: installed, or mod_game_approved (pane_games.cpp).
 bool shown_by_default(const games::GameInfo& game);
 // The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.

@@ -20,6 +20,7 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../engine/texture_widen.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -36,6 +37,7 @@
 #include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
+#include "compare_regions.h"
 #include "mod.hpp"
 #include "mod_ext.h"
 #include "mod_guard.h"
@@ -146,7 +148,11 @@ namespace ch = context_hooks;
 static_assert(int{SQVFR_D3D11_UNMAP} == int{ch::kUnmap} &&
                   int{SQVFR_D3D11_RESOLVE_SUBRESOURCE} == int{ch::kResolveSubresource} &&
                   int{SQVFR_D3D11_DRAW_INSTANCED} == int{ch::kDrawInstanced} &&
-                  int{SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1} == int{ch::kPSSetConstantBuffers1},
+                  int{SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1} == int{ch::kPSSetConstantBuffers1} &&
+                  int{SQVFR_D3D11_CLEAR_STATE} == int{ch::kClearState} &&
+                  int{SQVFR_D3D11_COPY_RESOURCE} == int{ch::kCopyResource} &&
+                  int{SQVFR_D3D11_COPY_SUBRESOURCE_REGION} == int{ch::kCopySubresourceRegion} &&
+                  int{SQVFR_D3D11_COPY_SUBRESOURCE_REGION1} == int{ch::kCopySubresourceRegion1},
               "mod_api.h's D3D11 entries follow context_hooks.h's");
 
 SqvfrD3D11Observers modObservers = {};
@@ -253,6 +259,26 @@ void t_bind(ID3D11DeviceContext* c, ch::Entry e, UINT start, UINT count, void* c
              reinterpret_cast<const uint32_t*>(num));
 }
 
+SqvfrCopyCall c_copy_call(const ch::CopyCall& call) {
+    return {sizeof(SqvfrCopyCall), static_cast<int32_t>(call.entry), static_cast<void*>(call.dst), call.dstSub,
+            call.dstX, call.dstY, call.dstZ, static_cast<void*>(call.src), call.srcSub,
+            static_cast<const void*>(call.box), call.flags};
+}
+bool t_copy(ID3D11DeviceContext* c, const ch::CopyCall& call) {
+    const SqvfrCopyCall cc = c_copy_call(call);
+    return mod_call("d3d11.copy", modObservers.copy, static_cast<void*>(c), &cc) != 0;
+}
+void t_copy_after(ID3D11DeviceContext* c, const ch::CopyCall& call, bool replaced) {
+    const SqvfrCopyCall cc = c_copy_call(call);
+    mod_call("d3d11.copy_after", modObservers.copy_after, static_cast<void*>(c), &cc, b(replaced));
+}
+bool t_resolve_replace(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub,
+                       DXGI_FORMAT f) {
+    return mod_call("d3d11.resolve_replace", modObservers.resolve_replace, static_cast<void*>(c), static_cast<void*>(dst),
+                    static_cast<uint32_t>(dstSub), static_cast<void*>(src), static_cast<uint32_t>(srcSub),
+                    static_cast<uint32_t>(f)) != 0;
+}
+
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
     // A refusal says why (once each: a mod may ask every session): one observer set per process, so a second install
     // waits for d3d11_hooks_uninstall.
@@ -294,6 +320,9 @@ int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D1
     o.clear_target = modObservers.clear_target ? t_clear_target : nullptr;
     o.clear_depth = modObservers.clear_depth ? t_clear_depth : nullptr;
     o.bind = modObservers.bind ? t_bind : nullptr;
+    o.copy = modObservers.copy ? t_copy : nullptr;
+    o.copy_after = modObservers.copy_after ? t_copy_after : nullptr;
+    o.resolve_replace = modObservers.resolve_replace ? t_resolve_replace : nullptr;
     const bool hooked = ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o);
     if (!hooked)
         log_line("mod: d3d11_hooks_install refused: the hooking library couldn't start (the log line above says why)");
@@ -310,7 +339,10 @@ int32_t host_gpu_load_latest(SqvfrGpuLoad* out) {
     return b(g.valid);
 }
 void host_d3d11_hooks_rescan() { ch::rescan(); }
-void host_d3d11_hooks_uninstall() { ch::uninstall(); }
+void host_d3d11_hooks_uninstall() {
+    ch::uninstall();
+    compare_regions_release();  // (nothing to let go for a mod that never compared)
+}
 int32_t host_d3d11_hooks_installed() { return b(ch::installed()); }
 void host_d3d11_hooks_bypass(int32_t enter) {
     // A Bypass is a depth count on this thread (context_hooks.cpp): entering constructs one, leaving destroys one.
@@ -333,10 +365,29 @@ void host_mvs_option(int32_t option, int32_t on) {
         case SQVFR_MVS_OWN_PIXEL_LOADS: simqvfr::mvs::mvr_probe_own_pixel_loads(on != 0); break;
         case SQVFR_MVS_TINT_ROWS: simqvfr::mvs::mvr_probe_tint_rows(on != 0); break;
         case SQVFR_MVS_CB_ROWS: simqvfr::mvs::mvr_probe_cb_rows(on != 0); break;
+        case SQVFR_MVS_PIXEL_POSITION_TWINS: simqvfr::mvs::mvr_probe_pixel_position_twins(on != 0); break;
+        case SQVFR_MVS_KEEP_DEVICE_HOOKS: simqvfr::mvs::mvr_probe_keep_device_hooks(on != 0); break;
+        case SQVFR_MVS_MS_DIMS_TWINS: simqvfr::mvs::mvr_probe_ms_dims_twins(on != 0); break;
+        case SQVFR_MVS_ADOPT_EXISTING_DEVICE: simqvfr::mvs::mvr_probe_adopt_existing(on != 0); break;
+        case SQVFR_MVS_MARK_SEEN: simqvfr::mvs::mvr_probe_mark_seen(on != 0); break;
+        case SQVFR_MVS_DUMP_SHADERS: simqvfr::mvs::mvr_probe_dump_shaders(on != 0); break;
+        case SQVFR_MVS_SAMPLE_SCALE_TWINS: simqvfr::mvs::mvr_probe_sample_scale_twins(on != 0); break;
+        case SQVFR_MVS_SHADER_RESOURCES: simqvfr::mvs::mvr_probe_shader_resources(on != 0); break;
+        case SQVFR_MVS_INPUT_ECHO: simqvfr::mvs::mvr_probe_input_echo(on != 0); break;
         default: break;
     }
 }
 void host_mvs_frame_end() { simqvfr::mvs::mvr_probe_frame_end(); }
+int32_t host_mvs_slots(uint32_t vertexSlot, uint32_t pixelSlot) {
+    std::string why;
+    if (simqvfr::mvs::mvr_probe_remap_slots(vertexSlot, pixelSlot, &why)) {
+        logf("mod: multi-view twins read their remap from vertex constant buffer %u, pixel %u", vertexSlot, pixelSlot);
+        return 1;
+    }
+    logf("mod: multi_view_shaders_slots(%u, %u) refused: %s; the twins keep vertex slot %u, pixel %u", vertexSlot,
+         pixelSlot, why.c_str(), simqvfr::mvs::mvr_probe_vertex_remap_slot(), simqvfr::mvs::mvr_probe_pixel_remap_slot());
+    return 0;
+}
 int32_t host_mvs_backend() {
     switch (simqvfr::mvs::mvr_probe_backend()) {
         case simqvfr::mvs::MvrBackend::nvapi: return SQVFR_MVS_BACKEND_NVAPI;
@@ -355,6 +406,29 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_LAYOUT_GENERATION: return mvs::mvr_probe_layout_generation();
         case SQVFR_MVS_COUNT_SHADER_GENERATION: return mvs::mvr_shader_generation();
         case SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION: return mvs::mvr_pixel_shader_generation();
+        case SQVFR_MVS_COUNT_PIXEL_POSITION_TWINS: return mvs::mvr_probe_stats().pixelPositionTwins;
+        case SQVFR_MVS_COUNT_TEXTURES_WIDENED: return simqvfr::widen::textures_widened();
+        case SQVFR_MVS_COUNT_WIDENED_EXTRA_BYTES: return simqvfr::widen::extra_bytes();
+        case SQVFR_MVS_COUNT_MS_DIMS_TWINS: return mvs::mvr_probe_stats().msDimsTwins;
+        case SQVFR_MVS_COUNT_MS_DIMS_SHADERS: return mvs::mvr_probe_stats().msDimsShaders;
+        case SQVFR_MVS_COUNT_SESSION_DEVICE: return static_cast<uint64_t>(mvs::mvr_probe_session_device().kind);
+        case SQVFR_MVS_COUNT_SESSION_DEVICE_QPC: return static_cast<uint64_t>(mvs::mvr_probe_session_device().hookedQpc);
+        case SQVFR_MVS_COUNT_SESSION_VERTEX_SHADERS: return mvs::mvr_probe_session_device().vertexShaders;
+        case SQVFR_MVS_COUNT_SESSION_PIXEL_SHADERS: return mvs::mvr_probe_session_device().pixelShaders;
+        case SQVFR_MVS_COUNT_SESSION_INPUT_LAYOUTS: return mvs::mvr_probe_session_device().inputLayouts;
+        case SQVFR_MVS_COUNT_SESSION_TEXTURES: return mvs::mvr_probe_session_device().textures;
+        case SQVFR_MVS_COUNT_FIRST_WIDEN_MATCH_QPC: return static_cast<uint64_t>(simqvfr::widen::first_match_qpc());
+        case SQVFR_MVS_COUNT_ADOPTION: return static_cast<uint64_t>(mvs::mvr_probe_adoption_state());
+        case SQVFR_MVS_COUNT_ADOPTION_PATCHED_ENTRIES: return static_cast<uint64_t>(mvs::mvr_probe_adoption_patched_entries());
+        case SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN: return mvs::mvr_probe_seen_marked();
+        case SQVFR_MVS_COUNT_GETDESC_FUNCTION_HOOK: return static_cast<uint64_t>(simqvfr::widen::getdesc_hook_state());
+        case SQVFR_MVS_COUNT_GETDESC_THROUGH_VTABLE: return simqvfr::widen::getdesc_through_vtable();
+        case SQVFR_MVS_COUNT_GETDESC_PAST_VTABLE: return simqvfr::widen::getdesc_past_vtable();
+        case SQVFR_MVS_COUNT_SHADERS_DUMPED: return mvs::mvr_probe_shaders_dumped();
+        case SQVFR_MVS_COUNT_SAMPLE_SCALE_TWINS: return mvs::mvr_probe_stats().sampleScaleTwins;
+        case SQVFR_MVS_COUNT_SAMPLE_SCALE_SHADERS: return mvs::mvr_probe_stats().sampleScaleShaders;
+        case SQVFR_MVS_COUNT_SHADER_RESOURCES: return mvs::mvr_probe_shader_resources_given();
+        case SQVFR_MVS_COUNT_INPUT_ECHOES: return mvs::mvr_probe_input_echoes();
         default: return 0;
     }
 }
@@ -506,6 +580,25 @@ int32_t host_view_rect(const SqvfrHost*, int32_t view, uint32_t targetWidth, uin
     }
     const int w = static_cast<int>(targetWidth), h = static_cast<int>(targetHeight);
     const ViewRect r = columns ? views4_rect_eye_columns(layout, view, w, h) : views4_rect(layout, view, w, h);
+    sqvfr::write_sized(out, SqvfrRect{sizeof(SqvfrRect), r.left, r.top, r.width, r.height});
+    return 1;
+}
+
+// Separate views with room beside each eye (SqvfrHost::view_rect_in_image): each view's rect in its own eye's image.
+int32_t host_view_rect_in_image(const SqvfrHost*, int32_t view, uint32_t imageWidth, uint32_t imageHeight,
+                                SqvfrRect* out) {
+    if (!out || imageWidth == 0 || imageHeight == 0 || imageWidth > 1u << 16 || imageHeight > 1u << 16)
+        return 0;
+    Views4Layout layout;
+    {
+        std::lock_guard<std::mutex> lock(viewLayoutMutex);
+        if (!viewLayoutKnown || viewEyeColumns)
+            return 0;
+        layout = viewLayout;
+    }
+    ViewRect r;
+    if (!views4_rect_beside(layout, view, static_cast<int>(imageWidth), static_cast<int>(imageHeight), r))
+        return 0;
     sqvfr::write_sized(out, SqvfrRect{sizeof(SqvfrRect), r.left, r.top, r.width, r.height});
     return 1;
 }
@@ -756,6 +849,59 @@ static int32_t host_framegen_wanted() {
     return wanted ? 1 : 0;
 }
 
+// Texture widening (engine/texture_widen.h); nothing thrown crosses the table.
+int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
+    try {
+        if (!rule)
+            return b(simqvfr::widen::set_rule(nullptr));
+        const SqvfrTextureWidenRule r = sqvfr::read_sized(rule);
+        simqvfr::widen::Rule w;
+        w.minSamples = r.minSamples;
+        w.width = r.width;
+        w.height = r.height;
+        w.bindAny = r.bindAny;
+        w.extraWidth = r.extraWidth;
+        w.extraHeight = r.extraHeight;
+        w.reportAskedDesc = r.reportAskedDesc != 0;
+        return b(simqvfr::widen::set_rule(&w));
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t host_texture_widened(void* texture, SqvfrTextureWidened* out) {
+    simqvfr::widen::Widened w;
+    if (!out || !simqvfr::widen::widened(texture, w))
+        return 0;
+    sqvfr::write_sized(out, SqvfrTextureWidened{sizeof(SqvfrTextureWidened), w.askedWidth, w.askedHeight, w.width,
+                                                w.height, w.format, w.samples});
+    return 1;
+}
+
+// Two regions of the game's textures compared (compare_regions.h); nothing thrown crosses the table.
+int32_t host_compare_regions(void* context, void* textureA, const int32_t rectA[4], void* textureB, const int32_t rectB[4],
+                             const char* tag) {
+    try {
+        return compare_regions(context, textureA, rectA, textureB, rectB, tag);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int32_t host_compare_result(void* context, const char* tag, SqvfrCompareResult* out) {
+    try {
+        return compare_result(context, tag, out);
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t host_save_region(void* context, void* texture, const int32_t rect[4], const char* tag) {
+    try {
+        return save_region(context, texture, rect, tag);
+    } catch (...) {
+        return 0;
+    }
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -799,6 +945,13 @@ const SqvfrHost& host_table() {
         h.fixation_metres = host_fixation_metres;
         h.qvfr_off_test = host_qvfr_off_test;
         h.framegen_wanted = host_framegen_wanted;
+        h.multi_view_shaders_slots = host_mvs_slots;
+        h.view_rect_in_image = host_view_rect_in_image;
+        h.compare_regions = host_compare_regions;
+        h.compare_result = host_compare_result;
+        h.save_region = host_save_region;
+        h.texture_widen = host_texture_widen;
+        h.texture_widened = host_texture_widened;
         return h;
     }();
     return host;

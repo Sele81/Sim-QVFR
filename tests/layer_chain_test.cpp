@@ -2,6 +2,7 @@
 // bug left only the first and last), fake layers walking the linked chain as real layers do (each checks
 // its node's name and calls the next layer's create with the next node), and a real LoadLibrary and
 // negotiation of the built sim-qvfr.dll from a manifest.
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -114,6 +115,50 @@ int SIM_QVFR_TEST_MAIN(int, char** argv) {
           "chain: a missing library is refused, with the reason");
     std::error_code ec;
     fs::remove_all(folder, ec);
+
+    // Registered as an implicit layer it loads into every OpenXR app: in one that isn't a game (this test program), with
+    // no SIM_QVFR_* variable but a chain asked for, the layer passes xrCreateInstance straight down, chains nothing and
+    // makes no file or folder (no log) beside itself.
+    {
+        const fs::path package = fs::temp_directory_path() / "simqvfr-chain-inert", layerDir = package / "layer";
+        fs::remove_all(package, ec);
+        fs::create_directories(layerDir);
+        fs::copy_file(here / "sim-qvfr.dll", layerDir / "sim-qvfr.dll", ec);
+        {
+            std::ofstream m(layerDir / "XR_APILAYER_SIM_qvfr.json", std::ios::trunc);
+            m << "{\"file_format_version\":\"1.0.0\",\"api_layer\":{\"name\":\"XR_APILAYER_SIM_qvfr\",\"library_path\":"
+                 "\".\\\\sim-qvfr.dll\",\"api_version\":\"1.0\",\"implementation_version\":\"1\"}}";
+        }
+        for (const wchar_t* v : {L"SIM_QVFR_INI", L"SIM_QVFR_LOG", L"SIM_QVFR_RUNTIME_INFO", L"SIM_QVFR_SETTINGS",
+                                 L"SIM_QVFR_LOG_LEVEL", L"SIM_QVFR_LAUNCH"})
+            SetEnvironmentVariableW(v, nullptr);
+        SetEnvironmentVariableW(chain::kChainVariable, L"XR_APILAYER_NOT_THERE");
+        const auto files = [&] {
+            std::vector<std::wstring> out;
+            for (fs::recursive_directory_iterator it(package, ec), end; !ec && it != end; it.increment(ec))
+                out.push_back(it->path().wstring());
+            std::sort(out.begin(), out.end());
+            return out;
+        };
+        const std::vector<std::wstring> before = files();
+        chain::Layer inert;
+        const bool negotiated = chain::load(layerDir.wstring(), "XR_APILAYER_SIM_qvfr", inert, why);
+        visited.clear();
+        XrInstanceCreateInfo createInstance{XR_TYPE_INSTANCE_CREATE_INFO};
+        XrApiLayerCreateInfo layerCreate{};
+        layerCreate.nextInfo = &self;  // this layer's node, the runtime below it
+        XrInstance made = XR_NULL_HANDLE;
+        const XrResult created =
+            negotiated ? inert.createApiLayerInstance(&createInstance, &layerCreate, &made) : XR_ERROR_INITIALIZATION_FAILED;
+        check(negotiated && XR_SUCCEEDED(created) && visited == std::vector<std::string>{"runtime"} &&
+                  made == reinterpret_cast<XrInstance>(0x1234),
+              "inert: outside a game xrCreateInstance goes straight to the runtime, the chain not loaded");
+        check(files() == before, "inert: no file or folder made beside the layer (no log)");
+        SetEnvironmentVariableW(chain::kChainVariable, nullptr);
+        if (HMODULE m = GetModuleHandleW((layerDir / "sim-qvfr.dll").c_str()))
+            FreeLibrary(m);
+        fs::remove_all(package, ec);
+    }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

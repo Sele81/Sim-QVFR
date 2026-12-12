@@ -90,6 +90,15 @@ int SIM_QVFR_TEST_MAIN() {
                   "preflight: LMU on a build Sim-QVFR wasn't made for: a warning, the launch not held back");
             simqvfr::games::set_launcher_game(ace::kGame);
         }
+        {  // Assetto Corsa: no build pinned at all (nothing of its code used): any build is fine, said as OK.
+            simqvfr::games::set_launcher_game(ac::kGame);
+            checks = preflight_checks(in);
+            build = find(checks, "build");
+            check(ac::kGame.anyBuild && ac::kGame.buildCount == 0 && build && build->tone == CheckTone::Ok &&
+                      build->title.find(L"Any game build") != std::wstring::npos,
+                  "preflight: Assetto Corsa (no build pinned): any build, OK");
+            simqvfr::games::set_launcher_game(ace::kGame);
+        }
         in.build = BuildState::Hashing;
         checks = preflight_checks(in);
         check(find(checks, "build")->tone == CheckTone::Pending && worst_tone(checks) == CheckTone::Ok,
@@ -115,7 +124,8 @@ int SIM_QVFR_TEST_MAIN() {
         // The launcher's game ([launcher] game): by id in any case; ACC's launch and what it has so far.
         std::size_t count = 0;
         const simqvfr::games::GameInfo* const* all = simqvfr::games::all_games(count);
-        check(count == 7 && all[5] == &ets2::kGame && all[6] == simqvfr::games::game_by_id("rf2") && all[0] == &ace::kGame && all[1] == &acc::kGame && all[2] == &xplane::kGame &&
+        check(count == 8 && all[5] == &ets2::kGame && all[6] == simqvfr::games::game_by_id("rf2") && all[7] == &ac::kGame &&
+                  simqvfr::games::game_by_id("AC") == &ac::kGame && all[0] == &ace::kGame && all[1] == &acc::kGame && all[2] == &xplane::kGame &&
                   all[3] == &lmu::kGame && all[4] == &ats::kGame && simqvfr::games::game_by_id("ATS") == &ats::kGame && simqvfr::games::game_by_id("ACC") == &acc::kGame &&
                   simqvfr::games::game_by_id("XPlane") == &xplane::kGame && simqvfr::games::game_by_id("LMU") == &lmu::kGame &&
                   simqvfr::games::game_by_id("nope") == nullptr,
@@ -464,6 +474,27 @@ int SIM_QVFR_TEST_MAIN() {
         check(simqvfr::sha256_file(hashed.c_str()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
                   simqvfr::sha256_file((folder / "missing").c_str()).empty(),
               "sha256_file: a known digest; empty for a missing file");
+    }
+
+    // The guides: the package's own copy beside the launcher (package.ps1 docs\guides\*.md), else GitHub's.
+    {
+        const fs::path pkg = folder / "guide-pkg";
+        check(local_guide(pkg.wstring(), kAcGuideUrl).empty() && local_guide(pkg.wstring(), kAcOpenCompositeGuideUrl).empty(),
+              "guides: none in the folder, the links on GitHub");
+        fs::create_directories(pkg / "docs" / "guides", ec);
+        write_file((pkg / "docs" / "guides" / "assetto-corsa.md").wstring(), "# Assetto Corsa");
+        const std::wstring local = (pkg / "docs" / "guides" / "assetto-corsa.md").wstring();
+        check(local_guide(pkg.wstring(), kAcGuideUrl) == local && local_guide(pkg.wstring(), kAcOpenCompositeGuideUrl) == local,
+              "guides: the package's Assetto Corsa guide, for the card's guide and its OpenComposite steps (anchor dropped)");
+        check(local_guide(pkg.wstring(), kOpenCompositeGuideUrl).empty(),
+              "guides: a doc the package doesn't ship (ACC's OpenComposite page) stays GitHub's");
+        write_file((pkg / "docs" / "x.txt").wstring(), "x");
+        check(local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/x.txt").empty() &&
+                  local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/../README.md").empty() &&
+                  local_guide(pkg.wstring(), L"https://github.com/Williem3/Sim-QVFR/blob/main/src/x.md").empty() &&
+                  local_guide(pkg.wstring(), L"https://example.com/docs/guides/assetto-corsa.md").empty() &&
+                  local_guide(L"", kAcGuideUrl).empty(),
+              "guides: only a .md under docs of this repository's main branch, never out of the folder");
     }
 
     fs::remove_all(folder, ec);

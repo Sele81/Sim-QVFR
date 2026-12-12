@@ -41,6 +41,15 @@ enum class CheckFix { None, OpenReleases, StartSteam, ShowFile, OpenLayers, Turb
                       InstallOpenVr };
 inline constexpr wchar_t kOpenCompositeGuideUrl[] =
     L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/acc-opencomposite.md";
+// Assetto Corsa's guide (a game another program starts): its OpenComposite steps (system\x64) and its setup.
+inline constexpr wchar_t kAcGuideUrl[] = L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/assetto-corsa.md";
+inline constexpr wchar_t kAcOpenCompositeGuideUrl[] =
+    L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/assetto-corsa.md#1-opencomposite-for-assetto-corsa";
+// The guides above as a package ships them (package.ps1 copies docs\guides\*.md beside the launcher): a link into this
+// repository's docs on GitHub's main branch is read from the launcher's folder when the file is there (a test build's
+// guide isn't on main yet), else from GitHub. `url`'s file under `launcherFolder` (the anchor dropped), a plain file
+// only; empty: not there, or not a link into the repository's docs.
+std::wstring local_guide(const std::wstring& launcherFolder, const std::wstring& url);
 
 struct Check {
     std::string id;  // stable: the tests' and the log's name for it

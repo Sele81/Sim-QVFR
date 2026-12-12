@@ -26,7 +26,7 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "2.0.3")
+set(SIM_QVFR_RELEASE "2.0.4")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
 # The release channel: stable, or nightly (package.ps1 -Nightly). Since 2.0.0 it names the package only: a stable
 # launcher's update check looks only at sim-qvfr-*.zip packages, a nightly one only at sqvfr-nightly-*.zip. Every build
@@ -265,7 +265,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -350,7 +350,8 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp)
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
+  src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -367,6 +368,11 @@ sim_qvfr_version_info(sim_qvfr sim-qvfr.dll VFT_DLL "Sim-QVFR OpenXR layer")
 sim_qvfr_public_pdb(sim_qvfr)
 # A linker map next to the DLL, to name the layer's frames in a game's crash call stack (no effect on the code).
 target_link_options(sim_qvfr PRIVATE /MAP)
+# dinput8.dll delay-loaded: loaded, it starts two threads of its own at once (inputhost.dll's and a thread pool worker),
+# and the layer, registered implicitly, loads into every OpenXR program. Only the pad watch of a game calls it
+# (input/pad_input.cpp), so every other program keeps no thread of ours (implicit_start_test).
+target_link_options(sim_qvfr PRIVATE /DELAYLOAD:DINPUT8.dll)
+target_link_libraries(sim_qvfr PRIVATE delayimp)
 if(SIM_QVFR_NGX_DLL)
   add_custom_command(TARGET sim_qvfr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SIM_QVFR_NGX_DLL}" $<TARGET_FILE_DIR:sim_qvfr>/nvngx_dlss.dll)
@@ -480,7 +486,7 @@ if(SIM_QVFR_LMU_AS_MOD)
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp
     src/engine/d3d11_vtables.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp
     src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
-    src/engine/d3d11_copy_guard.cpp)
+    src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp)
   target_include_directories(sim_qvfr_lmu PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_lmu PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_lmu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
@@ -578,6 +584,37 @@ if(SIM_QVFR_RF2_AS_MOD)
   add_dependencies(sim_qvfr sim_qvfr_rf2)
 endif()
 
+# Assetto Corsa (experimental): Sim-QVFR's own mod built with the mod SDK alone, as a community mod is (sdk/, the
+# headers of src/mod_api only: no core_shim.cpp, nothing of src/games, layer, quad or engine), mods/ac/sim-qvfr-ac.dll.
+# What sqvfr_add_mod (sdk/cmake/SqvfrMod.cmake) does, mirrored: its own folder is <build>/mods/<config>/<id> where the
+# core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
+# for a first-party mod (the package stamps "sdk" itself).
+set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
+  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
+  src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
+  src/games/ac/mod_layout_probe.cpp)
+add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
+target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
+target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
+target_compile_definitions(sim_qvfr_ac PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(sim_qvfr_ac PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sim_qvfr_ac PRIVATE d3dcompiler dxgi shell32 ole32 uuid)  # W0's self-check shaders (Windows' own DLL); W3's VRAM cap; 0.9.0's setup check (Documents)
+set_target_properties(sim_qvfr_ac PROPERTIES OUTPUT_NAME sim-qvfr-ac
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ac)
+sim_qvfr_version_info(sim_qvfr_ac sim-qvfr-ac.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa (experimental)")
+sim_qvfr_public_pdb(sim_qvfr_ac)
+# Its mod.json and settings.json beside it at every build (a change to either alone, with no DLL to relink, still
+# reaches the build folder: a POST_BUILD step would miss it).
+add_custom_target(sim_qvfr_ac_files ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sim_qvfr_ac>
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/mod.json
+          $<TARGET_FILE_DIR:sim_qvfr_ac>/mod.json
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ac/settings.json
+          $<TARGET_FILE_DIR:sim_qvfr_ac>/settings.json
+  VERBATIM)
+add_dependencies(sim_qvfr sim_qvfr_ac sim_qvfr_ac_files)
+
 # Offline check of the layer chain (tests/layer_chain_test.cpp): it negotiates the built sim-qvfr.dll.
 sim_qvfr_test(layer_chain_test tests/layer_chain_test.cpp)
 target_include_directories(layer_chain_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -585,6 +622,14 @@ target_compile_definitions(layer_chain_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_compile_options(layer_chain_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(layer_chain_test PRIVATE sim_qvfr_core)
 add_dependencies(layer_chain_test sim_qvfr)
+# Offline check of the layer's implicit start and the gate that keeps it inert elsewhere (tests/implicit_start_test.cpp):
+# it negotiates the built sim-qvfr.dll in copies of the test program named after games.
+sim_qvfr_test(implicit_start_test tests/implicit_start_test.cpp)
+target_include_directories(implicit_start_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(implicit_start_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(implicit_start_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(implicit_start_test PRIVATE sim_qvfr_core)
+add_dependencies(implicit_start_test sim_qvfr)
 
 # Offline check of the D3D12 swapchain-write trace on a WARP device (tests/d3d12_trace_test.cpp).
 sim_qvfr_test(d3d12_trace_test tests/d3d12_trace_test.cpp)
@@ -729,6 +774,13 @@ target_include_directories(lmu_mvr_probe_test PRIVATE src)
 target_compile_definitions(lmu_mvr_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_mvr_probe_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_mvr_probe_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# The multi-view service's backend rule (tests/mvr_backend_rule_test.cpp, src/engine/mvr_backend_rule.h): NVIDIA's
+# multi-view rendering on RTX 20 or newer only, instancing otherwise; the keys multi_view_software and
+# multi_view_force_nvidia; an RTX's choice as before.
+sim_qvfr_test(mvr_backend_rule_test tests/mvr_backend_rule_test.cpp)
+target_include_directories(mvr_backend_rule_test PRIVATE src)
+target_compile_options(mvr_backend_rule_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of an object pointed at a vtable copy, on a WARP device (tests/object_vtable_test.cpp).
 sim_qvfr_test(object_vtable_test tests/object_vtable_test.cpp)
@@ -898,6 +950,9 @@ sqvfr_add_mod(hello ID hello VERSION 0.1.0 SOURCES sdk/examples/hello/hello.cpp
 sim_qvfr_test(mod_api_test tests/mod_api_test.cpp)
 target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
 add_dependencies(mod_api_test sqvfr_mod_hello)
+# Assetto Corsa's mod (built with the SDK alone, above): mod_api_test loads it as the loader does.
+target_compile_definitions(mod_api_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"")
+add_dependencies(mod_api_test sim_qvfr_ac)
 target_include_directories(mod_api_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(mod_api_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(mod_api_test PRIVATE /W4 /permissive- /utf-8)
@@ -905,6 +960,116 @@ target_link_libraries(mod_api_test PRIVATE sim_qvfr_core d3d11)
 if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(mod_api_test PRIVATE SIM_QVFR_SCS_AS_MOD)
 endif()
+
+# ABI 1's promise to mods already built (tests/sdk_abi1_compat_test.cpp): a mod compiled against the SDK's headers as they
+# were frozen on 2026-12-06 (tests/sdk_abi1_snapshot_2026-12-06, a copy never edited again; never src/mod_api), loaded by
+# the current core. Built like any mod (sqvfr_add_mod) with only the snapshot on its include path.
+set(_sqvfr_sdk_include ${SQVFR_SDK_INCLUDE})
+set(SQVFR_SDK_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_snapshot_2026-12-06)
+sqvfr_add_mod(abi1compat ID abi1compat VERSION 0.1.0 SOURCES tests/sdk_abi1_compat_mod.cpp
+  MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_compat_mod.json)
+set(SQVFR_SDK_INCLUDE ${_sqvfr_sdk_include})
+sim_qvfr_test(sdk_abi1_compat_test tests/sdk_abi1_compat_test.cpp)
+target_compile_definitions(sdk_abi1_compat_test PRIVATE "SQVFR_ABI1_COMPAT_DLL=L\"$<TARGET_FILE:sqvfr_mod_abi1compat>\""
+  "SQVFR_ABI1_COMPAT_ID=\"abi1compat\"" "SQVFR_ABI1_COMPAT_SDK=\"2026-12-06 (2.0.0's ABI)\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(sdk_abi1_compat_test sqvfr_mod_abi1compat)
+target_include_directories(sdk_abi1_compat_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_options(sdk_abi1_compat_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sdk_abi1_compat_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# The same mod and checks against the SDK headers exactly as the v2.0.1 release shipped them
+# (tests/sdk_abi1_snapshot_v2.0.1, the tag's src/mod_api files byte for byte, never edited): 2.0.1 appended to ABI 1
+# (SqvfrLiveView's sharpness and grade), so the 2026-12-06 copy, identical in its ABI to 2.0.0's, no longer stands for
+# every release. One more copy per release whose public headers change.
+set(_sqvfr_sdk_include ${SQVFR_SDK_INCLUDE})
+set(SQVFR_SDK_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_snapshot_v2.0.1)
+sqvfr_add_mod(abi1compat201 ID abi1compat201 VERSION 0.1.0 SOURCES tests/sdk_abi1_compat_mod.cpp
+  MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/tests/sdk_abi1_compat_mod_v2.0.1.json)
+target_compile_definitions(sqvfr_mod_abi1compat201 PRIVATE "SQVFR_ABI1_COMPAT_MOD_ID=\"abi1compat201\"")
+set(SQVFR_SDK_INCLUDE ${_sqvfr_sdk_include})
+sim_qvfr_test(sdk_abi1_compat_v2_0_1_test tests/sdk_abi1_compat_test.cpp)
+target_compile_definitions(sdk_abi1_compat_v2_0_1_test PRIVATE
+  "SQVFR_ABI1_COMPAT_DLL=L\"$<TARGET_FILE:sqvfr_mod_abi1compat201>\"" "SQVFR_ABI1_COMPAT_ID=\"abi1compat201\""
+  "SQVFR_ABI1_COMPAT_SDK=\"v2.0.1\"" UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(sdk_abi1_compat_v2_0_1_test sqvfr_mod_abi1compat201)
+target_include_directories(sdk_abi1_compat_v2_0_1_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_options(sdk_abi1_compat_v2_0_1_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sdk_abi1_compat_v2_0_1_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# The multi-view twins' remap slots (tests/multi_view_slots_test.cpp): the defaults byte for byte as before, a chosen slot
+# drawn on WARP.
+sim_qvfr_test(multi_view_slots_test tests/multi_view_slots_test.cpp)
+target_include_directories(multi_view_slots_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_slots_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_slots_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_slots_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# SQVFR_MVS_KEEP_DEVICE_HOOKS (tests/multi_view_keep_hooks_test.cpp): device creation kept hooked past the first session,
+# the game's later device hooked from its creation, the runtime's left alone (WARP).
+sim_qvfr_test(multi_view_keep_hooks_test tests/multi_view_keep_hooks_test.cpp)
+target_include_directories(multi_view_keep_hooks_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_keep_hooks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_keep_hooks_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_keep_hooks_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# SQVFR_MVS_ADOPT_EXISTING_DEVICE (tests/multi_view_adopt_test.cpp): devices made before the service installs adopted at
+# the game's first call on them (D3D11's device functions hooked), the runtime's left alone, one service per call (WARP).
+sim_qvfr_test(multi_view_adopt_test tests/multi_view_adopt_test.cpp)
+target_include_directories(multi_view_adopt_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_adopt_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_adopt_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_adopt_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# The same where something got to D3D11 first (tests/multi_view_adopt_cases_test.cpp): d3d11's vtable entry overwritten
+# in place by another hooker (d3d11's own function hooked from its file), a wrapper device over a real one (WARP).
+sim_qvfr_test(multi_view_adopt_cases_test tests/multi_view_adopt_cases_test.cpp)
+target_include_directories(multi_view_adopt_cases_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_adopt_cases_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_adopt_cases_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_adopt_cases_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Texture widening (tests/texture_widen_test.cpp): SqvfrHost::texture_widen on WARP devices the multi-view service
+# hooked: what matches, the widened textures drawn and read back as asked, GetDesc answering the asked size.
+sim_qvfr_test(texture_widen_test tests/texture_widen_test.cpp)
+target_include_directories(texture_widen_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(texture_widen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(texture_widen_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(texture_widen_test PRIVATE sim_qvfr_core d3d11 d3dcompiler dxgi)
+# reportAskedDesc at the function level (tests/texture_widen_getdesc_test.cpp): d3d11's GetDesc / GetDesc1 hooked at the
+# rule's first widened creation (nothing hooked without the option), a cached pointer to the function answering the
+# asked size (refused: the leak reproduced, a CSP-style pass squeezed), the other interfaces, D3D11's own use unaffected.
+sim_qvfr_test(texture_widen_getdesc_test tests/texture_widen_getdesc_test.cpp)
+target_include_directories(texture_widen_getdesc_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(texture_widen_getdesc_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(texture_widen_getdesc_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(texture_widen_getdesc_test PRIVATE sim_qvfr_core d3d11 d3dcompiler dxgi)
+
+# The MS-dims twin (tests/ms_dims_twin_test.cpp): dxbc::add_ms_dims on synthetic shaders and on WARP (Assetto Corsa's
+# depth copy on a widened depth reproduced exactly), the service's SQVFR_MVS_MS_DIMS_TWINS.
+sim_qvfr_test(ms_dims_twin_test tests/ms_dims_twin_test.cpp)
+target_include_directories(ms_dims_twin_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ms_dims_twin_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ms_dims_twin_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ms_dims_twin_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# The sample-scale twin and the resource record (tests/sample_scale_twin_test.cpp): dxbc::add_sample_scale and
+# dxbc::shader_resources on synthetic shaders and on WARP (a multisampled view sampled through a Texture2D declaration,
+# widened: the twin reproduces the unwidened result exactly), the service's SQVFR_MVS_SAMPLE_SCALE_TWINS and
+# SQVFR_MVS_SHADER_RESOURCES (off by default: nothing). With SIM_QVFR_AC_SHADER_DUMPS (a local folder of Assetto Corsa's
+# dumped shaders, never in the repository) the game's own side passes too.
+sim_qvfr_test(sample_scale_twin_test tests/sample_scale_twin_test.cpp)
+target_include_directories(sample_scale_twin_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(sample_scale_twin_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(sample_scale_twin_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(sample_scale_twin_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# A game's shaders against the twins at a chosen remap slot (tests/multi_view_census_check.cpp): not in the suite (no _test
+# suffix); its arguments are folders of a game's shader bytecode, kept local.
+sim_qvfr_test(multi_view_census_check tests/multi_view_census_check.cpp)
+target_include_directories(multi_view_census_check PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(multi_view_census_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(multi_view_census_check PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(multi_view_census_check PRIVATE sim_qvfr_core d3d11)
 
 # Offline check of the frame records carried to the composition (tests/frame_records_test.cpp).
 sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
@@ -917,6 +1082,11 @@ sim_qvfr_test(layer_hooks_test tests/layer_hooks_test.cpp)
 target_include_directories(layer_hooks_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(layer_hooks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(layer_hooks_test PRIVATE sim_qvfr_layer)
+# The layer's xrPollEvent: interaction profile changes the game could not act on held back (tests/profile_event_test.cpp).
+sim_qvfr_test(profile_event_test tests/profile_event_test.cpp)
+target_include_directories(profile_event_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(profile_event_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(profile_event_test PRIVATE sim_qvfr_layer)
 
 # Offline check of turbo mode's frame loop (layer/turbo.h) against fake runtimes, alone and through the layer's
 # xrWaitFrame and xrBeginFrame (tests/turbo_test.cpp).
@@ -1062,6 +1232,195 @@ sim_qvfr_test(focus_turn_test tests/focus_turn_test.cpp)
 target_include_directories(focus_turn_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(focus_turn_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
+# The image comparison's maths (engine/image_compare.h): LMU's measures unchanged by the move, and the cell measure the
+# compare_regions service logs (tests/image_compare_test.cpp).
+sim_qvfr_test(image_compare_test tests/image_compare_test.cpp)
+target_include_directories(image_compare_test PRIVATE src)
+target_compile_definitions(image_compare_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(image_compare_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(image_compare_test PRIVATE sim_qvfr_core d3d11)
+
+# SqvfrHost::compare_regions on a WARP device (tests/compare_regions_test.cpp): identical regions, a brightness scale, a
+# 2-pixel shift, different sizes, MSAA, the queue's bound and the release at the hooks' uninstall.
+sim_qvfr_test(compare_regions_test tests/compare_regions_test.cpp)
+target_include_directories(compare_regions_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(compare_regions_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(compare_regions_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(compare_regions_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Offline check of Assetto Corsa's mod probe, its pure parts: passes, the eye pass rule on a frame shaped as the stock
+# game's, cbCamera's fields and the eyes' off-axis comparison (tests/ac_probe_test.cpp).
+sim_qvfr_test(ac_probe_test tests/ac_probe_test.cpp)
+target_include_directories(ac_probe_test PRIVATE src src/mod_api)
+target_compile_options(ac_probe_test PRIVATE /W4 /permissive- /utf-8)
+
+# Offline check of Assetto Corsa's live eye tracker (tests/ac_tracker_test.cpp): the tracker on the game's frame shape
+# (learning the side passes, the post's start, the frames that don't match), which span is which eye.
+sim_qvfr_test(ac_tracker_test tests/ac_tracker_test.cpp)
+target_include_directories(ac_tracker_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_tracker_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_AC_FRAMES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/ac-frames/session-20261206-184135-frames-600-1500.txt")
+target_compile_options(ac_tracker_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_tracker_test PRIVATE sim_qvfr_core)
+
+# Offline check of Assetto Corsa's W0, its pure parts (tests/ac_w0_test.cpp): settings, the room from the layout, the
+# verdict line; AC's identity on this path (no features.multiView).
+sim_qvfr_test(ac_w0_test tests/ac_w0_test.cpp)
+target_include_directories(ac_w0_test PRIVATE src src/mod_api)
+target_compile_options(ac_w0_test PRIVATE /W4 /permissive- /utf-8)
+
+# Offline check of Assetto Corsa's W2, its pure parts (tests/ac_w2_test.cpp): settings, the focus view's geometry and the
+# twins' remap, the atlas, the colour transfer's reference fit, the compare rule and the verdict.
+sim_qvfr_test(ac_w2_test tests/ac_w2_test.cpp)
+target_include_directories(ac_w2_test PRIVATE src src/mod_api)
+target_compile_options(ac_w2_test PRIVATE /W4 /permissive- /utf-8)
+
+# Assetto Corsa's asked-size copies of widened multisampled textures (tests/ac_asked_copy_test.cpp, the mod's own
+# src/games/ac/mod_asked_copy.cpp) on WARP: per-sample exact (RGBA16F, R8, D32), the game's PS_361 reader from a widened
+# depth byte-identical to the asked-size run with the copy, the state restored, freshness, release.
+sim_qvfr_test(ac_asked_copy_test tests/ac_asked_copy_test.cpp src/games/ac/mod_asked_copy.cpp)
+target_include_directories(ac_asked_copy_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_asked_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_asked_copy_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_asked_copy_test PRIVATE d3d11 d3dcompiler)
+
+# Assetto Corsa's mod 0.8.1 (tests/ac_layout_probe_warp_test.cpp, the mod's own src/games/ac/mod_layout_probe.cpp): input
+# layouts made before the service adopted the device, measured with the core's input echoes (SQVFR_MVS_INPUT_ECHO) on
+# WARP: per-vertex, per-instance (step rate 1 and 2), an unread per-instance element, a shader reading nothing, a shader
+# made before the adoption; the game's state put back; a doubled draw through each kind.
+sim_qvfr_test(ac_layout_probe_warp_test tests/ac_layout_probe_warp_test.cpp src/games/ac/mod_layout_probe.cpp)
+target_include_directories(ac_layout_probe_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ac_layout_probe_warp_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_layout_probe_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_layout_probe_warp_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Assetto Corsa's mod on a WARP device through the core's hooks (tests/ac_w0_warp_test.cpp): W0 on a frame of the game's
+# shape: the eye-size multisampled textures widened, the depth copy by its MS-dims twin, the final identical to a plain
+# lower-resolution run, the self-check and the verdict.
+sim_qvfr_test(ac_w0_warp_test tests/ac_w0_warp_test.cpp)
+target_compile_definitions(ac_w0_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w0_warp_test sim_qvfr_ac)
+target_include_directories(ac_w0_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w0_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w0_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W1 (mod 0.4.0): the default variant with ac_w1=1 (the second view into the room by instancing on WARP, the eye's
+# own camera): the W0 checks unchanged, the room the eye's part byte for byte, the W1 compares and verdict PASS; with
+# ac_w1_pixel_twins=0 the colour compare FAILS.
+sim_qvfr_test(ac_w1_warp_test tests/ac_w0_warp_test.cpp)
+target_compile_definitions(ac_w1_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W1=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w1_warp_test sim_qvfr_ac)
+target_include_directories(ac_w1_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w1_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w1_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W2 (mod 0.5.0): Assetto Corsa's mod with ac_w2=1 on WARP (tests/ac_w2_warp_test.cpp): an off-axis camera,
+# the eyes drawn right eye first, OpenComposite's copies into swapchain images, the core's compose played (the record and
+# the atlas): the eye order learned, the focus view's geometry against a render with its own projection, the colour
+# transfer against the scene through the game's post, the compares and the verdict PASS.
+sim_qvfr_test(ac_w2_warp_test tests/ac_w2_warp_test.cpp)
+target_compile_definitions(ac_w2_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w2_warp_test sim_qvfr_ac)
+target_include_directories(ac_w2_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w2_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w2_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W3 (mod 0.6.0): W3's pure parts (tests/ac_w3_test.cpp): the room rule, the live size and its clamp, W3's compare
+# rule on synthetic pictures (a real seam FAILS), the verdict.
+sim_qvfr_test(ac_w3_test tests/ac_w3_test.cpp)
+target_include_directories(ac_w3_test PRIVATE src src/mod_api)
+target_compile_options(ac_w3_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W3 on WARP (tests/ac_w3_warp_test.cpp): a box moving every frame (records = the box drawn, the room against a
+# reference per box), a live size change, a live box change, the clamp, W3's compares and verdict PASS.
+sim_qvfr_test(ac_w3_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.8.1: the same with ac_w3_box_at_eye=1: a locate after the frame's take and before eye 0's scene takes the box again
+# there (the record that box, both eyes drawn with it; a locate between the eyes still kept for the next frame).
+sim_qvfr_test(ac_w3b_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3b_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W3_BOX_AT_EYE=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3b_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3b_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3b_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3b_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
+# chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
+sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
+target_include_directories(ac_w4_test PRIVATE src src/mod_api)
+target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W5 (mod 0.8.0): W5's pure parts (tests/ac_w5_test.cpp): its settings, the A/B's blocks, the census and the
+# left-out draws, the second view's viewport for a redraw, the verdict (PASS, and CHECK on any draw left to the eye alone,
+# a failed compare per backend, an A/B or refusal test that didn't happen); W4's structural rule on synthetic chain
+# variants (another build of each pass, the hardware resolve, the DOF/extra-effect pass, post-processing off), and its
+# fall-back reasons counted.
+sim_qvfr_test(ac_w5_test tests/ac_w5_test.cpp)
+target_include_directories(ac_w5_test PRIVATE src src/mod_api)
+target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
+# as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
+# the session's give-up (targets not widened, partly widened, nothing composed), the health line.
+# 2.0.3: the focus layer off for Assetto Corsa from a clean ini (quad/focus_layer_pick.h), the composed path.
+sim_qvfr_test(ac_release_test tests/ac_release_test.cpp)
+# Mod 0.9.2, the FOV crop (tests/ac_crop_test.cpp): the cropped eye at several crops and headset shapes, the offered size
+# and the mod's sizes from it, the box's angular size and its keeping inside the cropped view (the convergence kept), the
+# atlas, the self-check's crop line, the crop held at the launch's.
+sim_qvfr_test(ac_crop_test tests/ac_crop_test.cpp)
+target_include_directories(ac_crop_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_crop_test PRIVATE /W4 /permissive- /utf-8)
+target_include_directories(ac_release_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_release_test PRIVATE /W4 /permissive- /utf-8)
+# Stage W4 (mod 0.7.0) on WARP (tests/ac_w4_warp_test.cpp): Assetto Corsa's post chain (a weighted resolve, a
+# brightness pass, YEBIS's input, a half-size glare, the tone pass from a vertex buffer, the final's fade) with the HUD
+# drawn in the scene: the focus picture by the replayed post against the chain run on a true focus-density render, W3's
+# seam measure, the replay checks and the verdict PASS; an unknown chain falls back to W3's transfer; ac_w4=0 unchanged.
+sim_qvfr_test(ac_w4_warp_test tests/ac_w4_warp_test.cpp)
+target_compile_definitions(ac_w4_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w4_warp_test sim_qvfr_ac)
+target_include_directories(ac_w4_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w4_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w4_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# The same with the game's device made before the layer loads (as Assetto Corsa's is): adopted at its first call
+# (SQVFR_MVS_ADOPT_EXISTING_DEVICE), the eye targets widened, the verdict PASS.
+sim_qvfr_test(ac_w0_adopt_warp_test tests/ac_w0_warp_test.cpp)
+target_compile_definitions(ac_w0_adopt_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W0_ADOPT=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w0_adopt_warp_test sim_qvfr_ac)
+target_include_directories(ac_w0_adopt_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w0_adopt_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w0_adopt_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# The same with Custom Shaders Patch's region reader as the mid-scene copy (its size from its constants): fed through a
+# pointer to d3d11's GetDesc called directly (the core's function-level GetDesc: the asked size), and fed the real width
+# (measured squeezed: the stretched copy; and 0.3.5's constant trigger with ac_stretch_measure=0); and (variant 3) a
+# reader whose vertex shader asks the widened depth its size and hands texel coordinates down (no constant shows it:
+# measured squeezed, stretched, verified; a clamping one reverted). All PASS but the clamping session, the final
+# byte-identical to the plain run's. Variant 4 (0.3.7): Assetto Corsa's side pass as its dumps showed it (a multisampled
+# view sampled through a Texture2D declaration): measured squeezed, drawn by its sample-scale twin, verified, the final
+# byte-identical; a post pass that doesn't declare the widened source NOT READ; the fallback and ac_sample_scale=0.
+foreach(_variant IN ITEMS 1 2 3 4)
+  if(_variant EQUAL 1)
+    set(_name ac_w0_csp_warp_test)
+  elseif(_variant EQUAL 2)
+    set(_name ac_w0_csp_real_warp_test)
+  elseif(_variant EQUAL 4)
+    set(_name ac_w0_sample_scale_warp_test)
+  else()
+    set(_name ac_w0_vs_texel_warp_test)
+  endif()
+  sim_qvfr_test(${_name} tests/ac_w0_warp_test.cpp)
+  target_compile_definitions(${_name} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W0_CSP=${_variant}
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_dependencies(${_name} sim_qvfr_ac)
+  target_include_directories(${_name} PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+  target_compile_options(${_name} PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(${_name} PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+endforeach()
+
 # Offline check of rFactor 2's QVFR pieces: atlas rule, layout, focus mapping, GPU regulator, eye passes (tests/rf2_test.cpp).
 sim_qvfr_test(rf2_test tests/rf2_test.cpp)
 target_include_directories(rf2_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1198,7 +1557,7 @@ configure_file(src/launcher/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/l
 add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/settings.cpp
   src/launcher/settings_per_game.cpp src/launcher/settings_upgrade.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
   src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/scs_game_config.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
-  src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/launcher/openvr_dll.cpp src/input/hotkeys.cpp
+  src/launcher/explicit_layers.cpp src/launcher/implicit_layer.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/launcher/openvr_dll.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
   src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
   src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
@@ -1572,6 +1931,10 @@ add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher)
 # A deterministic link (no time stamp in the exe): a build that changed nothing the tests use relinks to the same
 # bytes, which Windows Defender has already checked.
 target_link_options(sim_qvfr_tests PRIVATE /Brepro)
+# dinput8.dll delay-loaded as in the layer (above): implicit_start_test's copies of this program are the "other
+# OpenXR program" the layer must leave alone, so they start without it, as such a program does.
+target_link_options(sim_qvfr_tests PRIVATE /DELAYLOAD:DINPUT8.dll)
+target_link_libraries(sim_qvfr_tests PRIVATE delayimp)
 
 # The test program and the test helper: version info like the shipped binaries, and no manifest. Windows Defender
 # quarantined small unsigned test exes (Program:Win32/Wacapew.A!ml, Trojan:Win32/Cloxer). Scans of variants of the
@@ -1637,7 +2000,14 @@ set(SIM_QVFR_GPU_TESTS
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
-  mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+  mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
+  sdk_abi1_compat_test sdk_abi1_compat_v2_0_1_test multi_view_slots_test compare_regions_test ac_w0_warp_test multi_view_keep_hooks_test
+  texture_widen_test ms_dims_twin_test multi_view_adopt_test ac_w0_adopt_warp_test
+  multi_view_adopt_cases_test ac_asked_copy_test texture_widen_getdesc_test ac_w0_csp_warp_test
+  ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
+  ac_layout_probe_warp_test ac_w3b_warp_test
+  # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)

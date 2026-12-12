@@ -3,7 +3,7 @@
 // every struct survives the trip core -> C table -> C++ mod -> core (AdapterMod over a recording GameAdapter); the mod
 // is told which game it is in; and SCS Software's two games, still built in, reach the layer through one mod's tables.
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 
 #include <cmath>
@@ -21,6 +21,7 @@
 #include "version_compare.h"
 #include "games/scssoftware/ats/game.h"
 #include "games/scssoftware/ets2/game.h"
+#include "games/ac/game.h"
 #include "games/adapter.h"
 #include "games/lmu/game.h"
 #include "games/identity_adapter.h"
@@ -40,6 +41,7 @@
 #include "mod_api/mod.hpp"
 #include "mod_api/mod_multi_view.hpp"
 #include "engine/multi_view_shaders_abi.h"
+#include "engine/context_hooks.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
 
@@ -952,7 +954,8 @@ void host_table_filled() {
               h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
-              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted,
+              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted && h.multi_view_shaders_slots &&
+              h.view_rect_in_image && h.compare_regions,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -1152,6 +1155,92 @@ void host_view_rects() {
           "view_rect: an older out struct written only as far as its size");
 }
 
+// Separate views with room beside each eye (SqvfrHost::view_rect_in_image): each view's rect in its own eye's image, from
+// the layout's own maths (Views4Layout: beside_scale, layer_width, views4_live_one_size); 0 for another layout.
+void host_view_rects_in_image() {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    struct Separate final : sqvfr::Mod {
+        int32_t has_qvfr() override { return 1; }
+        int32_t qvfr_separate_views() override { return 1; }
+        bool qvfr_start(const SqvfrQvfrStart&) override { return true; }
+    } mod;
+    const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    std::string why;
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    if (!a) {
+        check(false, "view_rect_in_image: the table is taken");
+        return;
+    }
+    // Periphery 50%, focus views 60% x 45% of the native eye: the image the outer view's shape, beside_scale() times it.
+    QvfrStart s;
+    s.layout = simqvfr::views4_layout(0.5, 0.6, 0.45);
+    s.layout.secondViewRoom = s.layout.secondViewBeside = true;
+    check(a->qvfr_start(s), "view_rect_in_image: QVFR started (separate views, room beside)");
+    const Views4Layout& l = s.layout;
+    const int native = 2000;
+    const int W = static_cast<int>(l.layer_width() * native), H = static_cast<int>(l.layer_height() * native);
+    SqvfrRect r[4];
+    bool all = true;
+    for (int v = 0; v < 4; ++v) {
+        r[v] = sqvfr::sized<SqvfrRect>();
+        all = all && h.view_rect_in_image(&h, v, W, H, &r[v]) == 1;
+    }
+    char what[300];
+    std::snprintf(what, sizeof(what),
+                  "view_rect_in_image: image %dx%d (beside_scale %.4f): eye %dx%d at 0,0, focus %dx%d at %d,%d", W, H,
+                  l.beside_scale(), r[0].width, r[0].height, r[2].width, r[2].height, r[2].left, r[2].top);
+    // The eye: the outer view's size (the image 1 / beside_scale of it each way); its focus view beside it at its own
+    // size, inside the image.
+    check(all && r[0].left == 0 && r[0].top == 0 && std::abs(r[0].width - native * l.outer_width()) <= 1 &&
+              std::abs(r[0].height - native * l.outer_height()) <= 1 &&
+              std::abs(r[0].width - W / l.beside_scale()) <= 1 && r[2].left == r[0].width && r[2].top == 0 &&
+              std::abs(r[2].width - native * l.focus) <= 1 && std::abs(r[2].height - native * l.focusHeight) <= 1 &&
+              r[2].left + r[2].width <= W && r[2].height <= H && r[1].width == r[0].width && r[3].left == r[2].left &&
+              r[3].width == r[2].width,
+          what);
+    SqvfrRect viaHelper;
+    check(sqvfr::view_rect_in_image(&h, 2, W, H, viaHelper) && viaHelper.left == r[2].left && viaHelper.width == r[2].width,
+          "view_rect_in_image: mod.hpp's helper");
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, view_rect_in_image));
+    check(!sqvfr::view_rect_in_image(&oldCore, 2, W, H, viaHelper), "view_rect_in_image: a core without it, the helper says so");
+    SqvfrRect untouched = sqvfr::sized<SqvfrRect>();
+    untouched.left = 77;
+    check(h.view_rect_in_image(&h, 4, W, H, &untouched) == 0 && h.view_rect_in_image(&h, -1, W, H, &untouched) == 0 &&
+              h.view_rect_in_image(&h, 0, 0, H, &untouched) == 0 && untouched.left == 77 &&
+              h.view_rect_in_image(&h, 0, W, H, nullptr) == 0,
+          "view_rect_in_image: none for a view outside 0-3 or an empty image");
+    // Live sizes (the layer's live layout for separate views): periphery 40%, focus 50% x 40%, as the layer lays them out.
+    const Views4Layout live = simqvfr::views4_live_one_size(l, 0.4, 0.5, 0.4);
+    a->qvfr_set_live_layout(live);
+    SqvfrRect e = sqvfr::sized<SqvfrRect>(), f = sqvfr::sized<SqvfrRect>();
+    const bool liveOk = h.view_rect_in_image(&h, 0, W, H, &e) == 1 && h.view_rect_in_image(&h, 2, W, H, &f) == 1;
+    std::snprintf(what, sizeof(what), "view_rect_in_image: live, eye %dx%d, focus %dx%d at %d", e.width, e.height, f.width,
+                  f.height, f.left);
+    check(liveOk && std::abs(e.width - 2 * live.width[0] * W) <= 1 && std::abs(e.width - native * 0.4 * l.cropWidth) <= 1 &&
+              std::abs(e.height - native * 0.4) <= 1 && f.left == e.width && std::abs(f.width - native * 0.5) <= 1 &&
+              std::abs(f.height - native * 0.4) <= 1,
+          what);
+    // Another layout: no room (the layer without multi-view), or twice each way (lmu_mvr_beside=0), or eye columns.
+    QvfrStart plain;
+    plain.layout = simqvfr::views4_layout(0.5, 0.6, 0.45);
+    a->qvfr_start(plain);
+    SqvfrRect none = sqvfr::sized<SqvfrRect>();
+    const bool noRoom = h.view_rect_in_image(&h, 0, W, H, &none) == 0;
+    plain.layout.secondViewRoom = true;
+    a->qvfr_start(plain);
+    check(noRoom && h.view_rect_in_image(&h, 2, W, H, &none) == 0,
+          "view_rect_in_image: 0 without room beside the eyes (no multi-view, or twice each way)");
+    Recorder columns;
+    simqvfr::mod_api::AdapterMod columnsMod(columns);
+    const SqvfrMod ct = sqvfr::mod_table(columnsMod, "testgame");
+    auto c = PluginAdapter::create(&test_game(), &ct, why);
+    if (c) {
+        c->qvfr_start(s);
+        check(h.view_rect_in_image(&h, 0, W, H, &none) == 0, "view_rect_in_image: 0 for eye columns (view_rect's)");
+    }
+}
+
 // The patching services (mod_ext.h sqvfr.game_code) only for a table the core marked first-party: a community mod's
 // table, or a copy a mod made of a first-party one, gets null; a name or version the core hasn't, null too.
 void game_code_first_party_only() {
@@ -1204,6 +1293,220 @@ void sdk_example_loads() {
     check(GetFileAttributesW((std::wstring(folder) + L"\\mod.json").c_str()) != INVALID_FILE_ATTRIBUTES &&
               GetFileAttributesW((std::wstring(folder) + L"\\settings.json").c_str()) != INVALID_FILE_ATTRIBUTES,
           "sqvfr_add_mod puts mod.json and settings.json beside the DLL");
+}
+
+// Assetto Corsa's probe end to end on a WARP device, through the core's real D3D11 hooks: two sessions (OpenComposite
+// makes several), frames shaped as the game's (eye A and eye B into one MSAA target with depth at the offered size, each
+// followed by an eye-size non-MSAA pass, the 320-byte camera buffer at VS slot 0 rewritten between the eyes), and what
+// the probe writes into the log.
+void ac_mod_probe_on_warp(simqvfr::mod_api::PluginAdapter& a) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "a WARP device for Assetto Corsa's probe");
+        return;
+    }
+    constexpr UINT kW = 64, kH = 48;
+    D3D11_TEXTURE2D_DESC td = {kW, kH, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> scene, depth, finalA, finalB;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, finalARtv, finalBRtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    bool made = SUCCEEDED(device->CreateTexture2D(&td, nullptr, &scene)) &&
+                SUCCEEDED(device->CreateRenderTargetView(scene.Get(), nullptr, &sceneRtv));
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    made = made && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &depth)) &&
+           SUCCEEDED(device->CreateDepthStencilView(depth.Get(), &dd, &dsv));
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    made = made && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &finalA)) &&
+           SUCCEEDED(device->CreateRenderTargetView(finalA.Get(), nullptr, &finalARtv)) &&
+           SUCCEEDED(device->CreateTexture2D(&td, nullptr, &finalB)) &&
+           SUCCEEDED(device->CreateRenderTargetView(finalB.Get(), nullptr, &finalBRtv));
+    D3D11_BUFFER_DESC bd = {320, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    ComPtr<ID3D11Buffer> camera, other;
+    made = made && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &camera)) &&
+           SUCCEEDED(device->CreateBuffer(&bd, nullptr, &other));
+    check(made, "the probe's WARP targets and camera buffer");
+    if (!made)
+        return;
+    const auto write_camera = [&](float offAxis) {
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return;
+        float f[80] = {};
+        f[16] = 0.62f;
+        f[18] = offAxis;  // the projection's term at +72
+        f[21] = 0.78f;
+        f[30] = 1;
+        f[48] = offAxis * 0.1f;  // the camera's position (+192): the eyes 5 cm apart
+        f[56] = kW;
+        f[57] = kH;
+        std::memcpy(m.pData, f, sizeof(f));
+        context->Unmap(camera.Get(), 0);
+    };
+    const auto eye = [&](float offAxis, ID3D11RenderTargetView* final) {
+        write_camera(offAxis);
+        context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);  // the eye's start (the clear rule)
+        ID3D11RenderTargetView* rtv = sceneRtv.Get();
+        context->OMSetRenderTargets(1, &rtv, dsv.Get());
+        ID3D11Buffer* cb = camera.Get();
+        context->VSSetConstantBuffers(0, 1, &cb);
+        const D3D11_VIEWPORT vp = {0, 0, kW, kH, 0, 1};
+        context->RSSetViewports(1, &vp);
+        context->Draw(3, 0);
+        context->DrawInstanced(3, 5, 0, 0);
+        context->ResolveSubresource(finalA.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        context->OMSetRenderTargets(1, &final, nullptr);
+        context->Draw(3, 0);
+    };
+
+    const std::wstring logPath = simqvfr::log_file();
+    const auto log_size = [&] {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(logPath, ec);
+        return ec ? std::uintmax_t{0} : n;
+    };
+    const std::uintmax_t before = log_size();
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    a.views_offered(kW, kH);
+    a.d3d11_session(device.Get());
+    check(h.d3d11_hooks_installed() == 1, "Assetto Corsa's probe installs the core's D3D11 hooks at the session's device");
+    const auto log_has = [&](const char* s) {
+        std::ifstream in(logPath, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(before));
+        return std::string(std::istreambuf_iterator<char>(in), {}).find(s) != std::string::npos;
+    };
+    int frame = 0;
+    // The cameras come back a few frames after they were copied, once WARP has done the copies (later on a busy PC).
+    for (; frame < 8 || (frame < 300 && (frame % 8 != 0 || !log_has("frame 2: cbCamera is"))); ++frame) {
+        if (frame == 1) {  // something at VS slot 13 once
+            ID3D11Buffer* cb = other.Get();
+            context->VSSetConstantBuffers(13, 1, &cb);
+            ID3D11Buffer* none = nullptr;
+            context->VSSetConstantBuffers(13, 1, &none);
+        }
+        eye(-0.25f, finalARtv.Get());
+        eye(0.25f, finalBRtv.Get());
+        context->Flush();
+        a.frame_end();
+        if (frame >= 8)
+            Sleep(1);
+    }
+    a.session_destroyed();
+    check(h.d3d11_hooks_installed() == 0, "the session's end removes the hooks");
+    a.d3d11_session(device.Get());  // OpenComposite's next session
+    check(h.d3d11_hooks_installed() == 1, "the next session installs them again (no double install refused)");
+    for (; frame < 608; ++frame) {  // on to the first summary (every 600 frames)
+        eye(-0.25f, finalARtv.Get());
+        eye(0.25f, finalBRtv.Get());
+        a.frame_end();
+    }
+    a.session_destroyed();
+    check(h.d3d11_hooks_installed() == 0, "and removes them at its end");
+
+    std::string text;
+    {
+        std::ifstream in(logPath, std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(before));
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto has = [&](const char* s) { return text.find(s) != std::string::npos; };
+    check(has("ac probe: session 1: observing") && has("ac probe: session 2: observing") &&
+              has("ac probe: session 1 ended: hooks removed") && has("ac probe: session 2 ended: hooks removed") &&
+              !has("d3d11_hooks_install refused"),
+          "the probe's log: each session observed and ended, no install refused");
+    check(has("frame 0 described (1 of 3)") && has("frame 2 described (3 of 3)") && !has("described (4 of 3)") &&
+              has("3 frames described; from here one summary line every 600 frames"),
+          "the probe's log: the first three frames with eyes described, then summaries");
+    check(has("2 eyes by the clear rule (clear rule 2 eyes (2 eye-size MSAA depth clears), final rule 2 eyes)") &&
+              has("eye A: clear rule: the eye-size MSAA depth was cleared before pass 0, its first scene group pass 0") &&
+              has("eye B: clear rule: the eye-size MSAA depth was cleared before pass 2") &&
+              has("clear before pass 0: eye-size MSAA depth 64x48 D32_FLOAT x4"),
+          "the probe's log: eye A and eye B by the clear rule, the clears in the outline");
+    check(has("1 scene group from pass 0 into 64x48 R16G16B16A16_FLOAT x4") && has("2 scene draws") &&
+              has("0 side passes between its groups"),
+          "the probe's log: each eye's scene groups, draws and side passes");
+    check(has("eye A at its first scene draw: VS constant buffers 0:320 1:- 2:-") && has("nothing at VS slot 13") &&
+              has("VS constant-buffer slots never bound (0-13): 1 2 3 4 5 6 7 8 9 10 11 12 13; PS: 0 1 2"),
+          "the probe's log: the constant-buffer slots at each eye's start and those never bound");
+    check(has("64x48 R16G16B16A16_FLOAT x4") && has("depth 64x48 D32_FLOAT x4") && has("plain 1, instanced 1"),
+          "the probe's log: the passes' targets and draws by kind");
+    check(has("largest instance count 5") && has("distinct vertex shaders 0"), "the probe's log: the multi-view counts");
+    check(has("eye A ended in 64x48 R8G8B8A8_UNORM x1") && has("last drawn at pass 1, 1 pass drew into it") &&
+              has("the eyes' final targets are two textures"),
+          "the probe's log: the final target each eye ended in");
+    check(has("cbCamera") && has("written 2 times (Map/Unmap 2, UpdateSubresource 0)"),
+          "the probe's log: cbCamera recognised and its writes counted");
+    check(has("projection (+64) [0.62 0 -0.25 0]") && has("off-axis (+72) 0.25") && has("screen (+224) 64 48") &&
+              has("position (+192) -0.025 0 0 0") && has("positions 0.0500 m apart") &&
+              has("cbCamera is the same buffer object for both eyes; eyes A and B: projections differ only in the "
+                  "off-axis term (+72): -0.25 / 0.25"),
+          "the probe's log: each eye's camera read back from a GPU copy, the eyes differing only off-axis");
+    check(has("VS constant-buffer slot 13"), "the probe's log: a buffer at VS slot 13 noticed");
+    check(has("summary frame 600: 2 eyes by the clear rule, scene draws A 2 (1 group), B 2 (1 group); 4 passes 6 draws; "
+              "cbCamera writes 2 (Map 2, UpdateSubresource 0); VS slot 13 binds so far 1; ") &&
+              !has("summary frame 0"),
+          "the probe's log: a summary line every 600 frames after the described ones, in a later session too");
+}
+// Assetto Corsa's mod (src/games/ac), Sim-QVFR's own but built with the SDK alone: it loads through the loader under its
+// first-party id, answers for AC only, gives it QVFR's W0 (separate views, the D3D11 compositor; tests/ac_w0_warp_test.cpp
+// draws it), observes D3D11, runs its log-only probe when ac_probe=1 (off by default), and has its mod.json and
+// settings.json beside it. instance_created isn't called here: it would install the multi-view shader service, which
+// hooks device creation for the rest of this test's process.
+void ac_mod_loads() {
+    check(simqvfr::mod_api::first_party_mod(L"ac"), "\"ac\" is one of Sim-QVFR's own mod ids");
+    std::string why;
+    std::wstring path = SQVFR_AC_DLL;
+    for (wchar_t& c : path)
+        if (c == L'/')
+            c = L'\\';
+    auto a = simqvfr::mod_api::load_mod_dll(path, &::ac::kGame, why, "ac");
+    check(a != nullptr, "Assetto Corsa's mod loads");
+    if (a) {
+        check(a->has_qvfr() && std::strcmp(a->table().gameId, "ac") == 0 && a->qvfr_separate_views() &&
+                  !a->qvfr_composable() && a->qvfr_compose_d3d11(),
+              "it answers for Assetto Corsa: QVFR on separate views, composed by the D3D11 compositor");
+        check(a->observes_d3d11(), "it asks for the game's D3D11 device");
+        // The probe on for its check ([mod_ac] ac_probe=1 in the launch's ini, read at the session's start).
+        wchar_t before[MAX_PATH] = {};
+        const DWORD had = GetEnvironmentVariableW(L"SIM_QVFR_INI", before, MAX_PATH);
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring probeIni = std::wstring(temp) + L"simqvfr-ac-probe-test.ini";
+        DeleteFileW(probeIni.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_probe", L"1", probeIni.c_str());
+        SetEnvironmentVariableW(L"SIM_QVFR_INI", probeIni.c_str());
+        ac_mod_probe_on_warp(*a);
+        SetEnvironmentVariableW(L"SIM_QVFR_INI", had && had < MAX_PATH ? before : nullptr);
+        DeleteFileW(probeIni.c_str());
+    }
+    std::string otherWhy;
+    check(!simqvfr::mod_api::load_mod_dll(path, &::ats::kGame, otherWhy, "ac"), "asked for another game, it refuses");
+    const std::wstring folder = path.substr(0, path.find_last_of(L'\\'));
+    const auto read_text = [](const std::wstring& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string manifest = read_text(folder + L"\\mod.json");
+    check(manifest.find("\"id\": \"ac\"") != std::string::npos && manifest.find("\"games\": [{ \"id\": \"ac\" }]") != std::string::npos &&
+              manifest.find("\"dll\": \"sim-qvfr-ac.dll\"") != std::string::npos,
+          "its mod.json beside it: id ac, its DLL, the game ac");
+    // 0.9.0: the player's page alone (the focus box's switch); the stage switches, the probe and the checks are ini-only.
+    const std::string acSettings = read_text(folder + L"\\settings.json");
+    check(acSettings.find("\"ac_w3_follow\"") != std::string::npos,
+          "its settings.json beside it, with the player's switch (ac_w3_follow)");
+    check(acSettings.find("\"ac_probe") == std::string::npos && acSettings.find("\"ac_widen") == std::string::npos &&
+              acSettings.find("\"ac_w4\"") == std::string::npos && acSettings.find("\"ac_save\"") == std::string::npos &&
+              acSettings.find("\"ac_checks\"") == std::string::npos && acSettings.find("\"ac_cut") == std::string::npos,
+          "and no developer switch on it (the stages, the probe, the saves, the checks: ini-only)");
 }
 
 // A game a community mod adds (games/game.h mod games): listed after Sim-QVFR's own, found by id and exe, tied to its
@@ -2394,6 +2697,51 @@ void fixation_aim_through_the_tables() {
     check(ga && game.calls == 1 && game.valid && game.tan[0] == 0.125f && game.tan[1] == -0.25f,
           "fixation aim: a first-party adapter built as a mod gets the aim");
 }
+// The periphery at the next start (SqvfrMod::qvfr_periphery_next_start, appended 2026-12-08): a mod's answer reaches the
+// core and a first-party adapter behind AdapterMod; a table from before the entry, a mod that doesn't answer and every
+// built-in game answer no (the menu as before).
+class NextStartMod final : public sqvfr::Mod {
+public:
+    int32_t answer = kDefault;
+    int calls = 0;
+    int32_t qvfr_periphery_next_start() override {
+        ++calls;
+        return answer;
+    }
+};
+class NextStartAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    NextStartAdapter() : IdentityAdapter(&test_game()) {}
+    bool qvfr_periphery_next_start() const override { return true; }
+};
+void periphery_next_start_through_the_tables() {
+    std::string why;
+    NextStartMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "periphery next start: the table is taken");
+    if (!a)
+        return;
+    check(!a->qvfr_periphery_next_start() && mod.calls == 1, "periphery next start: a mod that doesn't answer: no");
+    mod.answer = 1;
+    check(a->qvfr_periphery_next_start(), "periphery next start: the mod's 1 reaches the core");
+    mod.answer = 0;
+    check(!a->qvfr_periphery_next_start(), "periphery next start: its 0 too");
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_periphery_next_start));
+    mod.answer = 1;
+    const int before = mod.calls;
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->qvfr_periphery_next_start() && mod.calls == before,
+          "periphery next start: an entry beyond the table is never called (no)");
+    NextStartAdapter game;
+    simqvfr::mod_api::AdapterMod gameMod(game);
+    const SqvfrMod gt = sqvfr::mod_table(gameMod, "testgame");
+    auto ga = PluginAdapter::create(&test_game(), &gt, why);
+    check(ga && ga->qvfr_periphery_next_start(), "periphery next start: a first-party adapter built as a mod");
+    simqvfr::games::IdentityAdapter plain(&test_game());
+    check(!plain.qvfr_periphery_next_start(), "periphery next start: a built-in game's default is no");
+}
 void framegen_through_the_tables() {
     using simqvfr::layer::FramegenBlock;
     std::string why;
@@ -2539,6 +2887,151 @@ void framegen_through_the_tables() {
           "framegen: a core's view struct from before the glass inputs: the reactive mask written, the glass not past it");
 }
 
+// The appended copy entries (SQVFR_D3D11_COPY_*: copy / copy_after) and resolve_replace, through the host with a mod's
+// C observers on WARP: not wanted, nothing new is hooked and the copies are D3D11's own byte for byte (the observers,
+// set, never called); wanted, each copy is seen with its arguments, a copy the observer answers isn't passed on (the
+// destination untouched), one it lets through is D3D11's; a resolve the observer answers isn't passed on, `resolved`
+// still runs. Run before anything in this process asks for the copy entries (the hooks stay in d3d11's code).
+struct CopySeen {
+    int copies = 0, afters = 0, afterReplaced = 0, resolves = 0, resolved = 0;
+    SqvfrCopyCall last = {};
+    void* replaceDst = nullptr;  // a copy into this one is answered by the observer
+    bool replaceResolve = false;
+} copySeen;
+void* copyContext = nullptr;
+
+void host_d3d11_copy_hooks_on_warp() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, &context))) {
+        check(false, "a WARP device (copies)");
+        return;
+    }
+    copyContext = context.Get();
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    // Two 16x8 RGBA8 textures with known contents, a staging one to read back, and a multisampled one to resolve.
+    const auto make = [&](UINT samples, D3D11_USAGE usage, UINT bind, UINT cpu, uint8_t fill, ComPtr<ID3D11Texture2D>& t) {
+        D3D11_TEXTURE2D_DESC td = {16, 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {samples, 0}, usage, bind, cpu, 0};
+        std::vector<uint8_t> px(16 * 8 * 4, fill);
+        D3D11_SUBRESOURCE_DATA init = {px.data(), 16 * 4, 0};
+        return SUCCEEDED(device->CreateTexture2D(&td, samples > 1 ? nullptr : &init, &t));
+    };
+    ComPtr<ID3D11Texture2D> a, b, staging, ms;
+    check(make(1, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0x11, a) &&
+              make(1, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0x22, b) &&
+              make(1, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, staging) &&
+              make(4, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0, ms),
+          "the copy test's textures");
+    if (!a || !b || !staging || !ms)
+        return;
+    const auto first_byte = [&](ID3D11Texture2D* t) {
+        context->CopyResource(staging.Get(), t);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        int v = -1;
+        if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            v = static_cast<const uint8_t*>(m.pData)[0];
+            context->Unmap(staging.Get(), 0);
+        }
+        return v;
+    };
+    SqvfrD3D11Observers o = sqvfr::sized<SqvfrD3D11Observers>();
+    o.copy = [](void* c, const SqvfrCopyCall* call) -> int32_t {
+        if (c != copyContext)
+            return 0;
+        ++copySeen.copies;
+        copySeen.last = *call;
+        return call->dst == copySeen.replaceDst ? 1 : 0;
+    };
+    o.copy_after = [](void* c, const SqvfrCopyCall*, int32_t replaced) {
+        if (c != copyContext)
+            return;
+        ++copySeen.afters;
+        copySeen.afterReplaced += replaced ? 1 : 0;
+    };
+    o.resolve_replace = [](void* c, void*, uint32_t, void*, uint32_t, uint32_t) -> int32_t {
+        if (c != copyContext)
+            return 0;
+        ++copySeen.resolves;
+        return copySeen.replaceResolve ? 1 : 0;
+    };
+    o.resolved = [](void* c, void*, uint32_t, void*, uint32_t, uint32_t) {
+        if (c == copyContext)
+            ++copySeen.resolved;
+    };
+
+    // ---- Not wanted: nothing new hooked, the copies D3D11's own ----
+    const int hookedBefore = simqvfr::context_hooks::stats().functions;
+    check(h.d3d11_hooks_install(context.Get(), 1u << SQVFR_D3D11_DRAW, &o) == 1, "install without the copy entries");
+    const int hookedAfter = simqvfr::context_hooks::stats().functions;
+    context->CopyResource(a.Get(), b.Get());
+    const int plainCopy = first_byte(a.Get());
+    const D3D11_BOX box = {0, 0, 0, 4, 4, 1};
+    context->CopySubresourceRegion(b.Get(), 0, 2, 2, 0, staging.Get(), 0, &box);  // (staging -> default: allowed)
+    h.d3d11_hooks_uninstall();
+    char what[256];
+    std::snprintf(what, sizeof(what), "copy entries not wanted: no new d3d11 function hooked (%d before, %d after), the "
+                                      "observers never called, CopyResource D3D11's own (0x%02x)",
+                  hookedBefore, hookedAfter, plainCopy);
+    check(hookedAfter == hookedBefore && copySeen.copies == 0 && copySeen.afters == 0 && plainCopy == 0x22, what);
+
+    // ---- Wanted ----
+    const uint32_t wanted = (1u << SQVFR_D3D11_COPY_RESOURCE) | (1u << SQVFR_D3D11_COPY_SUBRESOURCE_REGION) |
+                            (1u << SQVFR_D3D11_COPY_SUBRESOURCE_REGION1) | (1u << SQVFR_D3D11_RESOLVE_SUBRESOURCE);
+    check(h.d3d11_hooks_install(context.Get(), wanted, &o) == 1, "install with the copy entries");
+    check(simqvfr::context_hooks::stats().functions > hookedAfter, "the copy entries' d3d11 functions hooked");
+    // Fresh contents: a = 0x11 again (UpdateSubresource isn't observed here).
+    std::vector<uint8_t> px(16 * 8 * 4, 0x11);
+    context->UpdateSubresource(a.Get(), 0, nullptr, px.data(), 16 * 4, 0);
+    context->CopyResource(a.Get(), b.Get());  // let through
+    check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_RESOURCE && copySeen.last.dst == a.Get() &&
+              copySeen.last.src == b.Get() && copySeen.last.size == sizeof(SqvfrCopyCall) && copySeen.afters == 1 &&
+              copySeen.afterReplaced == 0 && first_byte(a.Get()) == 0x22,
+          "CopyResource seen with its arguments (dst, src), let through: D3D11's copy done, copy_after told");
+    // (first_byte's own CopyResource into the staging texture is seen too: counts from here.)
+    copySeen = CopySeen();
+    context->UpdateSubresource(a.Get(), 0, nullptr, px.data(), 16 * 4, 0);
+    copySeen.replaceDst = a.Get();
+    context->CopyResource(a.Get(), b.Get());  // answered by the observer: not passed on
+    copySeen.replaceDst = nullptr;
+    check(copySeen.copies == 1 && copySeen.afterReplaced == 1 && first_byte(a.Get()) == 0x11,
+          "a CopyResource the observer answers isn't passed on (the destination untouched), copy_after told replaced");
+    copySeen = CopySeen();
+    context->CopySubresourceRegion(b.Get(), 0, 3, 2, 0, a.Get(), 0, &box);
+    check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION && copySeen.last.dst == b.Get() &&
+              copySeen.last.dstX == 3 && copySeen.last.dstY == 2 && copySeen.last.src == a.Get() && copySeen.last.box &&
+              static_cast<const D3D11_BOX*>(copySeen.last.box)->right == 4,
+          "CopySubresourceRegion seen with its arguments (place, box)");
+    ComPtr<ID3D11DeviceContext1> context1;
+    if (SUCCEEDED(context.As(&context1))) {
+        copySeen = CopySeen();
+        context1->CopySubresourceRegion1(b.Get(), 0, 1, 1, 0, a.Get(), 0, &box, D3D11_COPY_DISCARD);
+        check(copySeen.copies == 1 && copySeen.last.entry == SQVFR_D3D11_COPY_SUBRESOURCE_REGION1 &&
+                  copySeen.last.flags == D3D11_COPY_DISCARD && copySeen.last.dstX == 1,
+              "CopySubresourceRegion1 seen with its flags");
+    }
+    copySeen = CopySeen();
+    context->UpdateSubresource(b.Get(), 0, nullptr, px.data(), 16 * 4, 0);  // b = 0x11
+    const float red[4] = {1, 0, 0, 1};
+    ComPtr<ID3D11RenderTargetView> msRtv;
+    device->CreateRenderTargetView(ms.Get(), nullptr, &msRtv);
+    context->ClearRenderTargetView(msRtv.Get(), red);
+    copySeen.replaceResolve = true;
+    context->ResolveSubresource(b.Get(), 0, ms.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const int kept = first_byte(b.Get());
+    copySeen.replaceResolve = false;
+    context->ResolveSubresource(b.Get(), 0, ms.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const int resolved = first_byte(b.Get());
+    check(copySeen.resolves == 2 && copySeen.resolved == 2 && kept == 0x11 && resolved == 0xff,
+          "a ResolveSubresource the observer answers isn't passed on (`resolved` still told); one it lets through is "
+          "D3D11's");
+    h.d3d11_hooks_uninstall();
+    copySeen = CopySeen();
+    context->CopyResource(a.Get(), b.Get());
+    check(copySeen.copies == 0, "nothing observed after uninstall");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -2554,17 +3047,21 @@ int SIM_QVFR_TEST_MAIN() {
     core_refuses_newer_mods();
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();
+    host_d3d11_copy_hooks_on_warp();
     host_table_filled();
     game_code_first_party_only();
     host_view_rects();
+    host_view_rects_in_image();
     mod_reads_its_settings();
     sdk_example_loads();
+    ac_mod_loads();
     mod_adds_a_game();
     online_path_fails_closed();
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
     fixation_aim_through_the_tables();
+    periphery_next_start_through_the_tables();
     multi_view_remap_maths();
     framegen_through_the_tables();
     if (failures) {

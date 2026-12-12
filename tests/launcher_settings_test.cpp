@@ -2,6 +2,7 @@
 // reloads, the mode switch, other keys left alone, the runtime report, the kit's readouts, the live settings, and
 // every setting the launcher shows surviving a load and save (the UI overhaul's round trip).
 #include "launcher_test_kit.h"
+#include "launcher/feature_rows.h"
 #include "quad/settings_menu.h"
 
 #include "quad/focus_mask.h"
@@ -632,6 +633,31 @@ int SIM_QVFR_TEST_MAIN() {
               "live fit: more density, a larger box at the same density or more periphery do not");
         check(!load_launch_sizes(liveIni).known && !fits_launch(Settings{}, load_launch_sizes(liveIni)),
               "live fit: no launch report, no fit");
+        // A game whose periphery applies at its next start (GameFeatures::peripheryNextStart: Assetto Corsa): the focus
+        // as before, any change of the periphery not live (the launcher's "Partly live").
+        check(fits_launch(Settings{}, qvfrLaunch, false), "live fit, periphery at the next start: the launch settings fit");
+        Settings focusOnly = Settings{};
+        focusOnly.inner = 80;
+        focusOnly.width = 45;
+        Settings lowerPeriphery = Settings{};
+        lowerPeriphery.outer = 30;
+        check(fits_launch(focusOnly, qvfrLaunch, false) && !fits_launch(lowerPeriphery, qvfrLaunch, false) &&
+                  fits_launch(lowerPeriphery, qvfrLaunch) && !fits_launch(sharper, qvfrLaunch, false) &&
+                  !fits_launch(higher, qvfrLaunch, false),
+              "live fit, periphery at the next start: a smaller focus fits, a lower periphery waits (live elsewhere)");
+        {  // ... and its FOV crop (held at the launch's by the layer): even sides swapped with the same kept shares wait
+            LaunchSizes heldLaunch = qvfrLaunch;
+            heldLaunch.crop = L"0,10,0,0";
+            Settings swapped = Settings{};
+            swapped.crop = true;
+            swapped.cropTop = 10;
+            swapped.cropBottom = swapped.cropOuter = swapped.cropInner = 0;
+            Settings sameSides = swapped;
+            sameSides.cropTop = 0;
+            sameSides.cropBottom = 10;
+            check(fits_launch(swapped, heldLaunch) && !fits_launch(swapped, heldLaunch, false) && fits_launch(sameSides, heldLaunch, false),
+                  "live fit, periphery at the next start: a crop other than the launch's waits (live elsewhere)");
+        }
         write_file(runtimeIni, "[runtime]\r\nlive_ini=" + narrow(liveIni) + "\r\nlive_pid=" +
                                    std::to_string(GetCurrentProcessId()) + "\r\n");
         check(running_live_ini(runtimeIni).empty(), "live: a live_pid that is not ACE is ignored");
@@ -641,5 +667,31 @@ int SIM_QVFR_TEST_MAIN() {
 
     fs::remove_all(folder, ec);
     settings_round_trip_checks();
+    // What the launcher's cards make of each game's features (feature_rows.h), Assetto Corsa's from 2026-12-09.
+    {
+        const games::GameFeatures& ac = ::ac::kGame.features;
+        check(resolution_live(ac) == ResolutionLive::FocusOnly && sharpening_rows(ac) && view_helmet_card(ac) &&
+                  multi_view_rows(ac) && !detailed_logs_counted(::ac::kGame),
+              "Assetto Corsa: Resolution's focus live and periphery at the next race, Sharpening and Color, View & helmet, "
+              "the Rendering card; Detailed logs not counted down (Content Manager starts its races)");
+        check(resolution_live(::lmu::kGame.features) == ResolutionLive::Lowered &&
+                  resolution_live(::acc::kGame.features) == ResolutionLive::Lowered &&
+                  resolution_live(::ace::kGame.features) == ResolutionLive::Lowered &&
+                  resolution_live(::ats::kGame.features) == ResolutionLive::InGameSize &&
+                  multi_view_rows(::lmu::kGame.features) && multi_view_rows(::ats::kGame.features) &&
+                  !multi_view_rows(::acc::kGame.features) && !multi_view_rows(::ace::kGame.features) &&
+                  view_helmet_card(::acc::kGame.features) && !view_helmet_card(::xplane::kGame.features),
+              "the other games' cards as before");
+        bool counted = true, nextStart = false;
+        std::size_t count = 0;
+        const games::GameInfo* const* list = games::all_games(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (list[i] == &::ac::kGame)
+                continue;
+            counted = counted && detailed_logs_counted(*list[i]);
+            nextStart = nextStart || list[i]->features.peripheryNextStart;
+        }
+        check(counted && !nextStart, "every other game: Detailed logs counted down per launch, no periphery-next-start");
+    }
     return test_result();
 }

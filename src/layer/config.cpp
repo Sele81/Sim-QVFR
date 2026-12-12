@@ -21,6 +21,7 @@
 #include "quad/focus_offset.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
+#include "quad/focus_layer_pick.h"
 #include "quad/focus_quad_distance.h"
 #include "quad/gaze_deadzone.h"
 #include "quad/helmet.h"
@@ -333,28 +334,27 @@ void load_experiment() {
     const bool aceFocusLayer = std::strcmp(game->info()->id, "ace") == 0;
     const UINT quadKey = GetPrivateProfileIntW(L"quad", L"focus_layer_on", 0, ini.c_str());
     const UINT testKey = GetPrivateProfileIntW(L"experiment", L"focus_layer", 99, ini.c_str());
-    experiment.focusLayer = testKey == 2 ? 2 : quadKey != 0 ? 1 : 0;
-    if (!experiment.focusLayer && GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini.c_str()) != 0)
+    const bool composedHere =
+        aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
+    // When turned on (the Composer card): ACE and ACC only, for now: LMU, X-Plane and Assetto Corsa keep the composed
+    // picture until their own release (colour correction with focus_layer, frame generation with it); [experiment]
+    // focus_layer=1 turns it on there for a test (quad/focus_layer_pick.h, held by ac_release_test).
+    const FocusLayerPick pick = focus_layer_pick(quadKey, testKey,
+                                                 GetPrivateProfileIntW(L"quad", L"focus_layer", 0, ini.c_str()),
+                                                 game->info()->id, composedHere);
+    experiment.focusLayer = pick.mode;
+    if (pick.oldKeyIgnored)
         log_line("experiment: focus_layer off: [quad] focus_layer=1 (from 2.0.2) is no longer read; off by default now "
                  "(trouble on runtimes other than Pimax's). The Game tab's Composer card turns it on "
                  "per game ([quad] focus_layer_on=1)");
-    const bool composedHere =
-        aceFocusLayer || (experiment.views4ComposeD3D11 && (game->qvfr_separate_views() || game->qvfr_eye_columns()));
-    // When turned on (the Settings toggle): ACE and ACC only, for now: LMU and X-Plane keep the composed picture
-    // until their own release (colour correction with focus_layer, frame generation with it); [experiment]
-    // focus_layer=1 turns it on there for a test.
-    const bool defaultOnGame = aceFocusLayer || std::strcmp(game->info()->id, "acc") == 0;
-    if (experiment.focusLayer == 1 && composedHere && !defaultOnGame && testKey != 1) {
+    if (pick.why == FocusLayerPick::Why::NotThisRelease)
         logf("experiment: focus_layer off for %ls in this release (on for ACE and ACC; [experiment] focus_layer=1 "
              "turns it on)",
              game->info()->name);
-        experiment.focusLayer = 0;
-    }
-    if (experiment.focusLayer && !composedHere) {
+    if (pick.why == FocusLayerPick::Why::NotApplicable) {
         logf("experiment: focus_layer not applicable: %ls's picture isn't composed by the layer (separate views or eye "
              "columns on D3D11, or ACE's API path)",
              game->info()->name);
-        experiment.focusLayer = 0;
     } else if (experiment.focusLayer) {
         logf("experiment: focus_layer=%d: the periphery submitted as the game rendered it, the focus views over it as %s "
              "(feather in alpha); composed as before with the helmet on",
@@ -678,7 +678,18 @@ void load_experiment() {
              sizes.outer * 100, sizes.focus * 100, sizes.focus * 100, experiment.focusFraction.load() * 100);
     }
     experiment.set_crop(launchCrop);
-    helmetSettings = experiment.composing() ? settings.helmet : HelmetSettings{};  // before any session (either compositor)
+    experiment.set_crop_shown(launchCrop, false);
+    // A game whose crop waits for its next start (GameFeatures fovCrop with peripheryNextStart: Assetto Corsa): [mod_ac]
+    // ac_crop_live_probe=1 in a development build releases the hold (live_ini.cpp crop_held), so a run's crop check says
+    // whether the game follows a crop changed while it runs. Not for players: a release ignores it.
+    if (game_features().fovCrop && game_features().peripheryNextStart &&
+        GetPrivateProfileIntW(L"mod_ac", L"ac_crop_live_probe", 0, ini.c_str()) != 0) {
+        experiment.cropLiveProbe = kDevBuild;
+        log_line(kDevBuild ? "experiment: ac_crop_live_probe=1: the FOV crop live, not held at the launch's (a probe: the "
+                             "mod's crop check says whether the game follows it)"
+                           : "experiment: ac_crop_live_probe=1 ignored: only a development build honours it");
+    }
+    helmetSettings =experiment.composing() ? settings.helmet : HelmetSettings{};  // before any session (either compositor)
     experiment.views4Layout = views4_layout(sizes.outer, sizes.focus, sizes.focusHeight, launchCrop.kept_width(),
                                             launchCrop.kept_height());
     // A game's copies gate (GameAdapter::qvfr_copies_layout): views 2-3 at the outer views' size, so each can be compared

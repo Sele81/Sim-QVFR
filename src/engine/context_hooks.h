@@ -54,7 +54,23 @@ enum Entry : int {
     kPSSetShaderResources,
     kCSSetShaderResources,
     kClearState,
+    // Appended (Assetto Corsa's widened textures): the copies, each a filter the observer may answer itself (`copy`).
+    kCopyResource,
+    kCopySubresourceRegion,
+    kCopySubresourceRegion1,  // ID3D11DeviceContext1's (CopyFlags in CopyCall::flags)
     kEntries
+};
+static_assert(kEntries <= 32, "the entries are bits of a uint32_t");
+
+// A copy's arguments, for `copy` and `copy_after` (CopyResource: subresources, place and box 0 / null).
+struct CopyCall {
+    Entry entry = kCopyResource;
+    ID3D11Resource* dst = nullptr;
+    UINT dstSub = 0, dstX = 0, dstY = 0, dstZ = 0;
+    ID3D11Resource* src = nullptr;
+    UINT srcSub = 0;
+    const D3D11_BOX* box = nullptr;
+    UINT flags = 0;  // CopySubresourceRegion1's CopyFlags
 };
 
 // A draw's arguments, for `draw_replace` (the ones a kind lacks: instances 1, the rest 0).
@@ -131,6 +147,15 @@ struct Observers {
     // VS/PS SetConstantBuffers1 reach it before the `constant_buffers` filter, with the game's buffers.
     void (*bind)(ID3D11DeviceContext* context, Entry entry, UINT start, UINT count, void* const* items,
                  const UINT* first, const UINT* num) = nullptr;
+    // Appended. CopyResource / CopySubresourceRegion / CopySubresourceRegion1 (each its own entry bit), before they go
+    // on: return true when the observer did the copy itself (its calls go straight on); the game's call is then not
+    // passed on. `copy_after` after it went on or was answered (`replaced`).
+    bool (*copy)(ID3D11DeviceContext* context, const CopyCall& call) = nullptr;
+    void (*copy_after)(ID3D11DeviceContext* context, const CopyCall& call, bool replaced) = nullptr;
+    // ResolveSubresource (kResolveSubresource), after `resolve`: return true when the observer resolved in the game's
+    // place; the game's call is then not passed on. `resolved` still runs.
+    bool (*resolve_replace)(ID3D11DeviceContext* context, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src,
+                            UINT srcSub, DXGI_FORMAT format) = nullptr;
 };
 
 struct Stats {

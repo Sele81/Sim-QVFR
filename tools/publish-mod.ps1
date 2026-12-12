@@ -66,6 +66,8 @@ $modSources = @{
     acc    = @{ Folder = 'acc'; Paths = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
                                        'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h', 'src/games/multi_view.cpp',
                                        'src/games/multi_view.h') }
+    # Assetto Corsa (experimental): built with the mod SDK alone (no core code of its own).
+    ac     = @{ Folder = 'ac'; Paths = @('src/games/ac/') }
 }
 $shared = @('src/mod_api/', 'src/engine/')
 $Mod = $Mod.ToLowerInvariant()

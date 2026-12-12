@@ -1,6 +1,7 @@
 // Eye gaze through OpenXR actions: head spaces, the reference-space hooks, the menu's controller profiles,
 // the gaze action set, and the PollEvent and SyncActions hooks.
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,7 +18,43 @@ constexpr XrDuration kSceneLocateRecentNs = 1'000'000'000;
 
 bool attachedAlone = false;  // gaze_attach_alone attached the layer's set by itself (under gaze.mutex)
 
+// The sessions alive in the runtime, whether action sets are attached to each (by the game or the layer alone), and an
+// interaction profile change held back for one not attached yet (layerPollEvent). Its own lock: xrPollEvent may run on
+// another thread than xrCreateSession / xrDestroySession / xrAttachSessionActionSets.
+struct ProfileSession {
+    bool attached = false;
+    bool held = false;  // a change for it held back before its attach: delivered once after it
+    XrEventDataInteractionProfileChanged event{XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED};
+};
+struct ProfileSessions {
+    std::mutex mutex;
+    std::vector<std::pair<XrSession, ProfileSession>> live;
+    ProfileSession* find(XrSession s) {
+        for (auto& [session, state] : live)
+            if (session == s)
+                return &state;
+        return nullptr;
+    }
+} profileSessions;
+
 }  // namespace
+
+void profile_events_session_created(XrSession session) {
+    std::lock_guard guard(profileSessions.mutex);
+    if (!profileSessions.find(session))
+        profileSessions.live.push_back({session, ProfileSession{}});
+}
+
+void profile_events_session_destroyed(XrSession session) {
+    std::lock_guard guard(profileSessions.mutex);
+    std::erase_if(profileSessions.live, [session](const auto& entry) { return entry.first == session; });
+}
+
+void profile_events_attached(XrSession session) {
+    std::lock_guard guard(profileSessions.mutex);
+    if (ProfileSession* s = profileSessions.find(session))
+        s->attached = true;
+}
 
 // True when the gaze is not taken from this xrLocateViews: it locates in a head-locked space while the
 // game also locates in a scene space.
@@ -263,9 +300,13 @@ void gaze_attach_alone(XrSession session) {
     const XrResult r = next.AttachSessionActionSets(session, &info);
     logf("gaze: attached alone (the game attached no action sets), result=%d", r);
     gaze.attached = attachedAlone = gaze.syncsOwn = XR_SUCCEEDED(r);
+    if (XR_SUCCEEDED(r))
+        profile_events_attached(session);
 }
 
-XrResult XRAPI_CALL layerAttachSessionActionSets(XrSession session, const XrSessionActionSetsAttachInfo* info) {
+namespace {
+
+XrResult attach_session_action_sets(XrSession session, const XrSessionActionSetsAttachInfo* info) {
     std::lock_guard guard(gaze.mutex);
     if (attachedAlone) {  // the adapter said the game wouldn't: its own attach fails (one per session)
         const XrResult r = next.AttachSessionActionSets(session, info);
@@ -290,6 +331,15 @@ XrResult XRAPI_CALL layerAttachSessionActionSets(XrSession session, const XrSess
         return r;
     }
     return next.AttachSessionActionSets(session, info);
+}
+
+}  // namespace
+
+XrResult XRAPI_CALL layerAttachSessionActionSets(XrSession session, const XrSessionActionSetsAttachInfo* info) {
+    const XrResult r = attach_session_action_sets(session, info);
+    if (XR_SUCCEEDED(r))
+        profile_events_attached(session);  // xrGetCurrentInteractionProfile is legal on it from here
+    return r;
 }
 
 void gaze_session_created(XrInstance instance, XrSystemId system) {
@@ -368,11 +418,100 @@ void gaze_unfocused_check() {
              static_cast<long long>(kUnfocusedLogMs / 1000));
 }
 
+// What becomes of an interaction profile change on its way to the game.
+enum class ProfileChange { Pass, Dropped, Held };
+
+// An interaction profile change the game could not act on: for a session not alive (destroyed, or never created through
+// the layer) it is dropped; for a live session with no action sets attached yet (xrGetCurrentInteractionProfile must
+// return XR_ERROR_ACTIONSET_NOT_ATTACHED there) it is held back when holdUnattached, and given to the game once after
+// the attach (profile_change_release). `liveSession` gets a live session's handle, for the log.
+ProfileChange profile_change_filter(const XrEventDataInteractionProfileChanged& e, bool holdUnattached,
+                                    XrSession& liveSession) {
+    std::lock_guard guard(profileSessions.mutex);
+    liveSession = profileSessions.live.empty() ? XR_NULL_HANDLE : profileSessions.live.back().first;
+    ProfileSession* s = profileSessions.find(e.session);
+    if (!s)
+        return ProfileChange::Dropped;
+    if (s->attached || !holdUnattached)
+        return ProfileChange::Pass;
+    s->held = true;
+    s->event = e;
+    s->event.next = nullptr;
+    return ProfileChange::Held;
+}
+
+// A change held back for a session that has attached since: written into the game's buffer (true), once.
+bool profile_change_release(XrEventDataBuffer* event, XrSession& session) {
+    std::lock_guard guard(profileSessions.mutex);
+    for (auto& [handle, s] : profileSessions.live) {
+        if (!s.attached || !s.held)
+            continue;
+        s.held = false;
+        session = handle;
+        std::memcpy(event, &s.event, sizeof(s.event));
+        return true;
+    }
+    return false;
+}
+
+// A change the runtime gives itself for a session after its attach: the held one is no longer needed.
+void profile_change_delivered(XrSession session) {
+    std::lock_guard guard(profileSessions.mutex);
+    if (ProfileSession* s = profileSessions.find(session))
+        s->held = false;
+}
+
+constexpr int kProfileChangesSkippedMax = 64;  // a runtime that never empties its queue can't keep the game here
+
 }  // namespace
 
 // Session state and interaction profile changes, for the log (actions are only active while the session is FOCUSED).
+// An interaction profile change the game could not act on is not given to it (profile_change_filter); the call returns
+// the runtime's next event in its place. OpenComposite takes every such change for its live session and aborts the game
+// when xrGetCurrentInteractionProfile fails (Assetto Corsa, 2026-12-06: XR_ERROR_ACTIONSET_NOT_ATTACHED right after
+// its third session began, before that session attached). A change for a session that is not alive is dropped for every
+// game; one held back until the attach only for a game reaching OpenXR through OpenComposite (GameInfo::openComposite).
 XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event) {
-    const XrResult r = next.PollEvent(instance, event);
+    const games::GameInfo* info = game ? game->info() : nullptr;
+    const bool holdUnattached = info && info->openComposite;
+    const void* gameNext = event ? event->next : nullptr;
+    XrResult r = XR_EVENT_UNAVAILABLE;
+    for (int skipped = 0;; ++skipped) {
+        if (skipped == kProfileChangesSkippedMax) {
+            r = XR_EVENT_UNAVAILABLE;
+            break;
+        }
+        if (skipped > 0) {  // the game's buffer as it gave it: the runtime takes only XR_TYPE_EVENT_DATA_BUFFER
+            event->type = XR_TYPE_EVENT_DATA_BUFFER;
+            event->next = gameNext;
+        }
+        r = next.PollEvent(instance, event);
+        if (r != XR_SUCCESS || !event || event->type != XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED)
+            break;
+        const auto& change = *reinterpret_cast<const XrEventDataInteractionProfileChanged*>(event);
+        XrSession liveSession = XR_NULL_HANDLE;
+        const ProfileChange what = profile_change_filter(change, holdUnattached, liveSession);
+        if (what == ProfileChange::Pass) {
+            profile_change_delivered(change.session);
+            break;
+        }
+        if (what == ProfileChange::Dropped)
+            logf("input: an interaction profile change for session %p held back from the game: that session is not "
+                 "alive (destroyed; the live one is %p), so the game would query the wrong session",
+                 static_cast<void*>(change.session), static_cast<void*>(liveSession));
+        else
+            logf("input: an interaction profile change for session %p held back until its action sets are attached "
+                 "(xrGetCurrentInteractionProfile can't answer before; OpenComposite aborts on that)",
+                 static_cast<void*>(change.session));
+    }
+    if (r == XR_EVENT_UNAVAILABLE && event) {
+        XrSession released = XR_NULL_HANDLE;
+        if (profile_change_release(event, released)) {
+            r = XR_SUCCESS;
+            logf("input: the interaction profile change held back for session %p given to the game after its attach",
+                 static_cast<void*>(released));
+        }
+    }
     if (r == XR_SUCCESS && event) {
         if (event->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             static const char* const kStates[] = {"UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE",
@@ -381,7 +520,8 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
             logf("session state: %s", state >= 0 && state < 9 ? kStates[state] : "?");
             gaze_session_state(state);
         } else if (event->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
-            log_line("input: interaction profile changed");
+            logf("input: interaction profile changed (session %p)",
+                 static_cast<void*>(reinterpret_cast<const XrEventDataInteractionProfileChanged*>(event)->session));
         }
     }
     gaze_unfocused_check();

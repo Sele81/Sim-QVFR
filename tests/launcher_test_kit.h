@@ -16,6 +16,7 @@
 
 #include <windows.h>
 
+#include "games/ac/game.h"
 #include "games/ace/game.h"
 #include "games/acc/game.h"
 #include "games/lmu/game.h"
@@ -27,6 +28,7 @@
 #include "launcher/launch_watch.h"
 #include "launcher/explicit_layers.h"
 #include "launcher/game_tabs.h"
+#include "launcher/implicit_layer.h"
 #include "launcher/install.h"
 #include "launcher/layer_order.h"
 #include "launcher/leftovers.h"

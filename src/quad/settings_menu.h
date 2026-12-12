@@ -200,6 +200,15 @@ struct MenuLaunch {
     // What the game has (games/game.h GameFeatures): the View crop and Helmet pages, and resolution changes applied
     // while it runs (otherwise at the next launch).
     bool cropPage = true, helmetPage = true, liveResolution = true;
+    // With liveResolution: the periphery's size (its resolution, the eye scale) applies only at the game's next start
+    // (GameAdapter::qvfr_periphery_next_start: a game that makes its eye targets once, Assetto Corsa), the focus sizes
+    // live: the Resolution section says so.
+    bool peripheryNextStart = false;
+    // The game renders the FOV crop it started with until its next start (GameFeatures::peripheryNextStart with fovCrop:
+    // a game that takes its projection once, Assetto Corsa); a tighter crop shows at once as a mask. The View page says
+    // so, from the launch's sides (percent; cropNextStart only).
+    bool cropNextStart = false;
+    int cropLaunchTop = 0, cropLaunchBottom = 0, cropLaunchOuter = 0, cropLaunchInner = 0;
     // The Focus shape page and the optimizer: off for a game whose path has neither (ATS).
     bool shapePage = true, optimize = true;
     // The sizes follow the corner path's rule (quad/corner_fit.h: the SCS games), not the four views' fit.

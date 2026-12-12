@@ -3,12 +3,14 @@
 // on is off or doesn't apply (§3), and each card's ⋯ menu resets it.
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <iterator>
 #include <string>
 #include <vector>
 
 #include <windows.h>
 
+#include "../feature_rows.h"
 #include "../launcher.h"
 #include "../preflight.h"
 #include "../settings.h"
@@ -63,10 +65,7 @@ bool own_dlss_available(std::wstring* why) {
     return reason.empty();
 }
 
-bool multi_view_game() {
-    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
-           game_has(&games::GameFeatures::multiViewSwitch);
-}
+bool multi_view_game() { return multi_view_rows(games::launcher_game().features); }
 
 std::wstring multi_view_way(bool full) {
     // What the layer picks at the game's device (games/multi_view.h; scssoftware/corner.cpp): NVIDIA's where the card
@@ -141,7 +140,7 @@ Card resolution_card() {
         const bool known = app.runtime.known();
         b.slider({kOuter, tr(L"Periphery resolution"), app.s.outer, L"%", known ? px(ro.outer) : L""});
         b.slider({kInner, tr(L"Focus density"), app.s.inner, L"%", known ? px(ro.focus) : L""});
-        if (game_has(&games::GameFeatures::sharpening))
+        if (sharpening_rows(games::launcher_game().features))
             b.slider({kSharpen, tr(L"Sharpening"), app.s.sharpen, L"%", app.s.sharpen == 0 ? tr(L"Off") : L""});
         if (game_has(&games::GameFeatures::peripheryTextureMatch))
             b.slider({kTextureMatch, tr(L"Periphery texture match"), app.s.textureMatch, L"%",
@@ -154,22 +153,33 @@ Card resolution_card() {
                             {L"height", std::to_wstring(app.runtime.height)}})
                      : std::wstring(tr(L"Percent of the headset’s resolution; pixel sizes appear after the first "
                                        L"launch.")));
-        if (game_has(&games::GameFeatures::layerMultiView)) {
+        const ResolutionLive live = resolution_live(games::launcher_game().features);
+        if (live == ResolutionLive::InGameSize) {
             b.note(tr(L"Changes apply while you drive, inside the game’s own render size: the focus and the periphery "
                       L"share it, so a large focus at a high Focus density leaves less room for the periphery."));
             return;
         }
-        if (!game_has(&games::GameFeatures::liveResolution))
+        if (live == ResolutionLive::NextLaunch)
             return;
         // The live ceiling (its badge's "Now when lowered"): said before the launch, with numbers while it runs.
+        // FocusOnly (Assetto Corsa): the focus views' sizes so, the periphery at the next race start (the headset
+        // menu's note on its Resolution section says the same).
         LaunchSizes launch;
         if (running_launch(launch)) {
             const int density = std::min(launch.focusWidth * 100 / std::max(1, app.s.width),
                                           launch.focusHeight * 100 / std::max(1, app.s.height));
-            b.note(trf(L"This launch allows up to Periphery resolution {periphery} and Focus density {density} at this "
-                       L"focus size. Higher applies at the next launch.",
-                       {{L"periphery", std::to_wstring(launch.outer) + L"%"},
-                        {L"density", std::to_wstring(density) + L"%"}}));
+            if (live == ResolutionLive::FocusOnly)
+                b.note(trf(L"This race allows up to Focus density {density} at this focus size; higher, and any change "
+                           L"of Periphery resolution, applies at the next race start.",
+                           {{L"density", std::to_wstring(density) + L"%"}}));
+            else
+                b.note(trf(L"This launch allows up to Periphery resolution {periphery} and Focus density {density} at "
+                           L"this focus size. Higher applies at the next launch.",
+                           {{L"periphery", std::to_wstring(launch.outer) + L"%"},
+                            {L"density", std::to_wstring(density) + L"%"}}));
+        } else if (live == ResolutionLive::FocusOnly) {
+            b.note(tr(L"Periphery resolution applies at the next race start. Focus density and the focus size change "
+                      L"while you drive, down from what the race starts with and back up to it."));
         } else {  // how live changes work, and Auto-fit: behind Show details, so the sliders lead the card
             b.more(tr(L"details"), {}, [](Body& m) {
                 m.note(tr(L"Live changes go down from what you launch with, and back up to it: launch with your highest "
@@ -486,6 +496,22 @@ Card view_card() {
                 r.sliders({kCropOuter, tr(L"Outer side (temple)"), cs.cropOuter},
                           {kCropInner, tr(L"Inner side (nose)"), cs.cropInner});
             });
+            // A game that renders the crop it started with until its next start (Assetto Corsa), running with another
+            // crop asked: what shows now and what waits (the headset menu's View page says the same).
+            LaunchSizes launch;
+            if (game_has(&games::GameFeatures::peripheryNextStart) && running_launch(launch) && crop_key(s) != launch.crop) {
+                int top = 0, bottom = 0, outer = 0, inner = 0;
+                swscanf_s(launch.crop.c_str(), L"%d,%d,%d,%d", &top, &bottom, &outer, &inner);
+                const int at = s.crop ? s.cropTop : 0, ab = s.crop ? s.cropBottom : 0, ao = s.crop ? s.cropOuter : 0,
+                          ai = s.crop ? s.cropInner : 0;
+                if (s.helmet.on) {
+                    b.note(tr(L"The crop applies at the next launch in this game"));
+                } else {
+                    b.note(tr(L"Shown now; the game renders the smaller view from the next race"));
+                    if (at < top || ab < bottom || ao < outer || ai < inner)
+                        b.note(tr(L"Less crop than at this race's start applies at the next race"));
+                }
+            }
         }
         if (crop && helmet)
             b.divider();
@@ -802,11 +828,11 @@ bool picture_core_card(const std::string& id, Card& out) {
         out = preview_card();
     else if (id == "gpu_regulator" && game_has(&games::GameFeatures::gpuRegulator))
         out = regulator_card();
-    else if (id == "color" && game_has(&games::GameFeatures::sharpening))  // every game whose compositor runs
+    else if (id == "color" && sharpening_rows(games::launcher_game().features))  // every game whose compositor runs
         out = color_card();
     else if (id == "game_lighting" && game_has(&games::GameFeatures::carLighting))  // LMU: after Color, as in the headset
         out = night_cars_card();
-    else if (id == "view_helmet" && (game_has(&games::GameFeatures::fovCrop) || game_has(&games::GameFeatures::helmet)))
+    else if (id == "view_helmet" && view_helmet_card(games::launcher_game().features))
         out = view_card();
     else if (id == "rendering" && rendering_shown())
         out = rendering_card();
