@@ -28,6 +28,7 @@
 #include "quad/output_density.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
+#include "layer/eye_join_d3d12.h"
 #include "layer/frame_latency.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
@@ -480,6 +481,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4outline.images.clear();
         v4outline.acquired.clear();
     }
+    eye_join_session_ended();
     {
         std::lock_guard guard(quad.mutex);
         quad.compositor.shutdown();
@@ -725,6 +727,11 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
 
 }  // namespace
 
+// eye_join_d3d12.cpp's double-wide join chain, adopted as a double-wide game's eye chain is.
+void quad_adopt_joined_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain chain) {
+    quad_adopt_chain(session, info, chain);
+}
+
 bool quad_output_chain() {
     if (quad.outChain)
         return true;
@@ -779,7 +786,7 @@ XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCre
         v4d3d11.chains[*swapchain].format = info->format;
     }
     if (XR_SUCCEEDED(r) && (experiment.views4Compose || experiment.replayCompose) &&
-        (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
+        (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) && !eye_join_created(session, info, *swapchain))
         quad_adopt_chain(session, info, *swapchain);
     return r;
 }
@@ -812,6 +819,7 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
     auto* d3d12Images = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
     for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
         d3d12_trace_register_image(d3d12Images[i].texture, size.first, size.second, i);
+    eye_join_images(swapchain, d3d12Images, std::min(*countOutput, capacity));
     {
         std::lock_guard guard(quad.mutex);
         if (swapchain == quad.appChain) {
@@ -849,6 +857,7 @@ XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSw
         v4outline.acquired[swapchain] = *index;
     }
     if (XR_SUCCEEDED(r) && (experiment.views4Compose || experiment.replayCompose)) {
+        eye_join_acquired(swapchain, *index);
         std::lock_guard guard(quad.mutex);
         if (swapchain == quad.appChain)
             quad.appAcquired = *index;
@@ -901,9 +910,11 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
         std::lock_guard guard(v4d3d11.mutex);
         v4d3d11.chains.erase(swapchain);
     }
+    // A game eye chain the join claimed takes the join chain (the adopted one) with it.
+    const XrSwapchain joinChain = eye_join_destroyed(swapchain);
     {
         std::lock_guard guard(quad.mutex);
-        if (swapchain == quad.appChain) {
+        if (swapchain == quad.appChain || (joinChain && joinChain == quad.appChain)) {
             log_line("quad: the game destroyed its adopted eye chain: output chain and compositor released, the next "
                      "eye chain is adopted");
             if (quad.outChain)
@@ -940,6 +951,8 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.helmetPiecesLoaded = false;
         }
     }
+    if (joinChain)
+        next.DestroySwapchain(joinChain);  // the layer's own: the game never sees it
     XrSwapchain measured = swapchain;
     measuredEyeChain.compare_exchange_strong(measured, XR_NULL_HANDLE);
     game->swapchain_destroyed(swapchain);
